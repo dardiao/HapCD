@@ -1,0 +1,64 @@
+[package]
+name = "shellrs-ssh"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "ShellRS SSH core: logins, host keys, channels and the SFTP transfer engine"
+license = "MIT"
+repository = "https://github.com/since2006/shell-rs"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+# HTTP proxies' Basic authentication.
+base64 = "0.22"
+# The editor's files in an encoding other than UTF-8, as GBK (issue #159):
+# Firefox's detector guesses which, and encoding_rs reads and writes it.
+chardetng = "1"
+# Where the default private keys are looked for, unless told otherwise.
+dirs = "6"
+# Canonical local paths without the `\\?\` prefix std adds on Windows.
+dunce = "1"
+# Built for reqwest already; see chardetng.
+encoding_rs = "0.8"
+futures = "0.3"
+# One-time codes (RFC 6238) are HMAC-SHA1; russh builds both already.
+hmac = "0.13"
+russh = "0.65"
+russh-sftp = "=3.0.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.11"
+# Resume records are named by a digest of what they resume; the names are
+# kept across versions, so the digest stays this one.
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[features]
+# An SSH server in the process for the tests of what builds on this crate
+# (`testing`): the mobile bindings take it as a dev-dependency.
+testing = []
+
+[target.'cfg(unix)'.dependencies]
+# `fsync(2)` for resume records (std's `sync_all` is the much slower
+# `F_FULLFSYNC` on Apple), and `kill(2)` to end a ProxyCommand's process
+# group.
+libc = "0.2"
+
+# How long Windows resends before giving a connection up (`TCP_MAXRT`, in
+# `connection.rs`), and the job object a ProxyCommand's process tree runs in
+# (`proxy_command.rs`): the version tokio builds already.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["process", "test-util"] }
+tempfile = "3"

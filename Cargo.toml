@@ -1,6 +1,9 @@
+[workspace]
+members = [".", "crates/shellrs-ssh"]
+
 [package]
 name = "hapcd"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "HapCD：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
 license = "MIT"
@@ -16,10 +19,20 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["stream", "gzip", "json", "blocking"] }
 clap = { version = "4", features = ["derive"] }
 indicatif = "0.17"
+# 终端（Phase 1）：shellrs-ssh 的 SecretSource 签名要求 Zeroizing 类型，
+# zeroize 已在 Cargo.lock 里（经 russh 引入），这里只加直接依赖。
+zeroize = "1"
+# ssh.rs 的 hang_up_shared 要借 handle 调 disconnect：russh::Disconnect
+# 只能从直接依赖里拿（shellrs-ssh 不再导出 russh），版本跟 vendored
+# crate 一致（0.65）。
+russh = "0.65"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 futures-util = "0.3"
+# 终端 SFTP（Phase 2）：SftpWorker 的命令通道就是 async-channel，
+# shellrs-ssh 没有再导出它，这里直接依赖。
+async-channel = "2"
 sha2 = "0.10"
 url = "2"
 # 流媒体（V2）：HLS AES-128 解密 + DASH MPD 解析
@@ -42,6 +55,10 @@ cbc = "0.1"
 # decrypt_padded_vec_mut 需要 cipher 的 block-padding + alloc 特性
 cipher = { version = "0.4", features = ["block-padding", "alloc"] }
 roxmltree = "0.20"
+# HapCD 终端 Phase 1：shellrs-ssh 引擎（MIT，本地 vendored crate）+ 本地 PTY + 终端渲染
+shellrs-ssh = { path = "crates/shellrs-ssh" }
+portable-pty = "0.9"
+alacritty_terminal = "0.26"
 
 [build-dependencies]
 # Windows 上把 assets/icon.ico 嵌进 exe（build.rs 用）

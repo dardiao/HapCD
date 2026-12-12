@@ -15,9 +15,24 @@
 use crate::progress::{fmt_speed, human_size};
 use crate::tasks::{eta_text, fmt_eta_secs, task_display_name, GuiTask, TaskStore};
 use crate::telegram::{TelegramBridge, TgDialog, TgQueueItem, TgVideo};
+use crate::term::session::{SessionControl, TermEvent};
+use crate::term::sessions::{SessionStatus, TermSessionKind, TermSessions};
+use crate::term::sftp::{
+    LocalEntry, RemoteEntry, SftpEvent, SftpSession, TransferAnswer, TransferChoice,
+    TransferDirection, TransferPhase, TransferProgress, TransferQuestion, TransferQuestionKind,
+    TransferSummary, join_remote_path, list_local_dir, remote_parent,
+};
+use crate::term::ssh::{
+    SshAuth, SshConnect, SshConnection, SshPrompt, SshRemainder, self as term_ssh,
+};
+use crate::term::state::{FONT_SIZE, TermState, cols_rows_for};
+use crate::term::view::{key_to_bytes, term_canvas};
 use crate::update::{UpdateCheckState, UpdateStatus};
 use crate::yt;
+use iced::keyboard;
 use iced::mouse;
+use serde::{Deserialize, Serialize};
+use shellrs_ssh::{ConnectionPromptReply, ConnectionSecret};
 use iced::time::{self, milliseconds};
 use iced::widget::canvas::{Cache, Geometry, LineCap, Path, Stroke, stroke};
 use iced::widget::{
@@ -25,7 +40,9 @@ use iced::widget::{
     progress_bar, row, scrollable, space, stack, text, text_editor, text_input,
 };
 use iced::{Element, Fill, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// 主题色 8 个（照 Gopeed，egui 版 THEME_COLORS 原样搬）：名字 + 亮色版 + 暗色版。
@@ -95,6 +112,7 @@ enum Page {
     Tasks,
     Telegram,
     Extensions,
+    Terminal,
 }
 
 impl Page {
@@ -102,6 +120,7 @@ impl Page {
         (Self::Tasks, "下载"),
         (Self::Telegram, "Telegram"),
         (Self::Extensions, "扩展"),
+        (Self::Terminal, "终端"),
     ];
 }
 
@@ -279,6 +298,211 @@ impl std::fmt::Display for TgGroupOpt {
     }
 }
 
+// ---------------------------------------------------------------- 终端（Phase 1 + 0.3.0）
+// 终端页的状态：多会话管理器 TermSessions（本地 + SSH 同一个列表，
+// 0.3.0）+ 每路 SSH 会话的提问通道与连接信息 + SFTP 双栏面板。
+// 会话只在第一次点开终端页时启动（懒启动），事件在 Tick 里 drain。
+
+/// 终端页的三个页签：本地终端 / SSH 终端 / SFTP 文件传输。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TermTab {
+    #[default]
+    Local,
+    Ssh,
+    Sftp,
+}
+
+/// SSH 表单里的认证方式（pick_list 用，要 Display + PartialEq）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SshAuthKind {
+    Password,
+    Key,
+}
+
+impl std::fmt::Display for SshAuthKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SshAuthKind::Password => "密码",
+            SshAuthKind::Key => "密钥文件",
+        })
+    }
+}
+
+/// hosts.json 里的一项：只存 host/port/user，密码和密钥口令一律不存。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedHost {
+    host: String,
+    port: u16,
+    user: String,
+}
+
+/// SSH 连接表单（未连接时显示；连上后隐藏，值留着给“已连接”那行显示）。
+struct SshForm {
+    host: String,
+    port: String,
+    user: String,
+    auth_kind: SshAuthKind,
+    password: String, // 密码认证 = 登录密码；密钥认证 = 密钥口令（可空）
+    key_path: String,
+    connecting: bool, // 已点连接、还在等结果（防连点；失败/断开后复位）
+}
+
+impl Default for SshForm {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: "22".to_string(),
+            user: String::new(),
+            auth_kind: SshAuthKind::Password,
+            password: String::new(),
+            key_path: String::new(),
+            connecting: false,
+        }
+    }
+}
+
+/// 一路 SSH 会话在 TermSessions 之外的部分：提问通道（`split` 后留
+/// 下的 `SshRemainder`）+ 连接状态（“正在连接…”→收到第一批输出后变
+/// “已连接”）。TermSession 只拿走了 I/O 句柄，prompts 和连接信息
+/// （SFTP 要的共享 handle + 指纹 + endpoint）都留在这里，按会话 id
+/// 挂在 `TermUi::ssh_extras` 里。会话退出/出错时这一项随之删掉。
+struct SshExtra {
+    remainder: SshRemainder,
+    status: String,
+}
+
+/// 后台线程（SFTP open / 列目录 / 传输，都是阻塞调用）回 GUI 的结果，
+/// 在 Tick 里从通道里 drain。`Opened` 里的 Arc 是为了让列目录和传输
+/// 线程也能拿同一份 `SftpSession`（它是 Sync 的）。
+enum SftpBgResult {
+    Opened(Result<Arc<SftpSession>, String>),
+    Listed(Result<Vec<RemoteEntry>, String>),
+    TransferDone(Result<TransferSummary, String>),
+}
+
+/// SFTP 双栏面板的状态。传输不进下载任务队列（`TaskStore` 是 HTTP
+/// 直链/m3u8 引擎，SFTP 走另一套 worker + 断点续传记录）：进度和
+/// 传输历史都显示在这个面板里，见 `sftp_poll`。
+struct SftpUi {
+    session: Option<Arc<SftpSession>>,
+    for_session: Option<u64>, // 这路 SFTP 绑的是哪个 SSH 会话 id
+    opening: bool,            // open 正在后台线程跑（45 秒超时在里面）
+    open_error: Option<String>,
+    connected: bool, // 收到过 Connected 事件（home 已拿到）
+    home: String,
+    local_dir: PathBuf,
+    local_entries: Vec<LocalEntry>,
+    local_selected: Option<usize>,
+    local_error: Option<String>,
+    remote_dir: String,
+    remote_entries: Vec<RemoteEntry>,
+    remote_selected: Option<usize>,
+    remote_error: Option<String>,
+    remote_loading: bool, // 列目录正在后台线程跑
+    progress: Option<TransferProgress>,
+    busy: bool, // 一批传输在跑（同一时间只允许一批）
+    question: Option<TransferQuestion>, // 等用户回答的 Conflict 等提问
+    history: Vec<String>,               // 传输结果，最新的在前，最多留 8 条
+    notice: String,
+    tx: mpsc::Sender<SftpBgResult>,
+    rx: mpsc::Receiver<SftpBgResult>,
+}
+
+impl Default for SftpUi {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            session: None,
+            for_session: None,
+            opening: false,
+            open_error: None,
+            connected: false,
+            home: String::new(),
+            local_dir: sftp_default_local_dir(),
+            local_entries: Vec::new(),
+            local_selected: None,
+            local_error: None,
+            remote_dir: String::new(),
+            remote_entries: Vec::new(),
+            remote_selected: None,
+            remote_error: None,
+            remote_loading: false,
+            progress: None,
+            busy: false,
+            question: None,
+            history: Vec::new(),
+            notice: String::new(),
+            tx,
+            rx,
+        }
+    }
+}
+
+/// SFTP 左栏的初始目录：HOME，没有就用当前工作目录。
+fn sftp_default_local_dir() -> PathBuf {
+    std::env::var("HOME")
+        .map(PathBuf::from)
+        .ok()
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+struct TermUi {
+    tab: TermTab,
+    sessions: TermSessions,
+    ssh_extras: HashMap<u64, SshExtra>,
+    ssh_form: SshForm,
+    show_ssh_form: bool, // SSH 页签里强制显示连接表单（连新主机用）
+    connecting_session: Option<u64>, // 正在连接的那路 SSH 会话 id（防连点）
+    hosts: Vec<SavedHost>,
+    hosts_loaded: bool, // hosts.json 只读一次（没有文件就当空列表）
+    prompt: Option<SshPrompt>, // 正在等用户回答的 SSH 提问（弹窗显示）
+    prompt_session: Option<u64>, // 这个提问属于哪路 SSH 会话
+    prompt_password: String, // Password/Passphrase 弹窗里现填的密码/口令
+    sftp: SftpUi,
+    status_line: String,
+    window_size: Size, // 窗口 resize 事件更新；算 PTY 尺寸的基准
+}
+
+impl Default for TermUi {
+    fn default() -> Self {
+        Self {
+            tab: TermTab::Local,
+            sessions: TermSessions::new(),
+            ssh_extras: HashMap::new(),
+            ssh_form: SshForm::default(),
+            show_ssh_form: false,
+            connecting_session: None,
+            hosts: Vec::new(),
+            hosts_loaded: false,
+            prompt: None,
+            prompt_session: None,
+            prompt_password: String::new(),
+            sftp: SftpUi::default(),
+            status_line: String::new(),
+            // 和 run_gui() 的 window_size(1024x768) 一致，收到第一个
+            // resize 事件前就用它算 PTY 尺寸。
+            window_size: Size::new(1024.0, 768.0),
+        }
+    }
+}
+
+/// hosts.json 的位置：数据目录 ~/.hapcd/hosts.json。
+fn term_hosts_path() -> PathBuf {
+    crate::yt::data_dir().join("hosts.json")
+}
+
+/// SshPrompt 各变体都带 request_id，回答时要它。
+fn ssh_prompt_request_id(prompt: &SshPrompt) -> u64 {
+    match prompt {
+        SshPrompt::UnknownHost { request_id, .. }
+        | SshPrompt::HostKeyChanged { request_id, .. }
+        | SshPrompt::Password { request_id }
+        | SshPrompt::Passphrase { request_id, .. } => *request_id,
+    }
+}
+
 struct App {
     store: TaskStore,
     page: Page,
@@ -296,6 +520,7 @@ struct App {
     pick_target: Option<PickTarget>,
     status_line: String,
     tg: TgUi,
+    term: TermUi, // 终端页（Phase 1）：本地终端 + SSH 终端
     ext_browser: usize, // 扩展页装扩展时选的浏览器：下标对应 EXT_BROWSERS
     update_state: UpdateCheckState, // 在线更新：启动自动查 + 手动查 + 下载编译替换
     show_version_info: bool, // 版本信息弹窗（应用程序/版本/更新通道/更新状态/数据目录）
@@ -424,6 +649,52 @@ enum Message {
     TgQueueRetry(i64),
     TgQueueRemove(i64),
     TgQueueReveal(String),
+    // ---- 终端（Phase 1 + 0.3.0 多会话 / SFTP） ----
+    TermTab(TermTab),
+    TermNewLocal,
+    TermSessionSwitch(u64),
+    TermSessionClose(u64),
+    TermSshHost(String),
+    TermSshPort(String),
+    TermSshUser(String),
+    TermSshAuthKind(SshAuthKind),
+    TermSshPassword(String),
+    TermSshKeyPath(String),
+    TermSshPickKey,
+    TermKeyPicked(Option<std::path::PathBuf>),
+    TermSshConnect,
+    TermSshDisconnect,
+    TermSshNewForm, // SSH 页签里显示连接表单（连另一台主机）
+    TermSshFormCancel, // 收起连接表单（已有一路 SSH 会话时才有这个按钮）
+    TermSshSavedHost(usize),
+    TermSshSavedConnect(usize), // 填进表单并直接开始连接
+    TermSshSavedDelete(usize),  // 从 hosts.json 里删掉这台主机
+    TermPromptTrust,
+    TermPromptCancel,
+    TermPromptPassword(String),
+    TermPromptSubmit,
+    TermScroll(i32), // 滚轮滚动的行数：正数 = 往上进历史，负数 = 往下回到底
+    TermKey(keyboard::Key, keyboard::Modifiers),
+    TermResize(Size),
+    // ---- SFTP 双栏（0.3.0）：只在终端页的 SFTP 页签里用 ----
+    SftpOpen, // 在当前选中的 SSH 会话上打开 SFTP（后台线程）
+    SftpDisconnect,
+    SftpLocalSelect(usize),
+    SftpLocalEnter, // 进选中的本地目录（选中的是目录才有效）
+    SftpLocalUp,    // 本地回上级
+    SftpLocalRefresh,
+    SftpRemoteSelect(usize),
+    SftpRemoteEnter, // 进选中的远程目录（后台线程列目录）
+    SftpRemoteUp,    // 远程回上级
+    SftpRemoteRefresh,
+    SftpDownload, // 远程选中项下载到本地当前目录（后台线程）
+    SftpUpload,   // 本地选中项上传到远程当前目录（后台线程）
+    SftpCancel,   // 取消正在跑的那批传输
+    SftpAnswerOverwrite, // Conflict 提问：覆盖
+    SftpAnswerSkip,      // 提问：跳过这一项
+    SftpAnswerRetry,     // Error 提问：重试
+    SftpAnswerRestart,   // InvalidResume 提问：从头重传
+    SftpAnswerCancel,    // 提问：取消整批传输
 }
 
 impl App {
@@ -447,6 +718,7 @@ impl App {
             pick_target: None,
             status_line: "就绪：点“创建任务”开始下载。".to_string(),
             tg: TgUi::default(),
+            term: TermUi::default(),
             ext_browser: 0,
             update_state: UpdateCheckState::default(),
             show_version_info: false,
@@ -462,7 +734,21 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        time::every(milliseconds(300)).map(|_| Message::Tick)
+        Subscription::batch([
+            time::every(milliseconds(300)).map(|_| Message::Tick),
+            // 键盘：只收 KeyPressed（filter_map 把 KeyReleased /
+            // ModifiersChanged 滤掉，不发空消息）；转发条件在 update 里再判
+            //（只在终端页、无弹窗、对应会话存在时才进会话）。
+            keyboard::listen().filter_map(|event| match event {
+                keyboard::Event::KeyPressed {
+                    key, modifiers, ..
+                } => Some(Message::TermKey(key, modifiers)),
+                _ => None,
+            }),
+            // 窗口尺寸：Iced 0.14 的 window::resize_events（(Id, Size)，
+            // 主窗口只有一个，Id 不用分）；收到后更新 window_size 并重算 PTY。
+            iced::window::resize_events().map(|(_id, size)| Message::TermResize(size)),
+        ])
     }
 
     /// 当前是不是暗色（设置里跟随系统时读系统）
@@ -566,6 +852,14 @@ impl App {
                 // Telegram 桥的事件也在这里 drain（桥只在点开 Telegram 页时才启动，
                 // 没启动时 poll 是空操作；下载跑着时切到别的页也照样更新队列状态）。
                 self.tg_poll_events();
+                // 终端会话的事件和 SSH 提问也在 Tick 里 drain：事件只在终端页
+                // 读（切走时攒在无界通道里，回来再读）；prompts 通道只有 8 个
+                // 位置，不及时读会堵住连接，所以不管在哪个页都读。
+                if self.page == Page::Terminal {
+                    self.term_poll_events();
+                    self.sftp_poll();
+                }
+                self.term_poll_prompts();
                 // 在线更新：轮询后台结果；启动 4 秒后自动查一次，之后每 6 小时查一次。
                 self.update_state.poll();
                 self.update_state
@@ -610,6 +904,13 @@ impl App {
                 self.page = page;
                 if page == Page::Telegram {
                     self.tg_ensure_bridge();
+                }
+                if page == Page::Terminal {
+                    // 照 Telegram 桥的懒启动：第一次点开才读 hosts.json、
+                    // 起本地终端；之后切回来不再重起。
+                    self.term_ensure_hosts();
+                    self.term_ensure_local();
+                    self.term_apply_size();
                 }
                 Task::none()
             }
@@ -1274,13 +1575,337 @@ impl App {
                 reveal_in_file_manager(std::path::Path::new(&path));
                 Task::none()
             }
+            // ---- 终端（Phase 1） ----
+            Message::TermTab(tab) => {
+                self.term.tab = tab;
+                // 切到 SFTP 页签时，如果当前选中的 SSH 会话已经连上、
+                // SFTP 还没开，就自动开一次（后台线程，不卡界面）。
+                if tab == TermTab::Sftp {
+                    self.sftp_maybe_open();
+                }
+                if tab == TermTab::Local {
+                    self.term_ensure_local();
+                }
+                self.term_apply_size();
+                Task::none()
+            }
+            Message::TermNewLocal => {
+                // 只新增一个本地终端，不关已有的（0.3.0 多会话）。
+                // spawn 失败（没有 PTY / 没有 shell）时报中文错。
+                let (cols, rows) = self.term_size();
+                match self.term.sessions.spawn_local(cols as u32, rows as u32) {
+                    Ok(_) => {
+                        self.term.status_line = "已新建本地终端".to_string();
+                    }
+                    Err(e) => {
+                        self.term.status_line = format!("新建终端失败：{e}");
+                    }
+                }
+                self.term_apply_size();
+                Task::none()
+            }
+            Message::TermSessionSwitch(id) => {
+                self.term.sessions.switch(id);
+                // 刚切出来的会话按当前窗口尺寸对齐一次格子（窗口可能
+                // 在别的页签时变过，虽然 resize 事件一般已经对齐过）。
+                let (cols, rows) = self.term_size();
+                if let Some(session) = self.term.sessions.get_mut(id) {
+                    session.term.resize(cols, rows);
+                    let _ = session.handle.control.send(SessionControl::Resize {
+                        cols: cols as u32,
+                        rows: rows as u32,
+                    });
+                }
+                Task::none()
+            }
+            Message::TermSessionClose(id) => {
+                self.term_close_session(id);
+                Task::none()
+            }
+            Message::TermSshHost(v) => {
+                self.term.ssh_form.host = v;
+                Task::none()
+            }
+            Message::TermSshPort(v) => {
+                self.term.ssh_form.port = v;
+                Task::none()
+            }
+            Message::TermSshUser(v) => {
+                self.term.ssh_form.user = v;
+                Task::none()
+            }
+            Message::TermSshAuthKind(k) => {
+                self.term.ssh_form.auth_kind = k;
+                Task::none()
+            }
+            Message::TermSshPassword(v) => {
+                self.term.ssh_form.password = v;
+                Task::none()
+            }
+            Message::TermSshKeyPath(v) => {
+                self.term.ssh_form.key_path = v;
+                Task::none()
+            }
+            Message::TermSshPickKey => Task::perform(
+                rfd::AsyncFileDialog::new().pick_file(),
+                |h| Message::TermKeyPicked(h.map(|h| h.path().to_path_buf())),
+            ),
+            Message::TermKeyPicked(path) => {
+                if let Some(p) = path {
+                    self.term.ssh_form.key_path = p.to_string_lossy().to_string();
+                }
+                Task::none()
+            }
+            Message::TermSshConnect => {
+                self.term_ssh_connect();
+                Task::none()
+            }
+            Message::TermSshDisconnect => {
+                // 断开当前选中的 SSH 会话（和列表里的 × 一样走 close）。
+                let active_is_ssh = self
+                    .term
+                    .sessions
+                    .active_id
+                    .and_then(|id| self.term.sessions.get(id))
+                    .is_some_and(|s| s.kind == TermSessionKind::Ssh);
+                if active_is_ssh {
+                    if let Some(active) = self.term.sessions.active_id {
+                        self.term_close_session(active);
+                        self.term.status_line = "已断开 SSH 连接。".to_string();
+                    }
+                }
+                Task::none()
+            }
+            Message::TermSshNewForm => {
+                self.term.show_ssh_form = true;
+                Task::none()
+            }
+            Message::TermSshFormCancel => {
+                self.term.show_ssh_form = false;
+                Task::none()
+            }
+            Message::TermSshSavedHost(i) => {
+                if let Some(h) = self.term.hosts.get(i) {
+                    self.term.ssh_form.host = h.host.clone();
+                    self.term.ssh_form.port = h.port.to_string();
+                    self.term.ssh_form.user = h.user.clone();
+                }
+                Task::none()
+            }
+            Message::TermSshSavedConnect(i) => {
+                // 填进表单并直接开始连接（不用再点一次“连接”）。
+                if let Some(h) = self.term.hosts.get(i).cloned() {
+                    self.term.ssh_form.host = h.host;
+                    self.term.ssh_form.port = h.port.to_string();
+                    self.term.ssh_form.user = h.user;
+                    self.term_ssh_connect();
+                }
+                Task::none()
+            }
+            Message::TermSshSavedDelete(i) => {
+                if i < self.term.hosts.len() {
+                    self.term.hosts.remove(i);
+                    self.term_save_hosts();
+                    self.term.status_line = "已删除这台已保存主机。".to_string();
+                }
+                Task::none()
+            }
+            Message::TermPromptTrust => {
+                self.term_answer_prompt(ConnectionPromptReply::TrustAndSave);
+                Task::none()
+            }
+            Message::TermPromptCancel => {
+                self.term_answer_prompt(ConnectionPromptReply::Cancel);
+                Task::none()
+            }
+            Message::TermPromptPassword(v) => {
+                self.term.prompt_password = v;
+                Task::none()
+            }
+            Message::TermPromptSubmit => {
+                let pw = std::mem::take(&mut self.term.prompt_password);
+                self.term_answer_prompt(ConnectionPromptReply::Answers(vec![
+                    ConnectionSecret::new(pw),
+                ]));
+                Task::none()
+            }
+            Message::TermScroll(delta) => {
+                // 滚轮只滚当前选中的会话（canvas 包在 mouse_area 里，
+                // 看得见的那个才收得到滚轮事件）。
+                if delta != 0 && self.term.tab != TermTab::Sftp {
+                    if let Some(term) = self.term.sessions.active_term() {
+                        term.scroll_lines(delta);
+                    }
+                }
+                Task::none()
+            }
+            Message::TermKey(key, modifiers) => {
+                // 只在终端页（本地/SSH 页签）、没有任何弹窗打开时才转发
+                // 给当前选中的会话；SFTP 页签里不转发（画布不可见）。
+                // 另外 keyboard::listen() 只发 Ignored 的按键：焦点在输入框里
+                // 时按键被输入框吃掉，本来就到不了这里。
+                let modal_open = self.show_create
+                    || self.show_settings
+                    || self.show_version_info
+                    || self.detail_task.is_some()
+                    || self.term.prompt.is_some()
+                    || self.term.sftp.question.is_some();
+                if self.page == Page::Terminal
+                    && !modal_open
+                    && self.term.tab != TermTab::Sftp
+                {
+                    if let Some(bytes) = key_to_bytes(&key, modifiers) {
+                        if let Some(session) = self.term.sessions.active() {
+                            let _ = session.handle.input.send(bytes);
+                            // 键盘输入时回到最底下（回滚中按了键也一样）。
+                            if session.term.display_offset() > 0 {
+                                session.term.scroll_to_bottom();
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::TermResize(size) => {
+                if self.term.window_size != size {
+                    self.term.window_size = size;
+                    // 窗口尺寸一变就重算 PTY（TermState::resize 尺寸没变时
+                    // 是空操作，会话那边收到重复 Resize 也无害）。
+                    self.term_apply_size();
+                }
+                Task::none()
+            }
+            // ---- SFTP 双栏 ----
+            Message::SftpOpen => {
+                self.sftp_maybe_open();
+                Task::none()
+            }
+            Message::SftpDisconnect => {
+                self.sftp_shutdown();
+                self.term.status_line = "已断开 SFTP。".to_string();
+                Task::none()
+            }
+            Message::SftpLocalSelect(i) => {
+                self.term.sftp.local_selected = Some(i);
+                Task::none()
+            }
+            Message::SftpLocalEnter => {
+                if let Some(i) = self.term.sftp.local_selected {
+                    let is_dir = self
+                        .term
+                        .sftp
+                        .local_entries
+                        .get(i)
+                        .is_some_and(|e| e.is_dir);
+                    if is_dir {
+                        let name = self.term.sftp.local_entries[i].name.clone();
+                        let path = self.term.sftp.local_dir.join(&name);
+                        self.term.sftp.local_dir = path;
+                        self.term.sftp.local_selected = None;
+                        self.sftp_refresh_local();
+                    }
+                }
+                Task::none()
+            }
+            Message::SftpLocalUp => {
+                if let Some(parent) = self.term.sftp.local_dir.parent().map(|p| p.to_path_buf())
+                {
+                    self.term.sftp.local_dir = parent;
+                    self.term.sftp.local_selected = None;
+                    self.sftp_refresh_local();
+                }
+                Task::none()
+            }
+            Message::SftpLocalRefresh => {
+                self.sftp_refresh_local();
+                Task::none()
+            }
+            Message::SftpRemoteSelect(i) => {
+                self.term.sftp.remote_selected = Some(i);
+                Task::none()
+            }
+            Message::SftpRemoteEnter => {
+                if let Some(i) = self.term.sftp.remote_selected {
+                    let is_dir = self
+                        .term
+                        .sftp
+                        .remote_entries
+                        .get(i)
+                        .is_some_and(|e| e.is_dir);
+                    if is_dir {
+                        let name = self.term.sftp.remote_entries[i].name.clone();
+                        if let Ok(path) =
+                            join_remote_path(&self.term.sftp.remote_dir.clone(), &name)
+                        {
+                            self.term.sftp.remote_dir = path;
+                            self.term.sftp.remote_selected = None;
+                            self.sftp_spawn_list();
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::SftpRemoteUp => {
+                if let Ok(parent) = remote_parent(&self.term.sftp.remote_dir.clone()) {
+                    if parent != self.term.sftp.remote_dir {
+                        self.term.sftp.remote_dir = parent;
+                        self.term.sftp.remote_selected = None;
+                        self.sftp_spawn_list();
+                    }
+                }
+                Task::none()
+            }
+            Message::SftpRemoteRefresh => {
+                self.sftp_spawn_list();
+                Task::none()
+            }
+            Message::SftpDownload => {
+                self.sftp_start_download();
+                Task::none()
+            }
+            Message::SftpUpload => {
+                self.sftp_start_upload();
+                Task::none()
+            }
+            Message::SftpCancel => {
+                if let Some(session) = &self.term.sftp.session {
+                    let _ = session.cancel();
+                    self.term.sftp.notice = "正在取消传输…".to_string();
+                }
+                Task::none()
+            }
+            Message::SftpAnswerOverwrite => {
+                self.sftp_answer_question(TransferChoice::Overwrite);
+                Task::none()
+            }
+            Message::SftpAnswerSkip => {
+                self.sftp_answer_question(TransferChoice::Skip);
+                Task::none()
+            }
+            Message::SftpAnswerRetry => {
+                self.sftp_answer_question(TransferChoice::Retry);
+                Task::none()
+            }
+            Message::SftpAnswerRestart => {
+                self.sftp_answer_question(TransferChoice::Restart);
+                Task::none()
+            }
+            Message::SftpAnswerCancel => {
+                self.sftp_answer_question(TransferChoice::Cancel);
+                Task::none()
+            }
         }
     }
 
     fn view(&self) -> Element<'_, Message> {
         let base = row![self.sidebar(), self.main()].into();
-        // 版本信息是从设置里打开的，必须排在设置前面，不然设置弹窗一直盖着它出不来。
-        if self.show_version_info {
+        // SSH 提问弹窗排最前面：它盖在任何别的弹窗之上，答完才能继续。
+        // SFTP 传输提问（目标已存在等）其次：传输在等回答，界面先让它答。
+        if self.term.prompt.is_some() {
+            modal(base, self.term_prompt_dialog(), Message::TermPromptCancel)
+        } else if self.term.sftp.question.is_some() {
+            modal(base, self.sftp_question_dialog(), Message::SftpAnswerCancel)
+        } else if self.show_version_info {
             modal(base, self.version_info_dialog(), Message::HideVersionInfo)
         } else if self.show_create {
             modal(base, self.create_dialog(), Message::HideCreate)
@@ -1361,6 +1986,7 @@ impl App {
             Page::Tasks => self.download_page(),
             Page::Telegram => self.telegram_page(),
             Page::Extensions => self.extensions_page(),
+            Page::Terminal => self.terminal_page(),
         }
     }
 
@@ -1430,11 +2056,9 @@ impl App {
                 list = list.push(self.task_row(t));
             }
         }
-        // 更新提示条：有新版/正在下载更新/更新失败时顶在最上面（设置里也有同一块面板）
+        // 主下载页不再显示更新提示条（设置 → 高级里仍可手动检查更新，
+        // 后台定期检查也不停）；update_panel 只留给设置页用。
         let mut main_col = column![];
-        if !matches!(self.update_state.status, UpdateStatus::Idle) {
-            main_col = main_col.push(self.update_panel());
-        }
         main_col = main_col.push(
             column![
             row![
@@ -1741,6 +2365,619 @@ impl App {
                     self.tg.status_line = msg;
                 }
                 TgEvent::Ok => {}
+            }
+        }
+    }
+
+    // ================= 终端（Phase 1 + 0.3.0 多会话 / SFTP） =================
+    // 本地终端 + SSH 终端的接线：懒启动、hosts.json、Tick drain、
+    // 尺寸换算、SSH 连接与 prompt 回答、SFTP 后台线程。渲染在 terminal_page()。
+
+    /// 第一次点开终端页时读 hosts.json（没有文件就当空列表）。
+    fn term_ensure_hosts(&mut self) {
+        if self.term.hosts_loaded {
+            return;
+        }
+        self.term.hosts_loaded = true;
+        if let Ok(text) = std::fs::read_to_string(term_hosts_path()) {
+            if let Ok(hosts) = serde_json::from_str::<Vec<SavedHost>>(&text) {
+                self.term.hosts = hosts;
+            }
+        }
+    }
+
+    /// hosts.json 写回（只存 host/port/user，不存密码）。
+    fn term_save_hosts(&self) {
+        if let Ok(text) = serde_json::to_string_pretty(&self.term.hosts) {
+            let _ = std::fs::create_dir_all(crate::yt::data_dir());
+            let _ = std::fs::write(term_hosts_path(), text);
+        }
+    }
+
+    /// 记一台主机：按 host+port+user 去重，没记过才追加并写盘。
+    /// 点“连接”时调（连上之前就记，失败了下次也能一点重填）。
+    fn term_remember_host(&mut self, host: String, port: u16, user: String) {
+        if !self
+            .term
+            .hosts
+            .iter()
+            .any(|h| h.host == host && h.port == port && h.user == user)
+        {
+            self.term.hosts.push(SavedHost { host, port, user });
+            self.term_save_hosts();
+        }
+    }
+
+    /// 第一次点开终端页时起一个本地终端（懒启动，照 tg_ensure_bridge）。
+    /// 之后会话列表空了（全关了）再点开，也补一个，不让终端页空着。
+    fn term_ensure_local(&mut self) {
+        if !self.term.sessions.is_empty() {
+            return;
+        }
+        let (cols, rows) = self.term_size();
+        match self.term.sessions.spawn_local(cols as u32, rows as u32) {
+            Ok(_) => {
+                self.term.status_line = "本地终端运行中".to_string();
+            }
+            Err(e) => {
+                self.term.status_line = format!("启动本地终端失败：{e}");
+            }
+        }
+    }
+
+    /// 关一个会话：TermSessions 发 Close 关通道、移出列表；是 SSH 会话
+    /// 时顺带删掉它的提问通道与连接信息（prompts broker 一丢，工作线程
+    /// 自己收尾），正在显示的提问也清掉；SFTP 绑在这路会话上时先断开。
+    fn term_close_session(&mut self, id: u64) {
+        if self.term.sftp.for_session == Some(id) {
+            self.sftp_shutdown();
+        }
+        if self.term.prompt_session == Some(id) {
+            self.term.prompt = None;
+            self.term.prompt_session = None;
+            self.term.prompt_password.clear();
+        }
+        self.term.ssh_extras.remove(&id);
+        if self.term.connecting_session == Some(id) {
+            self.term.connecting_session = None;
+            self.term.ssh_form.connecting = false;
+        }
+        self.term.sessions.close(id);
+    }
+
+    /// 终端 canvas 占的主区尺寸（像素）：窗口宽 − 230 侧边栏 −
+    /// 主区 container 左右 padding 16×2；窗口高 − 页签行约 36 −
+    /// 工具条行约 36 − 状态行约 18 − 上下 padding 16×2 − 行间距 10×3。
+    /// 只是个估算：canvas 比格子大出来的地方画背景色，不影响使用；
+    /// 真正的格子尺寸以这个估算为准，窗口 resize 时重算。
+    fn term_area_size(&self) -> Size {
+        let w = (self.term.window_size.width - 230.0 - 32.0).max(100.0);
+        let h = (self.term.window_size.height - 36.0 - 36.0 - 18.0 - 32.0 - 30.0).max(60.0);
+        Size::new(w, h)
+    }
+
+    /// 主区能放下的格子数（和渲染用的 cell_size 同一套数学）。
+    fn term_size(&self) -> (u16, u16) {
+        cols_rows_for(self.term_area_size(), FONT_SIZE)
+    }
+
+    /// 按当前窗口尺寸重算 PTY：每个会话都 resize
+    ///（TermState::resize 尺寸没变时是空操作）。
+    fn term_apply_size(&mut self) {
+        let (cols, rows) = self.term_size();
+        for session in self.term.sessions.sessions.iter_mut() {
+            session.term.resize(cols, rows);
+            let _ = session.handle.control.send(SessionControl::Resize {
+                cols: cols as u32,
+                rows: rows as u32,
+            });
+        }
+    }
+
+    /// 每 300ms Tick 里 drain 每个会话的事件（只在终端页调）：
+    /// Output → feed 进对应会话的 TermState；Exited / Error → 该会话
+    /// 的 SessionStatus（列表里显示“已退出”/报错，状态行也写一句）。
+    /// SSH 会话：收到第一批输出 = shell 已打开，连接成功，extra 的
+    /// status 变“已连接”；出错/退出后 extra 删掉（提问通道随之关闭），
+    /// 会话本身留在列表里等用户 × 掉，表单不用再藏起来——SSH 页签的
+    /// 表单和已保存主机列表本来就一直显示。SFTP 绑在这路会话上时先断开。
+    /// 回滚时保持位置不动：alacritty 的 scroll_up 在 display_offset != 0
+    /// 时会自动把偏移量往上顶，feed 不用额外处理。
+    fn term_poll_events(&mut self) {
+        // 先只收事件、记结果：sessions 和 ssh_extras 是 TermUi 里两个
+        // 并列的字段，循环里同时借会打架，所以收完再统一处理。
+        struct Drained {
+            id: u64,
+            got_output: bool,
+            exited: Option<Option<i32>>,
+            error: Option<String>,
+        }
+        let mut drained = Vec::new();
+        for session in self.term.sessions.sessions.iter_mut() {
+            let mut item = Drained {
+                id: session.id,
+                got_output: false,
+                exited: None,
+                error: None,
+            };
+            while let Ok(ev) = session.handle.events.try_recv() {
+                match ev {
+                    TermEvent::Output(bytes) => {
+                        item.got_output = true;
+                        session.term.feed(&bytes);
+                    }
+                    TermEvent::Exited(code) => {
+                        item.exited = Some(code);
+                        if let Some(status) = SessionStatus::from_event(&TermEvent::Exited(code))
+                        {
+                            session.status = status;
+                        }
+                    }
+                    TermEvent::Error(msg) => {
+                        item.error = Some(msg.clone());
+                        if let Some(status) =
+                            SessionStatus::from_event(&TermEvent::Error(msg))
+                        {
+                            session.status = status;
+                        }
+                    }
+                }
+            }
+            drained.push(item);
+        }
+        for item in drained {
+            if item.got_output {
+                let mut became_connected = false;
+                if let Some(extra) = self.term.ssh_extras.get_mut(&item.id) {
+                    if extra.status != "已连接" {
+                        extra.status = "已连接".to_string();
+                        became_connected = true;
+                    }
+                }
+                if became_connected {
+                    if self.term.connecting_session == Some(item.id) {
+                        self.term.connecting_session = None;
+                        self.term.ssh_form.connecting = false;
+                    }
+                    self.term.show_ssh_form = false;
+                    self.term.status_line = "SSH 已连接".to_string();
+                }
+            }
+            if let Some(code) = item.exited {
+                if self.term.sftp.for_session == Some(item.id) {
+                    self.sftp_shutdown();
+                }
+                let is_ssh = self.term.ssh_extras.remove(&item.id).is_some();
+                if self.term.connecting_session == Some(item.id) {
+                    self.term.connecting_session = None;
+                    self.term.ssh_form.connecting = false;
+                }
+                if self.term.prompt_session == Some(item.id) {
+                    self.term.prompt = None;
+                    self.term.prompt_session = None;
+                    self.term.prompt_password.clear();
+                }
+                if item.error.is_none() {
+                    self.term.status_line = match (is_ssh, code) {
+                        (true, _) => "SSH 会话已结束".to_string(),
+                        (false, Some(c)) => format!("本地终端已退出（退出码 {c}）"),
+                        (false, None) => "本地终端已退出".to_string(),
+                    };
+                }
+            }
+            if let Some(msg) = item.error {
+                if self.term.sftp.for_session == Some(item.id) {
+                    self.sftp_shutdown();
+                }
+                self.term.ssh_extras.remove(&item.id);
+                if self.term.connecting_session == Some(item.id) {
+                    self.term.connecting_session = None;
+                    self.term.ssh_form.connecting = false;
+                }
+                if self.term.prompt_session == Some(item.id) {
+                    self.term.prompt = None;
+                    self.term.prompt_session = None;
+                    self.term.prompt_password.clear();
+                }
+                self.term.status_line = msg;
+            }
+        }
+    }
+
+    /// 每 300ms Tick 里 drain 各路 SSH 会话的 prompts 通道（不管在哪个页
+    /// 都读，通道只有 8 个位置，不读会堵住连接）。一次只取一个显示，
+    /// 答完再取下一个（broker 一次只问一个问题）；记下提问属于哪路会话，
+    /// 回答时找对 broker，会话已关就只清提问。
+    fn term_poll_prompts(&mut self) {
+        if self.term.prompt.is_some() {
+            return;
+        }
+        let mut ids: Vec<u64> = self.term.ssh_extras.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let Some(extra) = self.term.ssh_extras.get_mut(&id) else {
+                continue;
+            };
+            if let Ok(prompt) = extra.remainder.prompts.try_recv() {
+                self.term.prompt_password.clear();
+                self.term.prompt = Some(prompt);
+                self.term.prompt_session = Some(id);
+                return;
+            }
+        }
+    }
+
+    /// 点“连接”：按表单建 SshConnect（cols/rows 用当前窗口算出的值），
+    /// 调 ssh::connect（立即返回，连接跑在工作线程上）；I/O 句柄拆出来
+    /// 登记进 TermSessions（名字 `user@host:port`），提问通道和连接信息
+    /// 留在 ssh_extras 里；主机去重（host+port+user）后存进 hosts.json；
+    /// 状态行写“正在连接…”。
+    fn term_ssh_connect(&mut self) {
+        if self.term.ssh_form.connecting {
+            return;
+        }
+        let host = self.term.ssh_form.host.trim().to_string();
+        let user = self.term.ssh_form.user.trim().to_string();
+        if host.is_empty() || user.is_empty() {
+            self.term.status_line = "先填主机和用户名。".to_string();
+            return;
+        }
+        let port: u16 = self.term.ssh_form.port.trim().parse().unwrap_or(22);
+        let auth = match self.term.ssh_form.auth_kind {
+            SshAuthKind::Password => SshAuth::Password(self.term.ssh_form.password.clone()),
+            SshAuthKind::Key => SshAuth::Key {
+                path: PathBuf::from(self.term.ssh_form.key_path.trim()),
+                passphrase: if self.term.ssh_form.password.is_empty() {
+                    None
+                } else {
+                    Some(self.term.ssh_form.password.clone())
+                },
+            },
+        };
+        let (cols, rows) = self.term_size();
+        let session = term_ssh::connect(SshConnect {
+            host: host.clone(),
+            port,
+            user: user.clone(),
+            auth,
+            cols: cols as u32,
+            rows: rows as u32,
+        });
+        let (handle, remainder) = session.split();
+        let name = format!("{user}@{host}:{port}");
+        let id = self.term.sessions.add_ssh(
+            name,
+            TermState::new(cols, rows),
+            handle,
+        );
+        self.term.ssh_extras.insert(
+            id,
+            SshExtra {
+                remainder,
+                status: "正在连接…".to_string(),
+            },
+        );
+        self.term.connecting_session = Some(id);
+        self.term.ssh_form.connecting = true;
+        self.term.show_ssh_form = false;
+        // 主机去重（host+port+user）后存进 hosts.json，只存三项，不存密码。
+        self.term_remember_host(host, port, user);
+        self.term.status_line = "正在连接…".to_string();
+    }
+
+    /// 回答当前显示的 SSH prompt（信任/取消/密码三路共用）：按提问所属
+    /// 会话找 broker 回答，答完清掉 prompt 和现填的密码，下一个 Tick
+    /// 再取下一个提问。会话已经不在了（断开过）就只清 prompt，不回答。
+    fn term_answer_prompt(&mut self, reply: ConnectionPromptReply) {
+        let Some(prompt) = self.term.prompt.take() else {
+            return;
+        };
+        let request_id = ssh_prompt_request_id(&prompt);
+        let session_id = self.term.prompt_session.take();
+        if let Some(id) = session_id {
+            if let Some(extra) = self.term.ssh_extras.get(&id) {
+                extra.remainder.answer(request_id, reply);
+            }
+        }
+        self.term.prompt_password.clear();
+    }
+
+    // ================= SFTP 双栏（0.3.0） =================
+    // open / list_dir / download / upload 都会阻塞调用线程，所以全在
+    // 后台线程调（结果经 SftpBgResult 通道回 GUI）；GUI 线程只在 Tick
+    // 里 try_recv 事件（进度 / 提问）+ answer_question。
+    // 传输不进 TaskStore 任务队列：那是 HTTP 直链/m3u8 引擎，SFTP 走
+    // 另一套 worker + 断点续传记录，硬塞要改两套状态机；进度和传输
+    // 历史直接显示在这个面板里。
+
+    /// 当前选中的 SSH 会话是不是已连接、连接信息（共享 handle + 指纹
+    /// + endpoint）拿到了：SFTP tab 的可用条件。返回会话 id 和连接信息。
+    fn active_ssh_connection(&self) -> Option<(u64, SshConnection)> {
+        let id = self.term.sessions.active_id?;
+        let session = self.term.sessions.get(id)?;
+        if session.kind != TermSessionKind::Ssh {
+            return None;
+        }
+        let extra = self.term.ssh_extras.get(&id)?;
+        if extra.status != "已连接" {
+            return None;
+        }
+        let conn = extra.remainder.connection.lock().ok()?.clone()?;
+        Some((id, conn))
+    }
+
+    /// 在当前选中的 SSH 会话上打开 SFTP（后台线程跑 open，45 秒超时
+    /// 在里面）。没连上 SSH、已在开、已开好时什么都不做——面板里只
+    /// 显示提示，不在这里报错。
+    fn sftp_maybe_open(&mut self) {
+        if self.term.sftp.session.is_some() || self.term.sftp.opening {
+            return;
+        }
+        let Some((id, conn)) = self.active_ssh_connection() else {
+            return;
+        };
+        self.term.sftp.opening = true;
+        self.term.sftp.open_error = None;
+        self.term.sftp.for_session = Some(id);
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let result = SftpSession::open(conn.handle, &conn.endpoint, &conn.fingerprint)
+                .map(Arc::new);
+            let _ = tx.send(SftpBgResult::Opened(result));
+        });
+    }
+
+    /// 断开 SFTP：worker 关掉，会话状态清掉（本地目录和传输历史留着）。
+    /// SSH 会话退出/关闭时也调这个（先断 SFTP 再关终端）。
+    fn sftp_shutdown(&mut self) {
+        if let Some(session) = self.term.sftp.session.take() {
+            session.shutdown();
+        }
+        self.term.sftp.for_session = None;
+        self.term.sftp.opening = false;
+        self.term.sftp.connected = false;
+        self.term.sftp.remote_entries.clear();
+        self.term.sftp.remote_selected = None;
+        self.term.sftp.remote_loading = false;
+        self.term.sftp.progress = None;
+        self.term.sftp.busy = false;
+        self.term.sftp.question = None;
+    }
+
+    /// 读本地当前目录（std::fs，同步，很快，直接在 GUI 线程读）。
+    fn sftp_refresh_local(&mut self) {
+        match list_local_dir(&self.term.sftp.local_dir) {
+            Ok(entries) => {
+                self.term.sftp.local_entries = entries;
+                self.term.sftp.local_error = None;
+            }
+            Err(e) => {
+                self.term.sftp.local_entries.clear();
+                self.term.sftp.local_error = Some(e);
+            }
+        }
+        if self
+            .term
+            .sftp
+            .local_selected
+            .is_some_and(|i| i >= self.term.sftp.local_entries.len())
+        {
+            self.term.sftp.local_selected = None;
+        }
+    }
+
+    /// 列远程当前目录（后台线程跑 list_dir，结果经通道回来）。
+    fn sftp_spawn_list(&mut self) {
+        let Some(session) = self.term.sftp.session.clone() else {
+            return;
+        };
+        if self.term.sftp.remote_loading || !self.term.sftp.connected {
+            return;
+        }
+        self.term.sftp.remote_loading = true;
+        self.term.sftp.remote_error = None;
+        let path = self.term.sftp.remote_dir.clone();
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let result = session.list_dir(&path);
+            let _ = tx.send(SftpBgResult::Listed(result));
+        });
+    }
+
+    /// 下载远程选中项到本地当前目录（后台线程；进度经 SftpEvent 回来）。
+    fn sftp_start_download(&mut self) {
+        if self.term.sftp.busy || !self.term.sftp.connected {
+            return;
+        }
+        let Some(session) = self.term.sftp.session.clone() else {
+            return;
+        };
+        let Some(i) = self.term.sftp.remote_selected else {
+            self.term.sftp.notice = "先在右侧选一个远程文件或目录。".to_string();
+            return;
+        };
+        let Some(entry) = self.term.sftp.remote_entries.get(i) else {
+            return;
+        };
+        let Ok(remote) = join_remote_path(&self.term.sftp.remote_dir.clone(), &entry.name)
+        else {
+            return;
+        };
+        let local = self.term.sftp.local_dir.clone();
+        let name = entry.name.clone();
+        self.term.sftp.busy = true;
+        self.term.sftp.progress = None;
+        self.term.sftp.notice = format!("正在下载 {name}…");
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let result = session.download(&remote, &local);
+            let _ = tx.send(SftpBgResult::TransferDone(result));
+        });
+    }
+
+    /// 上传本地选中项到远程当前目录（后台线程；进度经 SftpEvent 回来）。
+    fn sftp_start_upload(&mut self) {
+        if self.term.sftp.busy || !self.term.sftp.connected {
+            return;
+        }
+        let Some(session) = self.term.sftp.session.clone() else {
+            return;
+        };
+        let Some(i) = self.term.sftp.local_selected else {
+            self.term.sftp.notice = "先在左侧选一个本地文件或目录。".to_string();
+            return;
+        };
+        let Some(entry) = self.term.sftp.local_entries.get(i) else {
+            return;
+        };
+        let local = self.term.sftp.local_dir.join(&entry.name);
+        let remote = self.term.sftp.remote_dir.clone();
+        let name = entry.name.clone();
+        self.term.sftp.busy = true;
+        self.term.sftp.progress = None;
+        self.term.sftp.notice = format!("正在上传 {name}…");
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let result = session.upload(&local, &remote);
+            let _ = tx.send(SftpBgResult::TransferDone(result));
+        });
+    }
+
+    /// 回答当前显示的 SFTP 提问（覆盖 / 跳过 / 重试 / 从头重传 / 取消）：
+    /// 答完清掉提问，传输继续等 worker 的下一步事件。
+    fn sftp_answer_question(&mut self, choice: TransferChoice) {
+        let Some(question) = self.term.sftp.question.take() else {
+            return;
+        };
+        if let Some(session) = &self.term.sftp.session {
+            let _ = session.answer_question(
+                question.id(),
+                TransferAnswer::new(choice, false),
+            );
+        }
+    }
+
+    /// 传输历史记一条（最新的在前，最多留 8 条）。
+    fn sftp_history_push(&mut self, line: String) {
+        self.term.sftp.history.insert(0, line);
+        self.term.sftp.history.truncate(8);
+    }
+
+    /// 每 300ms Tick 里 drain SFTP 的后台结果和会话事件（只在终端页调）：
+    /// Opened → 记下会话、读本地目录，等 Connected 事件拿 home 再列
+    /// 远程目录；Listed → 远程列表；TransferDone → 记历史、刷新两栏；
+    /// Progress → 进度条；Question → 弹提问对话框；Disconnected →
+    /// 记一句提示。open 时 SSH 会话已被关掉的过期结果直接丢掉（刚开
+    /// 好的会话也随手关掉，不留孤儿 worker）。
+    fn sftp_poll(&mut self) {
+        while let Ok(result) = self.term.sftp.rx.try_recv() {
+            match result {
+                SftpBgResult::Opened(result) => {
+                    if !self.term.sftp.opening {
+                        if let Ok(session) = result {
+                            session.shutdown();
+                        }
+                        continue;
+                    }
+                    self.term.sftp.opening = false;
+                    match result {
+                        Ok(session) => {
+                            self.term.sftp.session = Some(session);
+                            self.term.sftp.open_error = None;
+                            self.sftp_refresh_local();
+                        }
+                        Err(e) => {
+                            self.term.sftp.session = None;
+                            self.term.sftp.for_session = None;
+                            self.term.sftp.open_error = Some(e);
+                        }
+                    }
+                }
+                SftpBgResult::Listed(result) => {
+                    self.term.sftp.remote_loading = false;
+                    match result {
+                        Ok(entries) => {
+                            self.term.sftp.remote_entries = entries;
+                            self.term.sftp.remote_error = None;
+                        }
+                        Err(e) => {
+                            self.term.sftp.remote_error = Some(e);
+                        }
+                    }
+                    if self
+                        .term
+                        .sftp
+                        .remote_selected
+                        .is_some_and(|i| i >= self.term.sftp.remote_entries.len())
+                    {
+                        self.term.sftp.remote_selected = None;
+                    }
+                }
+                SftpBgResult::TransferDone(result) => {
+                    self.term.sftp.busy = false;
+                    self.term.sftp.progress = None;
+                    match result {
+                        Ok(summary) => {
+                            let dir = if summary.direction == TransferDirection::Download {
+                                "下载"
+                            } else {
+                                "上传"
+                            };
+                            self.sftp_history_push(format!(
+                                "{dir}完成：成功 {} 个，跳过 {} 个，失败 {} 个",
+                                summary.succeeded, summary.skipped, summary.failed
+                            ));
+                            self.term.sftp.notice = if summary.is_success() {
+                                format!("{dir}完成")
+                            } else {
+                                format!("{dir}完成，但有 {} 个失败", summary.failed)
+                            };
+                            self.sftp_refresh_local();
+                            self.sftp_spawn_list();
+                        }
+                        Err(e) => {
+                            self.sftp_history_push(format!("传输失败：{e}"));
+                            self.term.sftp.notice = format!("传输失败：{e}");
+                        }
+                    }
+                }
+            }
+        }
+        let Some(session) = self.term.sftp.session.clone() else {
+            return;
+        };
+        while let Some(event) = session.try_recv() {
+            match event {
+                SftpEvent::Connected { home } => {
+                    self.term.sftp.connected = true;
+                    self.term.sftp.home = home.clone();
+                    if self.term.sftp.remote_dir.is_empty() {
+                        self.term.sftp.remote_dir = home;
+                    }
+                    self.term.sftp.notice = "SFTP 已连接".to_string();
+                    self.sftp_spawn_list();
+                }
+                SftpEvent::Disconnected(msg) => {
+                    self.term.sftp.connected = false;
+                    self.term.sftp.notice = msg;
+                }
+                SftpEvent::Progress(progress) => {
+                    let done = matches!(
+                        progress.phase(),
+                        TransferPhase::Completed | TransferPhase::Stopped
+                    );
+                    self.term.sftp.progress = Some(progress);
+                    if done {
+                        self.term.sftp.busy = false;
+                    }
+                }
+                SftpEvent::Question(question) => {
+                    self.term.sftp.question = Some(question);
+                }
+                SftpEvent::Notice(msg) => {
+                    self.term.sftp.notice = msg;
+                }
+                SftpEvent::Idle => {}
             }
         }
     }
@@ -2234,6 +3471,827 @@ impl App {
         .padding(10)
         .style(container::rounded_box)
         .into()
+    }
+
+    // ================= 终端页（Phase 1 + 0.3.0） =================
+    // 三个页签：本地终端 / SSH 终端 / SFTP。本地和 SSH 页签左侧是会话
+    // 列表（本地 + SSH 同一个列表），右侧是当前选中会话的画布；SSH 页签
+    // 右侧顶上还有一直显示的已保存主机列表。canvas 填满主区，外包
+    // mouse_area 收滚轮滚动回滚。
+
+    /// 终端页：页签（本地终端 / SSH 终端 / SFTP）+ 当前页签的内容 + 状态行。
+    /// 本地和 SSH 页签左侧都是会话列表（本地 + SSH 同一个列表），右侧是
+    /// 当前选中会话的画布；SFTP 页签是双栏文件面板。
+    fn terminal_page(&self) -> Element<'_, Message> {
+        let mut tabs_row = row![].spacing(8);
+        for (tab, label) in [
+            (TermTab::Local, "本地终端"),
+            (TermTab::Ssh, "SSH 终端"),
+            (TermTab::Sftp, "SFTP"),
+        ] {
+            let btn = button(text(label)).on_press(Message::TermTab(tab));
+            let btn = if tab == self.term.tab {
+                btn.style(button::primary)
+            } else {
+                btn.style(button::text)
+            };
+            tabs_row = tabs_row.push(btn);
+        }
+        let content = match self.term.tab {
+            TermTab::Local => self.term_local_view(),
+            TermTab::Ssh => self.term_ssh_view(),
+            TermTab::Sftp => self.term_sftp_view(),
+        };
+        container(
+            column![
+                tabs_row,
+                content,
+                text(&self.term.status_line).size(12),
+            ]
+            .spacing(10),
+        )
+        .padding(16)
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    /// 会话列表（本地和 SSH 页签左侧共用）：每行名字 + 状态，点一下切换，
+    /// × 关掉该会话；顶上是“新建终端”（只新增，不关已有的）。
+    fn term_session_list(&self) -> Element<'_, Message> {
+        let mut list = column![
+            text(format!("会话（{}）", self.term.sessions.len())).size(12),
+            button(text("＋ 新建终端"))
+                .on_press(Message::TermNewLocal)
+                .style(button::primary),
+        ]
+        .spacing(4);
+        for session in &self.term.sessions.sessions {
+            let status = match &session.status {
+                SessionStatus::Running => {
+                    // SSH 会话在收到第一批输出前显示“正在连接…”而不是“运行中”。
+                    match self.term.ssh_extras.get(&session.id) {
+                        Some(extra) => extra.status.clone(),
+                        None => "运行中".to_string(),
+                    }
+                }
+                SessionStatus::Exited(code) => match code {
+                    Some(c) => format!("已退出（{c}）"),
+                    None => "已退出".to_string(),
+                },
+                SessionStatus::Error(msg) => format!("错误：{msg}"),
+            };
+            let label = format!("{}\n{}", session.name, status);
+            let row_btn = button(text(label).size(12))
+                .on_press(Message::TermSessionSwitch(session.id))
+                .width(Fill);
+            let row_btn = if Some(session.id) == self.term.sessions.active_id {
+                row_btn.style(button::primary)
+            } else {
+                row_btn.style(button::text)
+            };
+            list = list.push(
+                row![
+                    row_btn,
+                    button(text("×").size(14))
+                        .on_press(Message::TermSessionClose(session.id)),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+        }
+        container(scrollable(list).height(Fill))
+            .width(Length::Fixed(200.0))
+            .into()
+    }
+
+    /// 当前选中会话的状态行文字（工具条里显示）。
+    fn term_active_state_text(&self) -> String {
+        let Some(session) = self
+            .term
+            .sessions
+            .active_id
+            .and_then(|id| self.term.sessions.get(id))
+        else {
+            return "没有会话".to_string();
+        };
+        match &session.status {
+            SessionStatus::Running => match self.term.ssh_extras.get(&session.id) {
+                Some(extra) => extra.status.clone(),
+                None => "运行中".to_string(),
+            },
+            SessionStatus::Exited(code) => match code {
+                Some(c) => format!("已退出（退出码 {c}）"),
+                None => "已退出".to_string(),
+            },
+            SessionStatus::Error(msg) => format!("错误：{msg}"),
+        }
+    }
+
+    /// 本地终端页签：左侧会话列表 + 右侧当前选中会话的画布。
+    fn term_local_view(&self) -> Element<'_, Message> {
+        let toolbar = row![text(self.term_active_state_text()).size(12)]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center);
+        let canvas_el = match self
+            .term
+            .sessions
+            .active_id
+            .and_then(|id| self.term.sessions.get(id))
+        {
+            Some(session) => self.term_canvas_wrapped(&session.term),
+            None => text("没有会话，点“新建终端”起一个。").size(14).into(),
+        };
+        row![
+            self.term_session_list(),
+            column![toolbar, canvas_el].spacing(8).height(Fill).width(Fill),
+        ]
+        .spacing(8)
+        .height(Fill)
+        .into()
+    }
+
+    /// SSH 终端页签：左侧会话列表；右侧顶上是已保存主机列表（一直显示，
+    /// 连上后也不藏），下面是连接表单或当前选中会话的画布。
+    fn term_ssh_view(&self) -> Element<'_, Message> {
+        let active = self
+            .term
+            .sessions
+            .active_id
+            .and_then(|id| self.term.sessions.get(id));
+        let active_is_ssh =
+            active.is_some_and(|s| s.kind == TermSessionKind::Ssh);
+        // 没连过 SSH、或者用户点了“＋ 新主机”时显示表单；否则显示画布。
+        let show_form = self.term.show_ssh_form || !active_is_ssh;
+        let right: Element<'_, Message> = if show_form {
+            self.term_ssh_form()
+        } else if let Some(session) = active {
+            let toolbar = row![
+                text(format!("已连接 {}", session.name)).size(14),
+                text(self.term_active_state_text()).size(12),
+                space::horizontal(),
+                button(text("＋ 新主机")).on_press(Message::TermSshNewForm),
+                button(text("断开")).on_press(Message::TermSshDisconnect),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center);
+            column![toolbar, self.term_canvas_wrapped(&session.term)]
+                .spacing(8)
+                .height(Fill)
+                .into()
+        } else {
+            text("没有会话，点“新建终端”起一个。").size(14).into()
+        };
+        row![
+            self.term_session_list(),
+            column![self.term_saved_hosts(), right]
+                .spacing(8)
+                .height(Fill)
+                .width(Fill),
+        ]
+        .spacing(8)
+        .height(Fill)
+        .into()
+    }
+
+    /// 已保存主机列表（SSH 页签右侧顶上，独立一块，一直显示）：
+    /// 每行 `user@host:port` + [连接]（填表并直接连）+ [删除]（去
+    /// hosts.json 里删掉）。行首的名字点一下只填进表单、不连。
+    fn term_saved_hosts(&self) -> Element<'_, Message> {
+        let mut saved = column![text("已保存的主机：").size(12)].spacing(4);
+        if self.term.hosts.is_empty() {
+            saved = saved.push(
+                text("还没有已保存的主机：连一次就会自动记下来。").size(12),
+            );
+        }
+        for (i, h) in self.term.hosts.iter().enumerate() {
+            let label = format!("{}@{}:{}", h.user, h.host, h.port);
+            saved = saved.push(
+                row![
+                    button(text(label).size(12))
+                        .on_press(Message::TermSshSavedHost(i))
+                        .width(Fill),
+                    button(text("连接").size(12))
+                        .on_press(Message::TermSshSavedConnect(i))
+                        .style(button::primary),
+                    button(text("删除").size(12))
+                        .on_press(Message::TermSshSavedDelete(i)),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+        }
+        container(saved)
+            .padding(8)
+            .style(container::rounded_box)
+            .width(Fill)
+            .into()
+    }
+
+    /// SSH 连接表单（SSH 页签里表单状态时显示；已有一路 SSH 会话时
+    /// 右上角有 [取消] 收起表单回画布）。
+    /// SSH 连接表单（SSH 页签里表单状态时显示；已有一路 SSH 会话时
+    /// 右上角有 [取消] 收起表单回画布）。已保存主机列表不在这里，
+    /// 在 `term_saved_hosts` 里单独一块、一直显示。
+    fn term_ssh_form(&self) -> Element<'_, Message> {
+        let f = &self.term.ssh_form;
+        let has_ssh = self
+            .term
+            .sessions
+            .sessions
+            .iter()
+            .any(|s| s.kind == TermSessionKind::Ssh);
+        let mut header = row![
+            text("连接 SSH 服务器").size(16),
+            space::horizontal(),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
+        if has_ssh {
+            header = header.push(button(text("取消")).on_press(Message::TermSshFormCancel));
+        }
+        let mut form = column![
+            header,
+            row![
+                text("主机：").size(14).width(Length::Fixed(80.0)),
+                text_input("example.com 或 IP", &f.host)
+                    .on_input(Message::TermSshHost)
+                    .padding(6)
+                    .width(Fill),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+            row![
+                text("端口：").size(14).width(Length::Fixed(80.0)),
+                text_input("22", &f.port)
+                    .on_input(Message::TermSshPort)
+                    .padding(6)
+                    .width(Length::Fixed(80.0)),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+            row![
+                text("用户名：").size(14).width(Length::Fixed(80.0)),
+                text_input("root", &f.user)
+                    .on_input(Message::TermSshUser)
+                    .padding(6)
+                    .width(Fill),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+            row![
+                text("认证方式：").size(14).width(Length::Fixed(80.0)),
+                pick_list(
+                    vec![SshAuthKind::Password, SshAuthKind::Key],
+                    Some(f.auth_kind),
+                    Message::TermSshAuthKind,
+                )
+                .width(Length::Fixed(140.0)),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        ]
+        .spacing(8);
+        match f.auth_kind {
+            SshAuthKind::Password => {
+                form = form.push(
+                    row![
+                        text("密码：").size(14).width(Length::Fixed(80.0)),
+                        text_input("", &f.password)
+                            .on_input(Message::TermSshPassword)
+                            .secure(true)
+                            .padding(6)
+                            .width(Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::alignment::Vertical::Center),
+                );
+            }
+            SshAuthKind::Key => {
+                form = form.push(
+                    row![
+                        text("密钥文件：").size(14).width(Length::Fixed(80.0)),
+                        text_input("~/.ssh/id_ed25519", &f.key_path)
+                            .on_input(Message::TermSshKeyPath)
+                            .padding(6)
+                            .width(Fill),
+                        button(text("浏览…")).on_press(Message::TermSshPickKey),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::alignment::Vertical::Center),
+                );
+                form = form.push(
+                    row![
+                        text("密钥口令：").size(14).width(Length::Fixed(80.0)),
+                        text_input("没有口令就留空", &f.password)
+                            .on_input(Message::TermSshPassword)
+                            .secure(true)
+                            .padding(6)
+                            .width(Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::alignment::Vertical::Center),
+                );
+            }
+        }
+        let can_connect = !f.connecting
+            && !f.host.trim().is_empty()
+            && !f.user.trim().is_empty();
+        form = form.push(
+            row![
+                button(text(if f.connecting { "正在连接…" } else { "连接" }))
+                    .on_press_maybe(can_connect.then_some(Message::TermSshConnect))
+                    .style(button::primary),
+                text("密码和密钥口令只留在内存里，不会写进 hosts.json。").size(12),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        );
+        container(form)
+            .padding(12)
+            .style(container::rounded_box)
+            .width(Fill)
+            .into()
+    }
+
+    /// 终端 canvas 外包一层收滚轮事件的 mouse_area：滚轮上（y>0）
+    /// 进历史 3 行，下（y<0）回到底 3 行；像素级滚轮按约 16px 一行折算。
+    /// 只滚当前页签的终端（看得见的 canvas 才收得到滚轮事件）。
+    fn term_canvas_wrapped<'a>(&self, term: &'a TermState) -> Element<'a, Message> {
+        mouse_area(term_canvas(term))
+            .on_scroll(|delta| {
+                let y = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => y,
+                    mouse::ScrollDelta::Pixels { y, .. } => y / 16.0,
+                };
+                let steps = if y > 0.0 {
+                    3
+                } else if y < 0.0 {
+                    -3
+                } else {
+                    0
+                };
+                Message::TermScroll(steps)
+            })
+            .into()
+    }
+
+    // ================= SFTP 双栏（0.3.0） =================
+    // 左本地、右远程；只有当前选中会话是已连接的 SSH 会话时才可用，
+    // 否则只显示提示。open / 列目录 / 传输都在后台线程跑，进度经
+    // SftpEvent 在 Tick 里显示；Conflict 等提问弹对话框。
+
+    /// SFTP 页签：没连 SSH 时只显示提示；连上了显示双栏 + 进度 + 历史。
+    fn term_sftp_view(&self) -> Element<'_, Message> {
+        let sftp = &self.term.sftp;
+        let active = self
+            .term
+            .sessions
+            .active_id
+            .and_then(|id| self.term.sessions.get(id));
+        let ssh_name = active
+            .filter(|s| s.kind == TermSessionKind::Ssh)
+            .map(|s| s.name.clone());
+        let usable = self.active_ssh_connection().is_some();
+        let hint: Element<'_, Message> = match (ssh_name, usable) {
+            (None, _) => text("先在 SSH 终端连上一台主机，再来这里传文件。")
+                .size(14)
+                .into(),
+            (Some(name), false) => text(format!("{name} 还在连接中，等它连上再来这里传文件。"))
+                .size(14)
+                .into(),
+            (Some(_), true) => text("").size(14).into(),
+        };
+        if !usable {
+            return container(
+                column![
+                    text("SFTP 文件传输").size(16),
+                    hint,
+                    text(&sftp.notice).size(12),
+                ]
+                .spacing(10),
+            )
+            .padding(16)
+            .width(Fill)
+            .height(Fill)
+            .into();
+        }
+        let endpoint = self
+            .active_ssh_connection()
+            .map(|(_, conn)| conn.endpoint)
+            .unwrap_or_default();
+        let toolbar = row![
+            text(format!("SFTP：{endpoint}")).size(14),
+            text(if sftp.connected {
+                "已连接"
+            } else if sftp.opening {
+                "正在打开…"
+            } else {
+                "未连接"
+            })
+            .size(12),
+            space::horizontal(),
+            if sftp.session.is_none() && !sftp.opening {
+                button(text("重新连接")).on_press(Message::SftpOpen)
+            } else {
+                button(text("断开 SFTP")).on_press(Message::SftpDisconnect)
+            },
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
+        let panes = row![
+            self.sftp_local_pane(),
+            self.sftp_remote_pane(),
+        ]
+        .spacing(8)
+        .height(Fill);
+        let transfer_row = row![
+            button(text("↓ 下载到本地"))
+                .on_press_maybe(
+                    (!sftp.busy
+                        && sftp.connected
+                        && sftp.remote_selected.is_some())
+                    .then_some(Message::SftpDownload),
+                )
+                .style(button::primary),
+            button(text("↑ 上传到远程"))
+                .on_press_maybe(
+                    (!sftp.busy && sftp.connected && sftp.local_selected.is_some())
+                        .then_some(Message::SftpUpload),
+                )
+                .style(button::primary),
+            if sftp.busy {
+                button(text("取消传输")).on_press(Message::SftpCancel)
+            } else {
+                button(text("取消传输"))
+            },
+            text(&sftp.notice).size(12),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
+        let mut col = column![toolbar, panes, transfer_row].spacing(8);
+        if let Some(progress) = &sftp.progress {
+            col = col.push(self.sftp_progress_view(progress));
+        } else if sftp.busy {
+            col = col.push(text("传输准备中…").size(12));
+        }
+        if let Some(err) = &sftp.open_error {
+            col = col.push(text(format!("打开 SFTP 失败：{err}")).size(12));
+        }
+        if !sftp.history.is_empty() {
+            let mut history = column![text("传输历史：").size(12)].spacing(2);
+            for line in &sftp.history {
+                history = history.push(text(line).size(12));
+            }
+            col = col.push(history);
+        }
+        container(col.spacing(8).height(Fill))
+            .padding(16)
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    /// SFTP 左栏：本地目录。行点一下选中（目录再点 [进入] 才进），
+    /// 目录名后面带 `/`，后面是大小。
+    fn sftp_local_pane(&self) -> Element<'_, Message> {
+        let sftp = &self.term.sftp;
+        let mut list = column![].spacing(2);
+        if let Some(err) = &sftp.local_error {
+            list = list.push(text(format!("读目录失败：{err}")).size(12));
+        }
+        for (i, entry) in sftp.local_entries.iter().enumerate() {
+            let label = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                format!("{}  ({})", entry.name, human_size(entry.size))
+            };
+            let btn = button(text(label).size(12))
+                .on_press(Message::SftpLocalSelect(i))
+                .width(Fill);
+            let btn = if sftp.local_selected == Some(i) {
+                btn.style(button::primary)
+            } else {
+                btn.style(button::text)
+            };
+            list = list.push(btn);
+        }
+        let enter_row = row![
+            button(text("进入选中目录"))
+                .on_press_maybe(
+                    sftp.local_selected
+                        .and_then(|i| sftp.local_entries.get(i))
+                        .is_some_and(|e| e.is_dir)
+                        .then_some(Message::SftpLocalEnter),
+                ),
+            text("点一行选中它，目录再点“进入选中目录”。").size(12),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
+        container(
+            column![
+                row![
+                    text("本地").size(14),
+                    space::horizontal(),
+                    button(text("上级")).on_press(Message::SftpLocalUp),
+                    button(text("刷新")).on_press(Message::SftpLocalRefresh),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+                text(format!("{}", sftp.local_dir.display())).size(12),
+                scrollable(list).height(Fill),
+                enter_row,
+            ]
+            .spacing(6)
+            .height(Fill),
+        )
+        .padding(8)
+        .style(container::rounded_box)
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    /// SFTP 右栏：远程目录。行点一下选中（目录再点 [进入] 才进）。
+    fn sftp_remote_pane(&self) -> Element<'_, Message> {
+        let sftp = &self.term.sftp;
+        let mut list = column![].spacing(2);
+        if sftp.remote_loading {
+            list = list.push(text("正在列出目录…").size(12));
+        }
+        if let Some(err) = &sftp.remote_error {
+            list = list.push(text(format!("读目录失败：{err}")).size(12));
+        }
+        for (i, entry) in sftp.remote_entries.iter().enumerate() {
+            let label = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                format!("{}  ({})", entry.name, human_size(entry.size))
+            };
+            let btn = button(text(label).size(12))
+                .on_press(Message::SftpRemoteSelect(i))
+                .width(Fill);
+            let btn = if sftp.remote_selected == Some(i) {
+                btn.style(button::primary)
+            } else {
+                btn.style(button::text)
+            };
+            list = list.push(btn);
+        }
+        let enter_row = row![
+            button(text("进入选中目录"))
+                .on_press_maybe(
+                    sftp.remote_selected
+                        .and_then(|i| sftp.remote_entries.get(i))
+                        .is_some_and(|e| e.is_dir)
+                        .then_some(Message::SftpRemoteEnter),
+                ),
+            text("点一行选中它，目录再点“进入选中目录”。").size(12),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
+        container(
+            column![
+                row![
+                    text("远程").size(14),
+                    space::horizontal(),
+                    button(text("上级")).on_press(Message::SftpRemoteUp),
+                    button(text("刷新")).on_press(Message::SftpRemoteRefresh),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+                text(if sftp.remote_dir.is_empty() {
+                    "（未连接）".to_string()
+                } else {
+                    sftp.remote_dir.clone()
+                })
+                .size(12),
+                scrollable(list).height(Fill),
+                enter_row,
+            ]
+            .spacing(6)
+            .height(Fill),
+        )
+        .padding(8)
+        .style(container::rounded_box)
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    /// SFTP 传输进度：进度条 + 百分比 + 当前文件名 + 速度。
+    /// 当前文件名只显示最后一段（remote_file_name），不显示全路径。
+    fn sftp_progress_view(&self, progress: &TransferProgress) -> Element<'_, Message> {
+        let pct = (progress.fraction() * 100.0).round() as u32;
+        let current = progress.current_source();
+        let shown = crate::term::sftp::remote_file_name(current)
+            .unwrap_or_else(|_| current.to_string());
+        let line = if current.is_empty() {
+            format!(
+                "传输中… {pct}%（{} / {}）",
+                human_size(progress.completed_bytes()),
+                human_size(progress.total_bytes()),
+            )
+        } else {
+            format!(
+                "{shown}  {pct}%（{} / {}，{}）",
+                human_size(progress.completed_bytes()),
+                human_size(progress.total_bytes()),
+                fmt_speed(progress.bytes_per_second() as f64),
+            )
+        };
+        column![
+            progress_bar(0.0..=1.0, progress.fraction()).girth(Length::Fixed(8.0)),
+            text(line).size(12),
+        ]
+        .spacing(4)
+        .into()
+    }
+
+    /// SFTP 传输提问弹窗（Conflict / InvalidResume / Error 三种）：
+    /// 覆盖 / 跳过 / 重试 / 从头重传 / 取消整批。Resume 提问不会到
+    /// 这里（sftp.rs 里自动答了断点续传）。
+    fn sftp_question_dialog(&self) -> Element<'_, Message> {
+        let Some(question) = &self.term.sftp.question else {
+            return container(text("")).into();
+        };
+        let (title, desc, buttons): (&str, String, Vec<(String, Message)>) = match question
+            .kind()
+        {
+            TransferQuestionKind::Conflict => (
+                "目标已存在",
+                format!(
+                    "{} 已存在，怎么办？",
+                    question.path()
+                ),
+                vec![
+                    ("覆盖".to_string(), Message::SftpAnswerOverwrite),
+                    ("跳过".to_string(), Message::SftpAnswerSkip),
+                    ("取消传输".to_string(), Message::SftpAnswerCancel),
+                ],
+            ),
+            TransferQuestionKind::InvalidResume => (
+                "断点续传记录对不上",
+                format!(
+                    "{} 的临时文件和续传记录对不上，从头重传还是跳过？",
+                    question.path()
+                ),
+                vec![
+                    ("从头重传".to_string(), Message::SftpAnswerRestart),
+                    ("跳过".to_string(), Message::SftpAnswerSkip),
+                    ("取消传输".to_string(), Message::SftpAnswerCancel),
+                ],
+            ),
+            TransferQuestionKind::Error => (
+                "传输遇到问题",
+                format!(
+                    "{}：{}",
+                    question.path(),
+                    question.message().error()
+                ),
+                vec![
+                    ("重试".to_string(), Message::SftpAnswerRetry),
+                    ("跳过".to_string(), Message::SftpAnswerSkip),
+                    ("取消传输".to_string(), Message::SftpAnswerCancel),
+                ],
+            ),
+            TransferQuestionKind::Resume => (
+                "断点续传",
+                format!("{} 有未完成的临时文件。", question.path()),
+                vec![
+                    ("继续传".to_string(), Message::SftpAnswerRetry),
+                    ("跳过".to_string(), Message::SftpAnswerSkip),
+                ],
+            ),
+        };
+        let mut row_btns = row![space::horizontal()].spacing(8);
+        for (i, (label, msg)) in buttons.into_iter().enumerate() {
+            let btn = button(text(label)).on_press(msg);
+            // 第一个是首选操作（覆盖 / 从头重传 / 重试），其余默认样式。
+            let btn = if i == 0 { btn.style(button::primary) } else { btn };
+            row_btns = row_btns.push(btn);
+        }
+        container(
+            column![
+                text(title).size(20),
+                text(desc).size(14),
+                row_btns,
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fixed(520.0))
+        .padding(16)
+        .style(container::rounded_box)
+        .into()
+    }
+    /// SSH 提问弹窗（stack+opaque 覆盖层，和别的弹窗同一套 modal）：
+    /// UnknownHost / HostKeyChanged 显示指纹 + [信任并保存][取消]；
+    /// Password / Passphrase 显示一个密码输入 + [确定][取消]。
+    fn term_prompt_dialog(&self) -> Element<'_, Message> {
+        let Some(prompt) = &self.term.prompt else {
+            // 调用方（view）只在 prompt 存在时才调这里，走不到这行。
+            return container(text("")).into();
+        };
+        let body: Element<'_, Message> = match prompt {
+            SshPrompt::UnknownHost {
+                host,
+                port,
+                algorithm,
+                fingerprint,
+                ..
+            } => column![
+                text("未知主机").size(20),
+                text(format!("首次连接 {host}:{port}，服务器主机密钥未见过。")).size(14),
+                label_row("算法", text(algorithm.clone()).size(14).into()),
+                label_row("指纹", text(fingerprint.clone()).size(12).into()),
+                text("确认指纹无误再信任：首次连接请通过其它渠道核对指纹，信任后会保存到 known_hosts。").size(12),
+                row![
+                    space::horizontal(),
+                    button(text("取消")).on_press(Message::TermPromptCancel),
+                    button(text("信任并保存"))
+                        .on_press(Message::TermPromptTrust)
+                        .style(button::primary),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .into(),
+            SshPrompt::HostKeyChanged {
+                host,
+                port,
+                fingerprint,
+                old_fingerprints,
+                ..
+            } => {
+                let mut col = column![
+                    text("主机密钥变了").size(20),
+                    text(format!("{host}:{port} 的主机密钥和保存的不一样，可能是服务器重装，也可能是中间人。核对无误再信任。"))
+                        .size(14),
+                    label_row("新指纹", text(fingerprint.clone()).size(12).into()),
+                ]
+                .spacing(10);
+                for old in old_fingerprints {
+                    col = col.push(label_row(
+                        "旧指纹",
+                        text(old.clone()).size(12).into(),
+                    ));
+                }
+                col = col.push(
+                    row![
+                        space::horizontal(),
+                        button(text("取消")).on_press(Message::TermPromptCancel),
+                        button(text("信任并保存"))
+                            .on_press(Message::TermPromptTrust)
+                            .style(button::primary),
+                    ]
+                    .spacing(8),
+                );
+                col.into()
+            }
+            SshPrompt::Password { .. } => column![
+                text("输入密码").size(20),
+                text("服务器要求输入登录密码（之前填的密码可能被拒绝了）。").size(14),
+                text_input("", &self.term.prompt_password)
+                    .on_input(Message::TermPromptPassword)
+                    .on_submit(Message::TermPromptSubmit)
+                    .secure(true)
+                    .padding(6),
+                row![
+                    space::horizontal(),
+                    button(text("取消")).on_press(Message::TermPromptCancel),
+                    button(text("确定"))
+                        .on_press(Message::TermPromptSubmit)
+                        .style(button::primary),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .into(),
+            SshPrompt::Passphrase { key_path, .. } => column![
+                text("输入密钥口令").size(20),
+                text(format!("私钥 {} 需要口令。", key_path.display())).size(14),
+                text_input("", &self.term.prompt_password)
+                    .on_input(Message::TermPromptPassword)
+                    .on_submit(Message::TermPromptSubmit)
+                    .secure(true)
+                    .padding(6),
+                row![
+                    space::horizontal(),
+                    button(text("取消")).on_press(Message::TermPromptCancel),
+                    button(text("确定"))
+                        .on_press(Message::TermPromptSubmit)
+                        .style(button::primary),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .into(),
+        };
+        container(body)
+            .width(Length::Fixed(520.0))
+            .padding(16)
+            .style(container::rounded_box)
+            .into()
     }
 
     /// 扩展页（照 egui 版 extensions_page）：嗅探服务卡片 + 安装浏览器扩展卡片。
@@ -3304,6 +5362,216 @@ mod tests {
     }
 
     #[test]
+    fn ssh_saved_host_roundtrip_save_reload_dedup_and_fill() {
+        // hosts.json 链路：保存 → 写盘 → 新 App 重载 → 去重 → 点一下填进表单。
+        // 数据目录用临时 HOME（照 telegram 测试的做法），不碰真 ~/.hapcd/。
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-hosts-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+
+        let mut app = App::new();
+        app.term_ensure_hosts();
+        assert!(app.term.hosts.is_empty(), "新数据目录里应没有已保存主机");
+        app.term_remember_host("43.108.96.51".to_string(), 22, "root".to_string());
+        assert_eq!(app.term.hosts.len(), 1);
+        // 写盘了：文件存在且内容就是这一条（只存三项，不存密码）
+        let text = std::fs::read_to_string(term_hosts_path()).expect("hosts.json 应已写盘");
+        let saved: Vec<SavedHost> = serde_json::from_str(&text).expect("hosts.json 应是合法 JSON");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].host, "43.108.96.51");
+        assert_eq!(saved[0].port, 22);
+        assert_eq!(saved[0].user, "root");
+
+        // 新 App（模拟重启）重载：列表里有它
+        let mut app2 = App::new();
+        app2.term_ensure_hosts();
+        assert_eq!(app2.term.hosts.len(), 1);
+        assert_eq!(app2.term.hosts[0].host, "43.108.96.51");
+        assert_eq!(app2.term.hosts[0].port, 22);
+        assert_eq!(app2.term.hosts[0].user, "root");
+
+        // 去重：同一 host+port+user 再记一次，不重复存，文件里也只有一条
+        app2.term_remember_host("43.108.96.51".to_string(), 22, "root".to_string());
+        assert_eq!(app2.term.hosts.len(), 1);
+        let text = std::fs::read_to_string(term_hosts_path()).unwrap();
+        let saved: Vec<SavedHost> = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved.len(), 1);
+
+        // 点一下已保存主机：填进表单
+        let _ = app2.update(Message::TermSshSavedHost(0));
+        assert_eq!(app2.term.ssh_form.host, "43.108.96.51");
+        assert_eq!(app2.term.ssh_form.port, "22");
+        assert_eq!(app2.term.ssh_form.user, "root");
+
+        // [删除]：再记一条 127.0.0.1:1，删掉第一条，内存和文件里都只剩第二条。
+        app2.term_remember_host("127.0.0.1".to_string(), 1, "root".to_string());
+        assert_eq!(app2.term.hosts.len(), 2);
+        let _ = app2.update(Message::TermSshSavedDelete(0));
+        assert_eq!(app2.term.hosts.len(), 1);
+        assert_eq!(app2.term.hosts[0].host, "127.0.0.1");
+        let text = std::fs::read_to_string(term_hosts_path()).unwrap();
+        let saved: Vec<SavedHost> = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].host, "127.0.0.1");
+
+        // [连接]：填进表单 + 登记了一路 SSH 会话（正在连接）。
+        // 连 127.0.0.1:1（没人听）立刻报连接错误，验证新的 SSH 登记 +
+        // Tick drain + 出错清理整条链路；不要连真主机。
+        let _ = app2.update(Message::TermSshSavedConnect(0));
+        assert_eq!(app2.term.ssh_form.host, "127.0.0.1");
+        assert_eq!(app2.term.ssh_form.port, "1");
+        assert_eq!(app2.term.ssh_form.user, "root");
+        assert_eq!(app2.term.sessions.len(), 1);
+        let id = app2.term.sessions.active_id.unwrap();
+        assert_eq!(
+            app2.term.sessions.get(id).unwrap().name,
+            "root@127.0.0.1:1"
+        );
+        assert!(app2.term.ssh_extras.contains_key(&id));
+
+        // 等连接失败的事件被 Tick drain：会话留在列表里标错误，
+        // 提问通道已清理，状态行写了连接失败。
+        let mut failed = false;
+        for _ in 0..50 {
+            app2.term_poll_events();
+            if let SessionStatus::Error(_) = &app2.term.sessions.get(id).unwrap().status {
+                failed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(failed, "连接 127.0.0.1:1 应该很快失败");
+        assert!(!app2.term.ssh_extras.contains_key(&id));
+        assert!(
+            app2.term.status_line.contains("127.0.0.1"),
+            "状态行应写连接失败：{}",
+            app2.term.status_line
+        );
+
+        let _ = app2.update(Message::TermSessionClose(id));
+        assert!(app2.term.sessions.is_empty());
+    }
+
+    #[test]
+    fn term_new_local_spawns_three_switch_and_close_middle() {
+        // 0.3.0 多会话：点三次“新建终端”得三个本地终端（名字 1/2/3，
+        // 编号永不复用），切到中间再关掉它不影响另外两个。
+        if !std::path::Path::new("/bin/bash").exists() {
+            return;
+        }
+        // 注意：这个测试不碰 hosts.json / 数据目录，所以不改 HOME
+        //（并行跑的其他测试会改 HOME，改了反而互相干扰）。
+        let mut app = App::new();
+        let _ = app.update(Message::TermNewLocal);
+        let _ = app.update(Message::TermNewLocal);
+        let _ = app.update(Message::TermNewLocal);
+        assert_eq!(app.term.sessions.len(), 3);
+        let ids: Vec<u64> = app
+            .term
+            .sessions
+            .sessions
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(app.term.sessions.get(ids[0]).unwrap().name, "本地终端 1");
+        assert_eq!(app.term.sessions.get(ids[1]).unwrap().name, "本地终端 2");
+        assert_eq!(app.term.sessions.get(ids[2]).unwrap().name, "本地终端 3");
+        assert_eq!(app.term.sessions.active_id, Some(ids[2]));
+
+        // 切到中间再关掉它：剩下 1 和 3，当前选中回到 3。
+        let _ = app.update(Message::TermSessionSwitch(ids[1]));
+        assert_eq!(app.term.sessions.active_id, Some(ids[1]));
+        let _ = app.update(Message::TermSessionClose(ids[1]));
+        assert_eq!(app.term.sessions.len(), 2);
+        assert!(app.term.sessions.get(ids[1]).is_none());
+        assert_eq!(app.term.sessions.active_id, Some(ids[2]));
+        assert_eq!(app.term.sessions.get(ids[0]).unwrap().name, "本地终端 1");
+        assert_eq!(app.term.sessions.get(ids[2]).unwrap().name, "本地终端 3");
+
+        // 再新建一个：编号是 4，不是复用的 2。
+        let _ = app.update(Message::TermNewLocal);
+        assert_eq!(app.term.sessions.len(), 3);
+        let active = app.term.sessions.active_id.unwrap();
+        assert_eq!(
+            app.term.sessions.get(active).unwrap().name,
+            "本地终端 4"
+        );
+
+        // 收尾：全关掉，不留 shell。
+        for id in app
+            .term
+            .sessions
+            .sessions
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<u64>>()
+        {
+            let _ = app.update(Message::TermSessionClose(id));
+        }
+        assert!(app.term.sessions.is_empty());
+    }
+
+    #[test]
+    fn sftp_panel_needs_connected_ssh_and_local_pane_navigates() {
+        // SFTP 面板：没连 SSH 时打不开（也不报错）；本地栏不依赖
+        // 服务器，进目录 / 回上级直接走 std::fs。
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-sftp-panel-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("a.txt"), b"hi").unwrap();
+        // 注意：不改 HOME（并行跑的其他测试会改 HOME）；本地栏的目录
+        // 直接指到 tmp 上，照样覆盖进目录 / 回上级的逻辑。
+        let mut app = App::new();
+        app.term.sftp.local_dir = tmp.clone();
+        assert!(app.active_ssh_connection().is_none());
+        app.sftp_maybe_open();
+        assert!(!app.term.sftp.opening);
+        assert!(app.term.sftp.session.is_none());
+
+        // 切到 SFTP 页签：当前没有 SSH 会话，同样打不开。
+        let _ = app.update(Message::TermTab(TermTab::Sftp));
+        assert!(!app.term.sftp.opening);
+        assert!(app.term.sftp.session.is_none());
+
+        // 本地栏：HOME 就是 tmp，刷新后看到 a.txt 和 sub。
+        app.sftp_refresh_local();
+        assert!(app.term.sftp.local_error.is_none());
+        assert_eq!(app.term.sftp.local_entries.len(), 2);
+        let sub_idx = app
+            .term
+            .sftp
+            .local_entries
+            .iter()
+            .position(|e| e.name == "sub")
+            .unwrap();
+        assert!(app.term.sftp.local_entries[sub_idx].is_dir);
+
+        // 选中 sub 再 [进入]：目录变了；[上级]：回来了。
+        let _ = app.update(Message::SftpLocalSelect(sub_idx));
+        let _ = app.update(Message::SftpLocalEnter);
+        assert_eq!(app.term.sftp.local_dir, tmp.join("sub"));
+        assert!(app.term.sftp.local_entries.is_empty());
+        let _ = app.update(Message::SftpLocalUp);
+        assert_eq!(app.term.sftp.local_dir, tmp);
+        assert_eq!(app.term.sftp.local_entries.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn split_create_urls_one_per_line_skips_blanks() {
         assert_eq!(
             split_create_urls(
@@ -3322,3 +5590,4 @@ mod tests {
         assert!(split_create_urls("  \n \n").is_empty());
     }
 }
+

@@ -25,6 +25,7 @@ mod queue;
 mod serve;
 mod stream;
 mod telegram;
+mod term;
 mod update;
 mod yt;
 
