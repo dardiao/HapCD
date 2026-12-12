@@ -1,0 +1,1649 @@
+//! HapCD Telegram 模块：纯 Rust 实现（grammers MTProto 客户端）。
+//!
+//! 0.11.0 起不再用 Python 桥：Telegram 下载是 HapCD 原生功能，整个程序只有
+//! Rust 一种语言。登录会话存在 ~/.hapcd/tg.session（grammers SQLite），
+//! 配置存在 ~/.hapcd/tg_config.json，队列存在 ~/.hapcd/tg_queue.json。
+//!
+//! 注意：grammers 的会话格式跟 Telethon 不通用，桌面版 tg_downloader 的
+//! ~/.tg_downloader/tg_download.session 不能直接拿来用，第一次要在 HapCD 里
+//! 重新登录一次（手机号 + 验证码，之后就不用了）。api_id / api_hash / 手机号 /
+//! 保存位置会从桌面版的 ~/.tg_downloader/config.json 自动搬一次，不用重新填。
+
+use grammers_client::media::{Document, Media};
+use grammers_client::sender::SenderPool;
+use grammers_client::{Client, SignInError};
+use grammers_session::storages::SqliteSession;
+use grammers_session::types::PeerRef;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver, Sender as StdSender};
+use std::time::Instant;
+use tokio::sync::{mpsc as TokioMpsc, Mutex};
+
+/// 桥发来的事件（GUI 每帧 drain 一次，更新 Telegram 界面状态）。
+#[derive(Debug, Clone)]
+pub enum TgEvent {
+    Ready,
+    Status {
+        api_id: String,
+        api_hash: String,
+        phone: String,
+        save_dir: String,
+        remember_session: bool,
+    },
+    Authorized(bool),
+    CodeSent,
+    SignedIn(bool),
+    NeedPassword,
+    Error {
+        op: String,
+        message: String,
+    },
+    Dialogs(Vec<TgDialog>),
+    Videos {
+        group_id: i64,
+        videos: Vec<TgVideo>,
+    },
+    Queue(Vec<TgQueueItem>),
+    Progress {
+        msg_id: i64,
+        downloaded: u64,
+        total: u64,
+        speed: f64,
+        avg: f64,
+        status: String,
+    },
+    Fatal(String),
+    Ok,
+}
+
+#[derive(Debug, Clone)]
+pub struct TgDialog {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TgVideo {
+    pub msg_id: i64,
+    pub group_id: i64,
+    pub date: String,
+    pub size: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TgQueueItem {
+    pub msg_id: i64,
+    pub group_id: i64,
+    pub size: u64,
+    pub text: String,
+    pub date: String,
+    pub status: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub speed: f64,
+    pub avg: f64,
+    pub out_path: String,
+    pub finish_time: Option<String>,
+    pub error: String,
+    pub paused: bool,
+    /// 并行下载时，每路的下一个块序号（TG_DL_WORKERS 路）；空 = 还没开始或旧的单线程数据
+    pub dl_ranges: Vec<u64>,
+}
+
+// ---------- 文件位置 ----------
+
+fn tg_data_dir() -> PathBuf {
+    crate::yt::data_dir()
+}
+
+fn session_path() -> PathBuf {
+    tg_data_dir().join("tg.session")
+}
+
+fn config_path() -> PathBuf {
+    tg_data_dir().join("tg_config.json")
+}
+
+fn queue_path() -> PathBuf {
+    tg_data_dir().join("tg_queue.json")
+}
+
+fn legacy_config_path() -> PathBuf {
+    crate::yt::home_dir().join(".tg_downloader").join("config.json")
+}
+
+/// 桌面版 Python 程序的队列文件（~/.tg_downloader/queue.json）。
+fn py_queue_path() -> PathBuf {
+    crate::yt::home_dir().join(".tg_downloader").join("queue.json")
+}
+
+// ---------- 配置 ----------
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TgConfig {
+    api_id: String,
+    api_hash: String,
+    phone: String,
+    save_dir: String,
+    remember_session: bool,
+}
+
+impl Default for TgConfig {
+    fn default() -> Self {
+        Self {
+            api_id: String::new(),
+            api_hash: String::new(),
+            phone: String::new(),
+            save_dir: String::new(),
+            remember_session: true,
+        }
+    }
+}
+
+impl TgConfig {
+    /// 读配置：先看 ~/.hapcd/tg_config.json；里面空着的项（api_id / api_hash /
+    /// 手机号 / 保存位置）再从桌面版的 ~/.tg_downloader/config.json 补一次，
+    /// 这样桌面版填过的就不用重新填。补完就存一份，下次直接读自己的。
+    fn load() -> Self {
+        let mut cfg = TgConfig::default();
+        if let Ok(data) = std::fs::read(config_path()) {
+            if let Ok(c) = serde_json::from_slice::<TgConfig>(&data) {
+                cfg = c;
+            }
+        }
+        // 空项从桌面版配置补（桌面版已经登录过的机器，api 直接搬过来）
+        let need_migrate = cfg.api_id.trim().is_empty()
+            || cfg.api_hash.trim().is_empty()
+            || cfg.phone.trim().is_empty()
+            || cfg.save_dir.trim().is_empty();
+        if need_migrate {
+            if let Ok(data) = std::fs::read(legacy_config_path()) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&data) {
+                    let mut changed = false;
+                    if cfg.api_id.trim().is_empty() {
+                        if let Some(s) = v["api_id"].as_str() {
+                            cfg.api_id = s.to_string();
+                            changed = true;
+                        } else if let Some(n) = v["api_id"].as_i64() {
+                            cfg.api_id = n.to_string();
+                            changed = true;
+                        }
+                    }
+                    if cfg.api_hash.trim().is_empty() {
+                        if let Some(s) = v["api_hash"].as_str() {
+                            cfg.api_hash = s.to_string();
+                            changed = true;
+                        }
+                    }
+                    if cfg.phone.trim().is_empty() {
+                        if let Some(s) = v["phone"].as_str() {
+                            cfg.phone = s.to_string();
+                            changed = true;
+                        }
+                    }
+                    if cfg.save_dir.trim().is_empty() {
+                        if let Some(s) = v["save_dir"].as_str() {
+                            cfg.save_dir = s.to_string();
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cfg.save();
+                    }
+                }
+            }
+        }
+        if cfg.save_dir.is_empty() {
+            cfg.save_dir = crate::yt::home_dir()
+                .join("Desktop")
+                .to_string_lossy()
+                .to_string();
+        }
+        cfg
+    }
+
+    fn save(&self) {
+        let dir = tg_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(config_path(), text);
+        }
+    }
+}
+
+// ---------- 共享状态（命令循环 + 下载泵共用） ----------
+
+struct Shared {
+    ev_tx: StdSender<TgEvent>,
+    config: TgConfig,
+    client: Option<Client>,
+    login_token: Option<grammers_client::client::LoginToken>,
+    password_token: Option<grammers_client::client::PasswordToken>,
+    peers: HashMap<i64, PeerRef>,
+    queue: Vec<TgQueueItem>,
+    dl_running: bool,
+    dl_active: Option<i64>,
+}
+
+impl Shared {
+    fn emit(&self, ev: TgEvent) {
+        let _ = self.ev_tx.send(ev);
+    }
+
+    fn emit_status(&self) {
+        self.emit(TgEvent::Status {
+            api_id: self.config.api_id.clone(),
+            api_hash: self.config.api_hash.clone(),
+            phone: self.config.phone.clone(),
+            save_dir: self.config.save_dir.clone(),
+            remember_session: self.config.remember_session,
+        });
+    }
+
+    fn emit_queue(&self) {
+        self.emit(TgEvent::Queue(self.queue.clone()));
+    }
+
+    fn save_queue(&self) {
+        let dir = tg_data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let data: Vec<Value> = self
+            .queue
+            .iter()
+            .filter(|i| i.status != "已完成")
+            .map(|i| {
+                serde_json::json!({
+                    "msg_id": i.msg_id, "group_id": i.group_id, "size": i.size,
+                    "text": i.text, "date": i.date, "status": i.status,
+                    "downloaded": i.downloaded, "out_path": i.out_path,
+                    "paused": i.paused, "finish_time": i.finish_time,
+                    "dl_ranges": i.dl_ranges,
+                })
+            })
+            .collect();
+        if let Ok(text) = serde_json::to_string_pretty(&data) {
+            let _ = std::fs::write(queue_path(), text);
+        }
+    }
+
+    fn load_queue(&mut self) {
+        let Ok(data) = std::fs::read(queue_path()) else {
+            return;
+        };
+        let Ok(list) = serde_json::from_slice::<Vec<Value>>(&data) else {
+            return;
+        };
+        for d in list {
+            let Some(msg_id) = d["msg_id"].as_i64() else {
+                continue;
+            };
+            let mut item = TgQueueItem {
+                msg_id,
+                group_id: d["group_id"].as_i64().unwrap_or(0),
+                size: d["size"].as_u64().unwrap_or(0),
+                text: d["text"].as_str().unwrap_or("").to_string(),
+                date: d["date"].as_str().unwrap_or("").to_string(),
+                status: d["status"].as_str().unwrap_or("等待中").to_string(),
+                downloaded: d["downloaded"].as_u64().unwrap_or(0),
+                total: d["size"].as_u64().unwrap_or(0),
+                speed: 0.0,
+                avg: 0.0,
+                out_path: d["out_path"].as_str().unwrap_or("").to_string(),
+                finish_time: d["finish_time"].as_str().map(|s| s.to_string()),
+                error: String::new(),
+                paused: d["paused"].as_bool().unwrap_or(false),
+                dl_ranges: d["dl_ranges"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+                    .unwrap_or_default(),
+            };
+            if item.status == "下载中" {
+                item.status = "已暂停".to_string();
+                item.paused = true;
+            }
+            self.queue.push(item);
+        }
+    }
+
+    /// 从桌面版 Python 程序（~/.tg_downloader/queue.json）把未完成的任务搬进来。
+    /// 只认没下完的：已完成/已取消跳过；Python 那边正在下的（“下载中”）先记成已暂停，
+    /// 不自动开下，免得两边同时写同一个文件。已下字节以 out_path 文件的实际大小为准，
+    /// 跟 Python 版自己的恢复逻辑一样，0.11.5 的并行续传能从这个连续前缀接着下。
+    /// 返回搬进来的条数（0 = 没有可搬的）。按 msg_id 去重，多次启动不会重复搬。
+    fn import_py_queue(&mut self) -> usize {
+        let Ok(data) = std::fs::read(py_queue_path()) else {
+            return 0;
+        };
+        let Ok(list) = serde_json::from_slice::<Vec<Value>>(&data) else {
+            return 0;
+        };
+        self.merge_py_items(list)
+    }
+
+    /// 把桌面版 Python 队列里的一批条目并进当前队列（去重、状态换算、断点按文件大小算）。
+    fn merge_py_items(&mut self, list: Vec<Value>) -> usize {
+        let mut added = 0;
+        for d in list {
+            let Some(msg_id) = d["msg_id"].as_i64() else {
+                continue;
+            };
+            if self.queue.iter().any(|i| i.msg_id == msg_id) {
+                continue;
+            }
+            let py_status = d["status"].as_str().unwrap_or("等待中");
+            if py_status == "已完成" || py_status == "已取消" {
+                continue;
+            }
+            let size = d["size"].as_u64().unwrap_or(0);
+            let out_path = d["out_path"].as_str().unwrap_or("").to_string();
+            // 已下字节 = 文件实际大小（不超过总大小），文件没了就从 0 开始
+            let downloaded = if out_path.is_empty() {
+                0
+            } else {
+                std::fs::metadata(&out_path)
+                    .map(|m| m.len().min(size))
+                    .unwrap_or(0)
+            };
+            let (status, paused) = match py_status {
+                "已暂停" | "下载中" => ("已暂停".to_string(), true),
+                "失败" => ("等待中".to_string(), false),
+                _ => ("等待中".to_string(), false),
+            };
+            self.queue.push(TgQueueItem {
+                msg_id,
+                group_id: d["group_id"].as_i64().unwrap_or(0),
+                size,
+                text: d["text"].as_str().unwrap_or("").to_string(),
+                date: d["date"].as_str().unwrap_or("").to_string(),
+                status,
+                downloaded,
+                total: size,
+                speed: 0.0,
+                avg: 0.0,
+                out_path,
+                finish_time: d["finish_time"].as_str().map(|s| s.to_string()),
+                error: String::new(),
+                paused,
+                dl_ranges: Vec::new(),
+            });
+            added += 1;
+        }
+        added
+    }
+}
+
+// ---------- 小工具 ----------
+
+fn video_display_text(text: &str, name: &str) -> String {
+    let t = text.trim();
+    if !t.is_empty() {
+        return t.chars().take(80).collect();
+    }
+    name.chars().take(80).collect()
+}
+
+/// 是不是视频文件：mime 是 video，或文件名是视频后缀，或文档带 Video 属性。
+/// 跟原来桌面版的筛选口径一致（还要再加 size > 5MB 那道）。
+fn is_video_document(doc: &Document) -> bool {
+    if let Some(mime) = doc.mime_type() {
+        if mime.contains("video") {
+            return true;
+        }
+    }
+    if let Some(name) = doc.name() {
+        let lower = name.to_lowercase();
+        if lower.ends_with(".mp4")
+            || lower.ends_with(".mov")
+            || lower.ends_with(".mkv")
+            || lower.ends_with(".avi")
+            || lower.ends_with(".webm")
+        {
+            return true;
+        }
+    }
+    // 文档属性里带 Video（duration 只能区分音视频，Video 属性才准）
+    if let Some(tl_doc) = doc.raw.document.as_ref() {
+        if let grammers_client::tl::enums::Document::Document(d) = tl_doc {
+            for attr in &d.attributes {
+                if matches!(
+                    attr,
+                    grammers_client::tl::enums::DocumentAttribute::Video(_)
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn fmt_tg_date(ts: jiff::Timestamp) -> String {
+    let secs = ts.as_second();
+    match chrono::DateTime::from_timestamp(secs, 0) {
+        Some(dt) => dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+        None => String::new(),
+    }
+}
+
+fn make_out_path(config: &TgConfig, msg_id: i64) -> PathBuf {
+    let dir = if config.save_dir.is_empty() {
+        crate::yt::home_dir().join("Desktop")
+    } else {
+        PathBuf::from(&config.save_dir)
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let suffix: String = (0..6)
+        .map(|_| {
+            const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+            CHARS[(rand_byte() as usize) % CHARS.len()] as char
+        })
+        .collect();
+    dir.join(format!("tg_video_{msg_id}_{suffix}.mp4"))
+}
+
+fn rand_byte() -> u8 {
+    // 不用再拉一个 rand 依赖：拿纳秒时间戳拌一下，6 位随机后缀够用了
+    (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0)
+        % 256) as u8
+}
+
+const CHUNK: i64 = 512 * 1024; // grammers 默认块大小（MAX_CHUNK_SIZE），断点续传按块对齐
+
+// ---------- 客户端 ----------
+
+/// 客户端没起来就建一个（要 api_id / api_hash）。建好后 runner 一直跑着，
+///
+/// 会话自动写进 ~/.hapcd/tg.session（SQLite），下次打开不用重新登录。
+async fn ensure_client(shared: &Arc<Mutex<Shared>>) -> Result<Client, String> {
+    {
+        let s = shared.lock().await;
+        if let Some(c) = &s.client {
+            return Ok(c.clone());
+        }
+    }
+    let (api_id, api_hash) = {
+        let s = shared.lock().await;
+        (s.config.api_id.trim().to_string(), s.config.api_hash.trim().to_string())
+    };
+    if api_id.is_empty() || api_hash.is_empty() {
+        return Err("先填 api_id 和 api_hash".to_string());
+    }
+    let api_id: i32 = api_id
+        .parse()
+        .map_err(|_| "api_id 不是数字，请检查".to_string())?;
+    let dir = tg_data_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("建数据目录失败：{e}"))?;
+    let session = Arc::new(
+        SqliteSession::open(session_path())
+            .await
+            .map_err(|e| format!("打不开会话文件：{e}"))?,
+    );
+    let SenderPool { runner, handle, .. } = SenderPool::new(Arc::clone(&session), api_id);
+    let client = Client::new(handle);
+    tokio::spawn(runner.run());
+    {
+        let mut s = shared.lock().await;
+        s.client = Some(client.clone());
+    }
+    Ok(client)
+}
+
+async fn is_authorized(shared: &Arc<Mutex<Shared>>) -> bool {
+    let client = match ensure_client(shared).await {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    client.is_authorized().await.unwrap_or(false)
+}
+
+// ---------- 下载 ----------
+
+/// 下一项：按块循环写文件，中途可暂停/取消，断点续传从已有的部分文件大小开始。
+/// 返回 Ok(()) = 下完了；Err(Paused) / Err(Cancelled) / Err(msg) = 停下了。
+enum DlOutcome {
+    Done,
+    Paused,
+    Cancelled,
+    Failed(String),
+}
+
+/// 并行下载的路数。MTProto 单连接限速，4 路并行一般能跑满家用宽带；
+/// 开太多路反而容易被 Telegram 限流，4 是个保守值。
+const TG_DL_WORKERS: usize = 4;
+
+/// 第 c 块的实际字节数（最后一块可能不足 512KB）。
+fn chunk_len(c: i64, total: u64) -> u64 {
+    let start = c as u64 * CHUNK as u64;
+    if start >= total {
+        0
+    } else {
+        (CHUNK as u64).min(total - start)
+    }
+}
+
+/// 把 total_chunks 块尽量均分成 workers 路连续区间（每路 [start, end)）。
+fn split_ranges(total_chunks: i64, workers: usize) -> Vec<(i64, i64)> {
+    let workers = workers.max(1) as i64;
+    let mut ranges = Vec::with_capacity(workers as usize);
+    let base = total_chunks / workers;
+    let rem = total_chunks % workers;
+    let mut cur = 0i64;
+    for w in 0..workers {
+        let n = base + if w < rem { 1 } else { 0 };
+        ranges.push((cur, cur + n));
+        cur += n;
+    }
+    ranges
+}
+
+async fn download_one(
+    shared: &Arc<Mutex<Shared>>,
+    item: &TgQueueItem,
+    ev_tx: &StdSender<TgEvent>,
+) -> DlOutcome {
+    let client = match ensure_client(shared).await {
+        Ok(c) => c,
+        Err(e) => return DlOutcome::Failed(e),
+    };
+    let peer = {
+        let s = shared.lock().await;
+        s.peers.get(&item.group_id).copied()
+    };
+    let Some(peer) = peer else {
+        return DlOutcome::Failed("这个群不在列表里，点一下“刷新群列表”再试".to_string());
+    };
+    let msgs = match client.get_messages_by_id(peer, &[item.msg_id as i32]).await {
+        Ok(m) => m,
+        Err(e) => return DlOutcome::Failed(format!("找消息失败：{e}")),
+    };
+    let Some(Some(msg)) = msgs.into_iter().next() else {
+        return DlOutcome::Failed(format!("找不到消息 {}，可能已被删除", item.msg_id));
+    };
+    let Some(media) = msg.media() else {
+        return DlOutcome::Failed("这条消息没有媒体文件".to_string());
+    };
+    let total = match &media {
+        Media::Document(d) => d.size().unwrap_or(item.size as usize) as u64,
+        // 只下视频（Document），其他媒体不会走到这里；真走到了就用队列里记的大小
+        _ => item.size,
+    };
+    if total == 0 {
+        return DlOutcome::Failed("这个视频大小是 0，下不了".to_string());
+    }
+    let out_path = if item.out_path.is_empty() {
+        let cfg = shared.lock().await.config.clone();
+        make_out_path(&cfg, item.msg_id)
+    } else {
+        PathBuf::from(&item.out_path)
+    };
+    // ---- 分块：总块数按 512KB 切，分成 TG_DL_WORKERS 路连续区间 ----
+    let total_chunks = ((total + CHUNK as u64 - 1) / CHUNK as u64).max(1) as i64;
+    let workers = (TG_DL_WORKERS as i64).min(total_chunks).max(1) as usize;
+    let ranges = split_ranges(total_chunks, workers);
+    // ---- 每路的下一个块：优先用队列里存的 dl_ranges（断点续传）；
+    // 没有就是旧的单线程数据，文件是连续前缀，已下块数 = 文件大小 / 512KB ----
+    let existing = std::fs::metadata(&out_path).map(|m| m.len() as i64).unwrap_or(0);
+    let mut next_chunks: Vec<i64> = Vec::with_capacity(workers);
+    if item.dl_ranges.len() == workers {
+        for (w, &(s, e)) in ranges.iter().enumerate() {
+            next_chunks.push((item.dl_ranges[w] as i64).clamp(s, e));
+        }
+    } else {
+        let done_chunks = (existing / CHUNK).max(0);
+        for &(s, e) in &ranges {
+            next_chunks.push(done_chunks.clamp(s, e));
+        }
+    }
+    // ---- 预分配文件到 total（稀疏文件），保留已有内容，洞以后由各路填 ----
+    {
+        let f = match std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(&out_path)
+        {
+            Ok(f) => f,
+            Err(e) => return DlOutcome::Failed(format!("打不开保存文件：{e}")),
+        };
+        if let Err(e) = f.set_len(total) {
+            return DlOutcome::Failed(format!("预分配文件失败：{e}"));
+        }
+    }
+    // 已下载字节数（从每路 next_chunk 推导，只算整块写完的）
+    let mut downloaded0: u64 = 0;
+    for (w, &(s, _)) in ranges.iter().enumerate() {
+        for c in s..next_chunks[w] {
+            downloaded0 += chunk_len(c, total);
+        }
+    }
+    let downloaded = Arc::new(std::sync::atomic::AtomicU64::new(downloaded0));
+    // 每路的下一个块（各路写完一块就推进，暂停/续传都靠它）
+    let next_shared = Arc::new(Mutex::new(next_chunks.clone()));
+    let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start_t = Instant::now();
+    // ---- 进度上报：每 500ms 把各路进度汇总到队列项 + 发事件 ----
+    let reporter = {
+        let shared = Arc::clone(shared);
+        let downloaded = Arc::clone(&downloaded);
+        let next_shared = Arc::clone(&next_shared);
+        let done_flag = Arc::clone(&done_flag);
+        let ev_tx = ev_tx.clone();
+        let msg_id = item.msg_id;
+        tokio::spawn(async move {
+            let mut last_t = Instant::now();
+            let mut last_b = downloaded.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if done_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let now = Instant::now();
+                let cur = downloaded.load(std::sync::atomic::Ordering::Relaxed);
+                let dt = now.duration_since(last_t).as_secs_f64();
+                let speed = if dt > 0.0 {
+                    cur.saturating_sub(last_b) as f64 / dt
+                } else {
+                    0.0
+                };
+                last_t = now;
+                last_b = cur;
+                let elapsed = now.duration_since(start_t).as_secs_f64();
+                let avg = if elapsed > 0.0 { cur as f64 / elapsed } else { 0.0 };
+                let ranges_now = next_shared.lock().await.clone();
+                {
+                    let mut s = shared.lock().await;
+                    if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == msg_id) {
+                        it.downloaded = cur;
+                        it.total = total;
+                        it.speed = speed;
+                        it.avg = avg;
+                        it.dl_ranges = ranges_now.iter().map(|&c| c as u64).collect();
+                    }
+                }
+                let _ = ev_tx.send(TgEvent::Progress {
+                    msg_id,
+                    downloaded: cur,
+                    total,
+                    speed,
+                    avg,
+                    status: "下载中".to_string(),
+                });
+            }
+        })
+    };
+    // ---- 开 workers 路并行下：每路一个 iter_download，从自己的 next_chunk 开始 ----
+    let mut handles = Vec::with_capacity(workers);
+    for w in 0..workers {
+        let (_s, e) = ranges[w];
+        let start_chunk = next_chunks[w];
+        let client_w = client.clone();
+        let media_w = media.clone();
+        let shared_w = Arc::clone(shared);
+        let downloaded_w = Arc::clone(&downloaded);
+        let next_shared_w = Arc::clone(&next_shared);
+        let out_w = out_path.clone();
+        let msg_id = item.msg_id;
+        handles.push(tokio::spawn(async move {
+            use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+            if start_chunk >= e {
+                return DlOutcome::Done;
+            }
+            let mut file = match tokio::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .open(&out_w)
+                .await
+            {
+                Ok(f) => f,
+                Err(e) => return DlOutcome::Failed(format!("打不开保存文件：{e}")),
+            };
+            let mut iter = client_w
+                .iter_download(&media_w)
+                .chunk_size(CHUNK as i32)
+                .skip_chunks(start_chunk as i32);
+            let mut idx = start_chunk;
+            loop {
+                // 每块都看一眼暂停/取消（块是 512KB，暂停几乎立刻生效）
+                let (paused, cancelled) = {
+                    let s = shared_w.lock().await;
+                    match s.queue.iter().find(|i| i.msg_id == msg_id) {
+                        Some(i) => (i.paused, i.status == "已取消"),
+                        None => (false, true),
+                    }
+                };
+                if cancelled {
+                    return DlOutcome::Cancelled;
+                }
+                if paused {
+                    return DlOutcome::Paused;
+                }
+                if idx >= e {
+                    return DlOutcome::Done;
+                }
+                match iter.next().await {
+                    Ok(Some(chunk)) => {
+                        let offset = idx as u64 * CHUNK as u64;
+                        if let Err(e) = file.seek(std::io::SeekFrom::Start(offset)).await {
+                            return DlOutcome::Failed(format!("定位文件失败：{e}"));
+                        }
+                        if let Err(e) = file.write_all(&chunk).await {
+                            return DlOutcome::Failed(format!("写文件失败：{e}"));
+                        }
+                        downloaded_w
+                            .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        idx += 1;
+                        {
+                            let mut n = next_shared_w.lock().await;
+                            n[w] = idx;
+                        }
+                    }
+                    Ok(None) => {
+                        // 流提前结束了：这一路剩下的块下不到
+                        if idx < e {
+                            return DlOutcome::Failed(format!(
+                                "下载不完整：{}/{}",
+                                downloaded_w.load(std::sync::atomic::Ordering::Relaxed),
+                                total
+                            ));
+                        }
+                        return DlOutcome::Done;
+                    }
+                    Err(e) => return DlOutcome::Failed(format!("下载失败：{e}")),
+                }
+            }
+        }));
+    }
+    // 等各路都停下，汇总结果：失败 > 取消 > 暂停 > 完成
+    let mut outcome = DlOutcome::Done;
+    for h in handles {
+        match h.await {
+            Ok(DlOutcome::Done) => {}
+            Ok(DlOutcome::Paused) => {
+                if !matches!(outcome, DlOutcome::Failed(_) | DlOutcome::Cancelled) {
+                    outcome = DlOutcome::Paused;
+                }
+            }
+            Ok(DlOutcome::Cancelled) => {
+                if !matches!(outcome, DlOutcome::Failed(_)) {
+                    outcome = DlOutcome::Cancelled;
+                }
+            }
+            Ok(DlOutcome::Failed(e)) => outcome = DlOutcome::Failed(e),
+            Err(e) => outcome = DlOutcome::Failed(format!("下载任务出错：{e}")),
+        }
+    }
+    done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = reporter.await;
+    // 把各路最后的进度写回队列项（暂停/失败后靠它续传）
+    {
+        let final_next = next_shared.lock().await.clone();
+        let final_dl = downloaded.load(std::sync::atomic::Ordering::Relaxed);
+        let mut s = shared.lock().await;
+        if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+            it.downloaded = final_dl;
+            it.total = total;
+            it.dl_ranges = final_next.iter().map(|&c| c as u64).collect();
+        }
+    }
+    let final_dl = downloaded.load(std::sync::atomic::Ordering::Relaxed);
+    match &outcome {
+        DlOutcome::Done => {
+            if final_dl >= total {
+                DlOutcome::Done
+            } else {
+                DlOutcome::Failed(format!("下载不完整：{final_dl}/{total}"))
+            }
+        }
+        other => match other {
+            DlOutcome::Paused => DlOutcome::Paused,
+            DlOutcome::Cancelled => DlOutcome::Cancelled,
+            DlOutcome::Failed(e) => DlOutcome::Failed(e.clone()),
+            DlOutcome::Done => DlOutcome::Done,
+        },
+    }
+}
+
+/// 队列泵：按顺序下一个，失败的停在原地等重试，不堵后面的手动操作。
+async fn pump_queue(shared: Arc<Mutex<Shared>>) {
+    loop {
+        let item = {
+            let s = shared.lock().await;
+            s.queue.iter().find(|i| i.status == "等待中").cloned()
+        };
+        let Some(item) = item else {
+            break;
+        };
+        {
+            let mut s = shared.lock().await;
+            if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+                it.status = "下载中".to_string();
+                it.paused = false;
+                it.error.clear();
+            }
+            s.dl_active = Some(item.msg_id);
+            s.emit_queue();
+        }
+        let ev_tx = shared.lock().await.ev_tx.clone();
+        let outcome = download_one(&shared, &item, &ev_tx).await;
+        {
+            let mut s = shared.lock().await;
+            match outcome {
+                DlOutcome::Done => {
+                    if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+                        it.status = "已完成".to_string();
+                        it.downloaded = it.total.max(it.downloaded);
+                        it.finish_time = Some(
+                            chrono::Local::now().format("%H:%M").to_string(),
+                        );
+                    }
+                    let total = s
+                        .queue
+                        .iter()
+                        .find(|i| i.msg_id == item.msg_id)
+                        .map(|i| i.total)
+                        .unwrap_or(0);
+                    let downloaded = s
+                        .queue
+                        .iter()
+                        .find(|i| i.msg_id == item.msg_id)
+                        .map(|i| i.downloaded)
+                        .unwrap_or(0);
+                    let _ = ev_tx.send(TgEvent::Progress {
+                        msg_id: item.msg_id,
+                        downloaded,
+                        total,
+                        speed: 0.0,
+                        avg: 0.0,
+                        status: "已完成".to_string(),
+                    });
+                }
+                DlOutcome::Paused => {
+                    if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+                        it.status = "已暂停".to_string();
+                        it.paused = true;
+                    }
+                }
+                DlOutcome::Cancelled => {
+                    if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+                        it.status = "已取消".to_string();
+                        if !it.out_path.is_empty() {
+                            let _ = std::fs::remove_file(&it.out_path);
+                        }
+                        it.downloaded = 0;
+                        it.out_path = String::new();
+                        it.dl_ranges.clear();
+                    }
+                }
+                DlOutcome::Failed(e) => {
+                    if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+                        it.status = "失败".to_string();
+                        it.error = e.chars().take(200).collect();
+                    }
+                }
+            }
+            s.dl_active = None;
+            s.save_queue();
+            s.emit_queue();
+        }
+    }
+    let mut s = shared.lock().await;
+    s.dl_running = false;
+    s.dl_active = None;
+    s.save_queue();
+    s.emit_queue();
+}
+
+async fn maybe_start_pump(shared: &Arc<Mutex<Shared>>) {
+    let mut s = shared.lock().await;
+    if s.dl_running {
+        return;
+    }
+    if s.client.is_none() {
+        return;
+    }
+    if !s.queue.iter().any(|i| i.status == "等待中") {
+        return;
+    }
+    s.dl_running = true;
+    let shared2 = Arc::clone(shared);
+    tokio::spawn(async move {
+        pump_queue(shared2).await;
+    });
+}
+
+// ---------- 命令处理 ----------
+
+async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
+    let cmd = req["cmd"].as_str().unwrap_or("").to_string();
+    let ev_tx = shared.lock().await.ev_tx.clone();
+    let emit_err = |op: &str, e: String| {
+        let _ = ev_tx.send(TgEvent::Error {
+            op: op.to_string(),
+            message: e,
+        });
+    };
+    match cmd.as_str() {
+        "status" => {
+            let ok = is_authorized(shared).await;
+            let s = shared.lock().await;
+            s.emit_status();
+            s.emit(TgEvent::Authorized(ok));
+            s.emit_queue();
+        }
+        "save_config" => {
+            let mut s = shared.lock().await;
+            // 先记下旧的 api_id / api_hash：下面只在它们真换了时才断开客户端
+            let old_api_id = s.config.api_id.clone();
+            let old_api_hash = s.config.api_hash.clone();
+            if let Some(v) = req.get("api_id").and_then(|v| v.as_str()) {
+                s.config.api_id = v.to_string();
+            }
+            if let Some(v) = req.get("api_hash").and_then(|v| v.as_str()) {
+                s.config.api_hash = v.to_string();
+            }
+            if let Some(v) = req.get("phone").and_then(|v| v.as_str()) {
+                s.config.phone = v.to_string();
+            }
+            if let Some(v) = req.get("save_dir").and_then(|v| v.as_str()) {
+                s.config.save_dir = v.to_string();
+            }
+            if let Some(b) = req.get("remember_session").and_then(|v| v.as_bool()) {
+                s.config.remember_session = b;
+            }
+            s.config.save();
+            // 只有 api_id / api_hash 真换了，才断开旧客户端、丢掉登录流程的 token。
+            // 不换就留着——登录按钮是先 save_config 再 sign_in，无条件清空会把
+            // 刚拿到的 LoginToken 丢掉，登录就报“请先点发送验证码”（0.11.1 的 bug）。
+            if s.config.api_id != old_api_id || s.config.api_hash != old_api_hash {
+                s.client = None;
+                s.login_token = None;
+                s.password_token = None;
+            }
+            s.emit(TgEvent::Ok);
+        }
+        "send_code" => {
+            let phone = req["phone"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if phone.is_empty() {
+                emit_err("send_code", "先填手机号".to_string());
+                return;
+            }
+            {
+                let mut s = shared.lock().await;
+                s.config.phone = phone.clone();
+                s.config.save();
+            }
+            let client = match ensure_client(shared).await {
+                Ok(c) => c,
+                Err(e) => {
+                    emit_err("send_code", e);
+                    return;
+                }
+            };
+            if client.is_authorized().await.unwrap_or(false) {
+                let _ = ev_tx.send(TgEvent::SignedIn(true));
+                return;
+            }
+            let api_hash = shared.lock().await.config.api_hash.clone();
+            match client.request_login_code(&phone, &api_hash).await {
+                Ok(token) => {
+                    let mut s = shared.lock().await;
+                    s.login_token = Some(token);
+                    let _ = ev_tx.send(TgEvent::CodeSent);
+                }
+                Err(e) => emit_err("send_code", format!("发验证码失败：{e}")),
+            }
+        }
+        "sign_in" => {
+            let phone = req["phone"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let code = req["code"].as_str().unwrap_or("").trim().to_string();
+            let password = req["password"].as_str().unwrap_or("").to_string();
+            if phone.is_empty() || code.is_empty() {
+                emit_err("sign_in", "先填手机号和验证码".to_string());
+                return;
+            }
+            let client = match ensure_client(shared).await {
+                Ok(c) => c,
+                Err(e) => {
+                    emit_err("sign_in", e);
+                    return;
+                }
+            };
+            // 已经有两步验证的 token 且这次带了密码：直接走 check_password
+            if !password.is_empty() {
+                let token = {
+                    let mut s = shared.lock().await;
+                    s.password_token.take()
+                };
+                if let Some(token) = token {
+                    match client.check_password(token, password.as_bytes()).await {
+                        Ok(_) => {
+                            let _ = ev_tx.send(TgEvent::SignedIn(true));
+                        }
+                        Err(SignInError::InvalidPassword(t)) => {
+                            let mut s = shared.lock().await;
+                            s.password_token = Some(t);
+                            let _ = ev_tx.send(TgEvent::NeedPassword);
+                        }
+                        Err(e) => emit_err("sign_in", format!("登录失败：{e}")),
+                    }
+                    return;
+                }
+            }
+            let token = {
+                let s = shared.lock().await;
+                // LoginToken 不能 Clone，这里先借出来用完再还回去的办法行不通：
+                // sign_in 要 &LoginToken，用完还留在 state 里也没用，直接 take 出来。
+                // （take 后如果失败，下次要重新发验证码，这跟 Telegram 的流程一致。）
+                s.login_token.is_some()
+            };
+            if !token {
+                emit_err("sign_in", "请先点“发送验证码”".to_string());
+                return;
+            }
+            // 把 token 取出来（用完即弃，失败了要重新发码）
+            let login_token = {
+                let mut s = shared.lock().await;
+                s.login_token.take().unwrap()
+            };
+            match client.sign_in(&login_token, &code).await {
+                Ok(_) => {
+                    let _ = ev_tx.send(TgEvent::SignedIn(true));
+                }
+                Err(SignInError::PasswordRequired(t)) => {
+                    let mut s = shared.lock().await;
+                    s.password_token = Some(t);
+                    let _ = ev_tx.send(TgEvent::NeedPassword);
+                }
+                Err(SignInError::InvalidCode) => {
+                    emit_err("sign_in", "验证码不对，再试一次".to_string());
+                }
+                Err(SignInError::SignUpRequired) => {
+                    emit_err(
+                        "sign_in",
+                        "这个手机号还没注册 Telegram，请先在官方 App 里注册".to_string(),
+                    );
+                }
+                Err(e) => emit_err("sign_in", format!("登录失败：{e}")),
+            }
+        }
+        "logout" => {
+            let client = {
+                let s = shared.lock().await;
+                s.client.clone()
+            };
+            if let Some(c) = client {
+                let _ = c.sign_out().await;
+            }
+            {
+                let mut s = shared.lock().await;
+                s.client = None;
+                s.login_token = None;
+                s.password_token = None;
+                if !s.config.remember_session {
+                    let _ = std::fs::remove_file(session_path());
+                }
+            }
+            let _ = ev_tx.send(TgEvent::SignedIn(false));
+        }
+        "list_dialogs" => {
+            let client = match ensure_client(shared).await {
+                Ok(c) => c,
+                Err(e) => {
+                    emit_err("list_dialogs", e);
+                    return;
+                }
+            };
+            if !client.is_authorized().await.unwrap_or(false) {
+                emit_err("list_dialogs", "未登录，请先登录".to_string());
+                return;
+            }
+            let mut dialogs = client.iter_dialogs();
+            let mut out: Vec<TgDialog> = Vec::new();
+            let mut peers: HashMap<i64, PeerRef> = HashMap::new();
+            loop {
+                match dialogs.next().await {
+                    Ok(Some(d)) => {
+                        let peer = d.peer();
+                        let is_groupish = matches!(
+                            peer,
+                            grammers_client::peer::Peer::Group(_)
+                                | grammers_client::peer::Peer::Channel(_)
+                                | grammers_client::peer::Peer::Community(_)
+                        );
+                        if !is_groupish {
+                            continue;
+                        }
+                        let id = peer.id().bare_id_unchecked();
+                        let name = peer.name().unwrap_or("?").to_string();
+                        peers.insert(id, d.peer_ref());
+                        out.push(TgDialog { id, name });
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        emit_err("list_dialogs", format!("拉群列表失败：{e}"));
+                        return;
+                    }
+                }
+            }
+            {
+                let mut s = shared.lock().await;
+                s.peers = peers;
+            }
+            let _ = ev_tx.send(TgEvent::Dialogs(out));
+        }
+        "list_videos" => {
+            let group_id = req["group_id"].as_i64().unwrap_or(0);
+            let client = match ensure_client(shared).await {
+                Ok(c) => c,
+                Err(e) => {
+                    emit_err("list_videos", e);
+                    return;
+                }
+            };
+            let peer = {
+                let s = shared.lock().await;
+                s.peers.get(&group_id).copied()
+            };
+            let Some(peer) = peer else {
+                emit_err("list_videos", "这个群不在列表里，点一下“刷新群列表”再试".to_string());
+                return;
+            };
+            let mut msgs = client.iter_messages(peer).limit(500);
+            let mut out: Vec<TgVideo> = Vec::new();
+            loop {
+                match msgs.next().await {
+                    Ok(Some(m)) => {
+                        let Some(media) = m.media() else {
+                            continue;
+                        };
+                        let (size, is_video) = match &media {
+                            Media::Document(d) => {
+                                (d.size().unwrap_or(0) as u64, is_video_document(d))
+                            }
+                            _ => continue,
+                        };
+                        if size <= 5 * 1024 * 1024 || !is_video {
+                            continue;
+                        }
+                        let name = match &media {
+                            Media::Document(d) => d.name().unwrap_or("").to_string(),
+                            _ => String::new(),
+                        };
+                        out.push(TgVideo {
+                            msg_id: m.id() as i64,
+                            group_id,
+                            date: fmt_tg_date(m.date()),
+                            size,
+                            text: video_display_text(m.text(), &name),
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        emit_err("list_videos", format!("拉视频列表失败：{e}"));
+                        return;
+                    }
+                }
+            }
+            out.sort_by(|a, b| b.size.cmp(&a.size));
+            let _ = ev_tx.send(TgEvent::Videos {
+                group_id,
+                videos: out,
+            });
+        }
+        "queue_add" => {
+            {
+                let mut s = shared.lock().await;
+                let have: std::collections::HashSet<i64> =
+                    s.queue.iter().map(|i| i.msg_id).collect();
+                if let Some(videos) = req["videos"].as_array() {
+                    for v in videos {
+                        let Some(msg_id) = v["msg_id"].as_i64() else {
+                            continue;
+                        };
+                        if have.contains(&msg_id) {
+                            continue;
+                        }
+                        let size = v["size"].as_u64().unwrap_or(0);
+                        s.queue.push(TgQueueItem {
+                            msg_id,
+                            group_id: v["group_id"].as_i64().unwrap_or(0),
+                            size,
+                            text: v["text"].as_str().unwrap_or("").to_string(),
+                            date: v["date"].as_str().unwrap_or("").to_string(),
+                            status: "等待中".to_string(),
+                            downloaded: 0,
+                            total: size,
+                            speed: 0.0,
+                            avg: 0.0,
+                            out_path: String::new(),
+                            finish_time: None,
+                            error: String::new(),
+                            paused: false,
+                            dl_ranges: Vec::new(),
+                        });
+                    }
+                }
+                s.save_queue();
+                s.emit_queue();
+            }
+            let _ = ev_tx.send(TgEvent::Ok);
+        }
+        "queue_start" => {
+            maybe_start_pump(shared).await;
+            let _ = ev_tx.send(TgEvent::Ok);
+        }
+        "queue_pause" => {
+            let msg_id = req["msg_id"].as_i64().unwrap_or(0);
+            let mut s = shared.lock().await;
+            if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == msg_id) {
+                it.paused = true;
+                if it.status == "等待中" {
+                    it.status = "已暂停".to_string();
+                }
+            }
+            s.save_queue();
+            s.emit_queue();
+        }
+        "queue_resume" | "queue_retry" => {
+            let msg_id = req["msg_id"].as_i64().unwrap_or(0);
+            {
+                let mut s = shared.lock().await;
+                if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == msg_id) {
+                    it.paused = false;
+                    if it.status == "已暂停" || it.status == "失败" {
+                        it.status = "等待中".to_string();
+                        it.error.clear();
+                    }
+                }
+                s.save_queue();
+                s.emit_queue();
+            }
+            maybe_start_pump(shared).await;
+        }
+        "queue_remove" => {
+            let msg_id = req["msg_id"].as_i64().unwrap_or(0);
+            let is_active = {
+                let s = shared.lock().await;
+                s.dl_active == Some(msg_id)
+            };
+            let mut s = shared.lock().await;
+            if is_active {
+                // 正在下载：先标记取消，让下载循环自己停下来删部分文件
+                if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == msg_id) {
+                    it.status = "已取消".to_string();
+                }
+            } else {
+                s.queue.retain(|i| i.msg_id != msg_id);
+            }
+            s.save_queue();
+            s.emit_queue();
+        }
+        "queue_clear_completed" => {
+            let mut s = shared.lock().await;
+            s.queue.retain(|i| i.status != "已完成");
+            s.save_queue();
+            s.emit_queue();
+        }
+        "queue_move" => {
+            let msg_id = req["msg_id"].as_i64().unwrap_or(0);
+            let dir = req["dir"].as_i64().unwrap_or(-1);
+            let mut s = shared.lock().await;
+            if let Some(idx) = s.queue.iter().position(|i| i.msg_id == msg_id) {
+                let j = idx as i64 + dir;
+                if j >= 0 && (j as usize) < s.queue.len() {
+                    s.queue.swap(idx, j as usize);
+                }
+            }
+            s.save_queue();
+            s.emit_queue();
+        }
+        "set_save_dir" => {
+            let mut s = shared.lock().await;
+            if let Some(v) = req["save_dir"].as_str() {
+                s.config.save_dir = v.to_string();
+                s.config.save();
+            }
+            let _ = ev_tx.send(TgEvent::Ok);
+        }
+        "shutdown" => {
+            // 命令循环退出，worker 线程随之结束；客户端 drop 时会话自动同步
+        }
+        _ => {
+            emit_err(&cmd, format!("未知命令：{cmd}"));
+        }
+    }
+}
+
+async fn worker_main(
+    mut cmd_rx: TokioMpsc::UnboundedReceiver<Value>,
+    ev_tx: StdSender<TgEvent>,
+) {
+    let shared = Arc::new(Mutex::new(Shared {
+        ev_tx: ev_tx.clone(),
+        config: TgConfig::load(),
+        client: None,
+        login_token: None,
+        password_token: None,
+        peers: HashMap::new(),
+        queue: Vec::new(),
+        dl_running: false,
+        dl_active: None,
+    }));
+    {
+        let mut s = shared.lock().await;
+        s.load_queue();
+        // 桌面版 Python 程序留下的未完成任务，第一次打开就搬进来接着下
+        if s.import_py_queue() > 0 {
+            s.save_queue();
+        }
+    }
+    let _ = ev_tx.send(TgEvent::Ready);
+    while let Some(cmd) = cmd_rx.recv().await {
+        if cmd["cmd"].as_str() == Some("shutdown") {
+            break;
+        }
+        handle_command(&shared, cmd).await;
+    }
+}
+
+// ---------- 对 GUI 的接口（跟原来 Python 桥那版同一套，GUI 不用改） ----------
+
+pub struct TelegramBridge {
+    cmd_tx: Option<TokioMpsc::UnboundedSender<Value>>,
+    rx: Receiver<TgEvent>,
+    /// 桥没起来时的原因。纯 Rust 版没有外部依赖，正常是 None。
+    pub start_error: Option<String>,
+}
+
+impl TelegramBridge {
+    /// 启动 Telegram 工作线程（懒启动：第一次打开 Telegram 页时调一次）。
+    /// 失败也不 panic，只把原因记在 start_error 里，界面显示出来。
+    pub fn start() -> Self {
+        let (cmd_tx, cmd_rx) = TokioMpsc::unbounded_channel::<Value>();
+        let (ev_tx, ev_rx) = channel::<TgEvent>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build();
+            match rt {
+                Ok(rt) => {
+                    rt.block_on(worker_main(cmd_rx, ev_tx));
+                }
+                Err(e) => {
+                    let _ = ev_tx.send(TgEvent::Fatal(format!(
+                        "启动 Telegram 线程失败：{e}"
+                    )));
+                }
+            }
+        });
+        Self {
+            cmd_tx: Some(cmd_tx),
+            rx: ev_rx,
+            start_error: None,
+        }
+    }
+
+    /// 桥还在不在（工作线程活着）。目前只有测试用，留着给以后查状态。
+    #[allow(dead_code)]
+    pub fn running(&self) -> bool {
+        self.cmd_tx.is_some()
+    }
+
+    /// 发一个命令给工作线程（JSON 一行，内部直接走 channel，不经过子进程）。
+    pub fn send(&mut self, cmd: Value) {
+        if let Some(tx) = self.cmd_tx.as_ref() {
+            let _ = tx.send(cmd);
+        }
+    }
+
+    /// 把工作线程这帧发来的事件全取出来（非阻塞）。
+    pub fn poll(&self) -> Vec<TgEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// 停掉工作线程（退出时调）。
+    pub fn stop(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(serde_json::json!({"cmd": "shutdown"}));
+        }
+    }
+}
+
+impl Drop for TelegramBridge {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn bridge_status_roundtrip() {
+        // 纯 Rust 版：桥起来、回 ready，status 命令能拿到 authorized 事件。
+        // 没有配 api_id/api_hash 时应为未登录（false），不能卡住。
+        let mut b = TelegramBridge::start();
+        assert!(b.start_error.is_none());
+        assert!(b.running());
+        b.send(serde_json::json!({"cmd": "status"}));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut saw_authorized = false;
+        while std::time::Instant::now() < deadline {
+            for ev in b.poll() {
+                if let TgEvent::Authorized(_) = ev {
+                    saw_authorized = true;
+                }
+            }
+            if saw_authorized {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        assert!(saw_authorized, "Telegram 工作线程没有回 authorized 事件");
+        b.stop();
+    }
+
+    #[test]
+    fn save_config_keeps_client_when_api_unchanged() {
+        // 0.11.1 的 bug：登录按钮先发 save_config 再发 sign_in，save_config
+        // 无条件清空 client / login_token，导致 sign_in 报“请先点发送验证码”。
+        // 修完：api 没变就不清，变了才清（这时 token 本来就失效了）。
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-tg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (ev_tx, _rx) = std::sync::mpsc::channel::<TgEvent>();
+            let shared = Arc::new(Mutex::new(Shared {
+                ev_tx,
+                config: TgConfig {
+                    api_id: "12345678".to_string(),
+                    api_hash: "test_hash_aaa".to_string(),
+                    phone: "+8613800000000".to_string(),
+                    save_dir: tmp.join("Desktop").to_string_lossy().to_string(),
+                    remember_session: true,
+                },
+                client: None,
+                login_token: None,
+                password_token: None,
+                peers: HashMap::new(),
+                queue: Vec::new(),
+                dl_running: false,
+                dl_active: None,
+            }));
+            // 先建一个客户端（ensure_client 不联网，只建会话文件 + 客户端对象）
+            ensure_client(&shared).await.expect("建客户端");
+            assert!(shared.lock().await.client.is_some());
+            // api 没变：save_config 不能把客户端清掉（登录流程的 token 也一样）
+            handle_command(
+                &shared,
+                serde_json::json!({"cmd": "save_config", "api_id": "12345678", "api_hash": "test_hash_aaa", "phone": "+8613800000000"}),
+            )
+            .await;
+            assert!(
+                shared.lock().await.client.is_some(),
+                "api 没变，save_config 不应清空客户端"
+            );
+            // api_hash 真换了：客户端必须清掉，下次操作重建
+            handle_command(
+                &shared,
+                serde_json::json!({"cmd": "save_config", "api_id": "12345678", "api_hash": "test_hash_bbb", "phone": "+8613800000000"}),
+            )
+            .await;
+            assert!(
+                shared.lock().await.client.is_none(),
+                "api_hash 换了，save_config 应该清空客户端"
+            );
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn split_ranges_covers_all_chunks_evenly() {
+        // 10 块分 4 路：3/3/2/2，连续不重不漏
+        assert_eq!(
+            split_ranges(10, 4),
+            vec![(0, 3), (3, 6), (6, 8), (8, 10)]
+        );
+        // 块比路少：每路最多 1 块，空路是 (n, n)
+        assert_eq!(split_ranges(2, 4), vec![(0, 1), (1, 2), (2, 2), (2, 2)]);
+        // 1 块 1 路
+        assert_eq!(split_ranges(1, 4), vec![(0, 1), (1, 1), (1, 1), (1, 1)]);
+        // 100 块分 4 路：正好 25/25/25/25
+        let r = split_ranges(100, 4);
+        assert_eq!(r, vec![(0, 25), (25, 50), (50, 75), (75, 100)]);
+        // 覆盖性：所有区间首尾相接，总和 = 总块数
+        for total in [1i64, 2, 3, 4, 5, 7, 10, 100, 1000] {
+            let r = split_ranges(total, 4);
+            assert_eq!(r.len(), 4);
+            assert_eq!(r[0].0, 0);
+            assert_eq!(r[3].1, total);
+            for w in 0..3 {
+                assert_eq!(r[w].1, r[w + 1].0, "total={total}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_py_items_imports_unfinished_only() {
+        // 模拟桌面版 Python 队列：一个等待中（带 1MB 断点文件）、一个下载中、
+        // 一个已完成（应跳过）、一个重复 msg_id（应去重）。
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd_pyq_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let partial = tmp.join("tg_video_111_abc123.mp4");
+        std::fs::write(&partial, vec![0u8; 1024 * 1024]).unwrap();
+        let partial_str = partial.to_string_lossy().to_string();
+        let (ev_tx, _rx) = channel::<TgEvent>();
+        let mut sh = Shared {
+            ev_tx,
+            config: TgConfig::default(),
+            client: None,
+            login_token: None,
+            password_token: None,
+            peers: HashMap::new(),
+            queue: vec![TgQueueItem {
+                msg_id: 111,
+                group_id: 1,
+                size: 5_000_000,
+                text: "已在队列里".into(),
+                date: "".into(),
+                status: "等待中".into(),
+                downloaded: 0,
+                total: 5_000_000,
+                speed: 0.0,
+                avg: 0.0,
+                out_path: String::new(),
+                finish_time: None,
+                error: String::new(),
+                paused: false,
+                dl_ranges: Vec::new(),
+            }],
+            dl_running: false,
+            dl_active: None,
+        };
+        let list = vec![
+            // 111 已在队列里，应去重跳过
+            serde_json::json!({"msg_id": 111, "group_id": 1, "size": 5_000_000,
+                "text": "重复", "date": "", "status": "等待中",
+                "downloaded": 0, "out_path": partial_str, "paused": false}),
+            // 222 等待中，带 1MB 断点文件，应搬进来且 downloaded=1MB
+            serde_json::json!({"msg_id": 222, "group_id": 2, "size": 5_000_000,
+                "text": "等待中", "date": "", "status": "等待中",
+                "downloaded": 0, "out_path": partial_str, "paused": false}),
+            // 333 下载中，应搬进来但记成已暂停（不自动开下）
+            serde_json::json!({"msg_id": 333, "group_id": 2, "size": 5_000_000,
+                "text": "下载中", "date": "", "status": "下载中",
+                "downloaded": 0, "out_path": "", "paused": false}),
+            // 444 已完成，应跳过
+            serde_json::json!({"msg_id": 444, "group_id": 2, "size": 5_000_000,
+                "text": "已完成", "date": "", "status": "已完成",
+                "downloaded": 5_000_000, "out_path": "", "paused": false}),
+        ];
+        assert_eq!(sh.merge_py_items(list), 2);
+        assert_eq!(sh.queue.len(), 3);
+        let it222 = sh.queue.iter().find(|i| i.msg_id == 222).unwrap();
+        assert_eq!(it222.status, "等待中");
+        assert!(!it222.paused);
+        assert_eq!(it222.downloaded, 1024 * 1024);
+        assert_eq!(it222.out_path, partial_str);
+        let it333 = sh.queue.iter().find(|i| i.msg_id == 333).unwrap();
+        assert_eq!(it333.status, "已暂停");
+        assert!(it333.paused);
+        assert!(sh.queue.iter().all(|i| i.msg_id != 444));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn chunk_len_last_chunk_is_partial() {
+        // total = 3.44GB：前面每块 512KB，最后一块是余数
+        let total: u64 = 3_440_000_000;
+        assert_eq!(chunk_len(0, total), CHUNK as u64);
+        let last = (total + CHUNK as u64 - 1) / CHUNK as u64 - 1;
+        let expect_last = total - last as u64 * CHUNK as u64;
+        assert!(expect_last < CHUNK as u64);
+        assert_eq!(chunk_len(last as i64, total), expect_last);
+        // 超出总块的序号是 0
+        assert_eq!(chunk_len(last as i64 + 1, total), 0);
+        // 整除时最后一块也是满的
+        assert_eq!(chunk_len(1, CHUNK as u64 * 2), CHUNK as u64);
+    }
+}
