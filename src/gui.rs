@@ -204,6 +204,14 @@ fn tooltip_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// 0.8.7：dock（左侧边栏）底色去除，继承主窗口底色。不要 rounded_box——
+/// 它会画 background.weak 的底色块（浅色下就是那块浅灰方框，和主窗口
+/// 割裂开）；透明容器不画底，dock 区域直接透出窗口底色。logo 自身的黑
+/// 底（exec_logo）和当前页按钮的蓝底不受影响，它们是各自画的。
+fn sidebar_style(_theme: &Theme) -> container::Style {
+    container::transparent(_theme)
+}
+
 /// 0.8.1：给任意元素包一层统一白底黑字悬浮提示。`tip` 是悬停时显示的
 /// 元素（一般是 `text("…").size(12)`，长文案也可以是定宽容器）；
 /// 位置照调用方传。
@@ -2229,22 +2237,23 @@ impl App {
 
     /// 左侧 60px 图标轨（0.6.0，固定不收起，Navop dock 栏式）：
     /// 顶部 exec 标志（0.7.1，用户指定：黑底 + 绿 `>` + 绿下箭头）；
-    /// 导航是图标按钮，悬停出名字，当前页高亮；底部只有两个图标按钮：
-    /// 主题切换（太阳/月亮/跟随系统三态循环）+ 设置（齿轮）。速度仪表
+    /// 导航是图标按钮，悬停出名字，当前页高亮；底部只有一个图标按钮：
+    /// 主题切换（太阳/月亮/跟随系统三态循环）。设置（齿轮）0.8.5
+    /// 搬到下载页，不再放轨里（设置本来就是针对下载的）。速度仪表
     /// 0.6.2 已拿掉，总速度改在下载页底部状态行用文字显示。
     /// 0.7.1：轨里的图标放成一列竖列、垂直居中（exec 标志 + 4 个导航
-    /// 图标 + 主题按钮 + 设置按钮是一组），不再是原来那种“上面一坨、
+    /// 图标 + 主题按钮是一组），不再是原来那种“上面一坨、
     /// 下面两个、中间一大片空”的排布。
     /// 可收起的只有终端页的主机边栏，这条轨永远在那儿、不变化。
     fn sidebar(&self) -> Element<'_, Message> {
         // 0.7.2：exec 标志置顶（用户要求 logo 置顶），固定在 dock 最顶部，
         // 上边距约 10px（外层 padding 8 + 这里补 2）；不放在下面的居中列里。
-        // 画法不变：40px，接近黑的圆角方块底 + 绿色 `>` + 绿色下箭头，无文字。
+        // 画法：40px，接近黑的圆角方块底（源图实测 #1A191E）+ 亮青 `>` + 亮绿下箭头，无文字。
         let logo = container(exec_logo(40.0))
             .width(Fill)
             .align_x(iced::alignment::Horizontal::Center)
             .padding(2.0);
-        // 下面 6 个图标一列竖列。Button 会把内容放左上角，所以每个图标
+        // 下面 5 个图标一列竖列。Button 会把内容放左上角，所以每个图标
         // 先包进一个满宽 + 水平居中的 container，图标才能在按钮里居中；
         // 再让整列占满 dock 内容区宽度，图标列就水平居中了。
         // （0.7.1 的问题：按钮左对齐，图标贴着 dock 左边，右边空约 20px。）
@@ -2294,22 +2303,8 @@ impl App {
             tooltip::Position::Right,
         )
         .style(tooltip_style);
-        let settings_btn = tooltip(
-            button(
-                container(icon(Icon::Settings, 20.0))
-                    .width(Fill)
-                    .align_x(iced::alignment::Horizontal::Center),
-            )
-            .width(Fill)
-            .padding([10, 0])
-            .style(button::text)
-            .on_press(Message::ShowSettings),
-            text("设置").size(12),
-            tooltip::Position::Right,
-        )
-        .style(tooltip_style);
-        icons = icons.push(theme_btn).push(settings_btn);
-        // logo 在顶；6 个图标一列，垂直居中在 logo 下方的剩余空间里。
+        icons = icons.push(theme_btn);
+        // logo 在顶；5 个图标一列，垂直居中在 logo 下方的剩余空间里。
         container(
             column![
                 logo,
@@ -2324,7 +2319,7 @@ impl App {
         .width(Length::Fixed(MAIN_SIDEBAR_W))
         .height(Fill)
         .padding(8)
-        .style(container::rounded_box)
+        .style(sidebar_style)
         .into()
     }
 
@@ -2438,6 +2433,20 @@ impl App {
                     tip_text(button(text("+ 新建任务"))
                         .on_press(Message::ShowCreate)
                         .style(button::primary), "新建下载任务"),
+                    // 0.8.5：设置入口从 dock 搬到下载页（设置本来就是针对
+                    // 下载的），放在“新建任务”右边；齿轮图标按钮，点开
+                    // 同一个设置弹窗，提示样式和别的按钮一样。
+                    tip_text(
+                        button(
+                            container(icon(Icon::Settings, 18.0))
+                                .width(Length::Fixed(30.0))
+                                .align_x(iced::alignment::Horizontal::Center),
+                        )
+                        .padding([6, 8])
+                        .style(button::text)
+                        .on_press(Message::ShowSettings),
+                        "设置",
+                    ),
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center),
@@ -6556,6 +6565,33 @@ mod tests {
     }
 
     #[test]
+    fn show_settings_opens_modal() {
+        // 0.8.5：设置入口从 dock 搬到下载页，齿轮按钮发的还是
+        // ShowSettings；钉住这条线——点它必须打开设置弹窗，并且
+        // 草稿从当前设置重读一份。视图本身（按钮放哪）由 Xvfb 验。
+        // 临时 HOME + 锁：App::new() 读设置，免得并行测试互相踩。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-show-settings-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        assert!(!app.show_settings);
+        app.store.auth.threads = 7;
+        let _ = app.update(Message::ShowSettings);
+        assert!(app.show_settings);
+        assert_eq!(app.settings_draft.threads, 7);
+        let _ = app.update(Message::HideSettings);
+        assert!(!app.show_settings);
+    }
+
+    #[test]
     fn downloading_speed_sums_only_downloading_tasks() {
         // 0.6.2：下载页底部状态行的总速度 = 下载中任务 speed_bps 求和，
         // 其他状态（完成/排队/已暂停）不计；没下载时个数为 0。
@@ -6931,6 +6967,19 @@ mod tests {
             assert_eq!(style.border.width, 1.0);
             assert_eq!(style.border.color, iced::Color::from_rgb(0.82, 0.82, 0.82));
             assert_eq!(style.border.radius, 6.0.into());
+        }
+    }
+
+    #[test]
+    fn sidebar_style_is_transparent_in_both_themes() {
+        // 0.8.7：dock 底色去除，继承主窗口底色。sidebar_style 在浅色/深色
+        // 主题下都没有 background（透明），也不画边框和阴影——dock 区域
+        // 直接透出窗口底色。如果有人把它改回 rounded_box，这个测试会失败。
+        for theme in [Theme::Light, Theme::Dark] {
+            let style = sidebar_style(&theme);
+            assert_eq!(style.background, None);
+            assert_eq!(style.border.width, 0.0);
+            assert_eq!(style.shadow.blur_radius, 0.0);
         }
     }
 }
