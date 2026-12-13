@@ -185,6 +185,47 @@ fn host_sidebar_toggle_tooltip(collapsed: bool) -> String {
     }
 }
 
+/// 0.8.1：全程序统一的悬浮提示样式——白底黑字（照 Warp 的小说明卡片）。
+/// 浅色深色主题都用这个：用户原话就是“白底黑字”，不跟随主题变暗。
+/// iced 0.14 没有独立的 tooltip::Style，提示浮层就是 container 样式
+///（`Tooltip::style` 收 `Fn(&Theme) -> container::Style`，见
+/// iced_widget-0.14.2 的 tooltip.rs：Overlay 按这个样式画底色，
+/// text_color 继承给浮层里的文字）。
+fn tooltip_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(iced::Background::Color(iced::Color::WHITE)),
+        text_color: Some(iced::Color::BLACK),
+        border: iced::Border {
+            color: iced::Color::from_rgb(0.82, 0.82, 0.82),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// 0.8.1：给任意元素包一层统一白底黑字悬浮提示。`tip` 是悬停时显示的
+/// 元素（一般是 `text("…").size(12)`，长文案也可以是定宽容器）；
+/// 位置照调用方传。
+fn tip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: impl Into<Element<'a, Message>>,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(content, tip, position)
+        .style(tooltip_style)
+        .into()
+}
+
+/// 0.8.1：`tip` 的简写——提示就是一行 12px 的静态短文案，位置默认在上方。
+/// 大多数文字按钮直接用这个，提示文案就是按钮文字本身。
+fn tip_text<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip_str: &'a str,
+) -> Element<'a, Message> {
+    tip(content, text(tip_str).size(12), tooltip::Position::Top)
+}
+
 /// 0.7.3：Telegram 视频表的网格线颜色。取卡片底色（extended palette
 /// background.weak，和 rounded_box 的底一致），亮底压暗、暗底提亮 0.10，
 /// 刚好能看出来、不扎眼。
@@ -2223,12 +2264,13 @@ impl App {
             } else {
                 btn.style(button::text)
             };
-            // 悬停出名字（tooltip 在轨右侧弹出）。
+            // 悬停出名字（tooltip 在轨右侧弹出；0.8.1：白底黑字统一样式）。
             let btn = tooltip(
                 btn,
                 text(*label).size(12),
                 tooltip::Position::Right,
-            );
+            )
+            .style(tooltip_style);
             icons = icons.push(btn);
         }
         // 主题按钮：图标按当前 theme 字符串显示（light=太阳，dark=月亮，
@@ -2250,7 +2292,8 @@ impl App {
             .on_press(Message::ToggleTheme),
             text(theme_tip).size(12),
             tooltip::Position::Right,
-        );
+        )
+        .style(tooltip_style);
         let settings_btn = tooltip(
             button(
                 container(icon(Icon::Settings, 20.0))
@@ -2263,7 +2306,8 @@ impl App {
             .on_press(Message::ShowSettings),
             text("设置").size(12),
             tooltip::Position::Right,
-        );
+        )
+        .style(tooltip_style);
         icons = icons.push(theme_btn).push(settings_btn);
         // logo 在顶；6 个图标一列，垂直居中在 logo 下方的剩余空间里。
         container(
@@ -2304,7 +2348,8 @@ impl App {
             } else {
                 btn.style(button::text)
             };
-            tabs_row = tabs_row.push(btn);
+            // 0.8.1：提示就是页签名本身（不带计数）。
+            tabs_row = tabs_row.push(tip_text(btn, label));
         }
         // 过滤 + 排序（默认按创建时间倒序）
         let mut shown: Vec<&GuiTask> = tasks.iter().filter(|t| tab_matches(self.tab, t)).collect();
@@ -2330,17 +2375,17 @@ impl App {
         }
         let shown_count = shown.len();
         let mut toolbar = row![
-            button(text("全部暂停")).on_press(Message::PauseAll),
-            button(text("全部继续")).on_press(Message::ResumeAll),
-            button(text(if self.batch_mode { "完成选择" } else { "批量选择" }))
-                .on_press(Message::ToggleBatchMode),
+            tip_text(button(text("全部暂停")).on_press(Message::PauseAll), "全部暂停"),
+            tip_text(button(text("全部继续")).on_press(Message::ResumeAll), "全部继续"),
+            tip_text(button(text(if self.batch_mode { "完成选择" } else { "批量选择" }))
+                .on_press(Message::ToggleBatchMode), "批量选择"),
         ]
         .spacing(8);
         if self.tab == MainTab::Trash {
-            toolbar = toolbar.push(button(text("清空回收站")).on_press(Message::ClearTrash));
+            toolbar = toolbar.push(tip_text(button(text("清空回收站")).on_press(Message::ClearTrash), "清空回收站"));
         }
         if self.tab == MainTab::History {
-            toolbar = toolbar.push(button(text("刷新")).on_press(Message::ReloadTasks));
+            toolbar = toolbar.push(tip_text(button(text("刷新")).on_press(Message::ReloadTasks), "刷新"));
         }
         // 分类筛选下拉（只在已完成/下载记录页出现，照 egui 版）
         if matches!(self.tab, MainTab::Done | MainTab::History) {
@@ -2390,16 +2435,16 @@ impl App {
                         .on_input(Message::Search)
                         .width(Length::Fixed(200.0))
                         .padding(6),
-                    button(text("+ 新建任务"))
+                    tip_text(button(text("+ 新建任务"))
                         .on_press(Message::ShowCreate)
-                        .style(button::primary),
+                        .style(button::primary), "新建下载任务"),
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center),
                 row![
                     toolbar,
                     space::horizontal(),
-                    button(text(sort_label)).on_press(Message::ToggleSort),
+                    tip_text(button(text(sort_label)).on_press(Message::ToggleSort), "按创建时间排序"),
                     text(format!("共 {} 个任务", shown_count)).size(12),
                 ]
                 .spacing(8)
@@ -2414,10 +2459,10 @@ impl App {
             let n_sel = self.selected.len();
             main_col = main_col.push(
                 row![
-                    button(text("全选")).on_press(Message::BatchSelectAll),
-                    button(text(format!("删除所选（{n_sel}）")))
-                        .on_press_maybe((n_sel > 0).then_some(Message::BatchDeleteSelected)),
-                    button(text("清空选择")).on_press(Message::BatchClearSelection),
+                    tip_text(button(text("全选")).on_press(Message::BatchSelectAll), "全选"),
+                    tip_text(button(text(format!("删除所选（{n_sel}）")))
+                        .on_press_maybe((n_sel > 0).then_some(Message::BatchDeleteSelected)), "删除所选"),
+                    tip_text(button(text("清空选择")).on_press(Message::BatchClearSelection), "清空选择"),
                     text(format!("已选 {n_sel} 个")).size(12),
                 ]
                 .spacing(8)
@@ -2451,62 +2496,67 @@ impl App {
             MainTab::Downloading => match t.status.as_str() {
                 "下载中" | "排队" => {
                     actions =
-                        actions.push(button(text("暂停")).on_press(Message::PauseTask(t.id)));
+                        actions.push(tip_text(button(text("暂停")).on_press(Message::PauseTask(t.id)), "暂停"));
                 }
                 "已暂停" => {
                     actions =
-                        actions.push(button(text("继续")).on_press(Message::ResumeTask(t.id)));
+                        actions.push(tip_text(button(text("继续")).on_press(Message::ResumeTask(t.id)), "继续"));
                     actions =
-                        actions.push(button(text("取消")).on_press(Message::CancelTask(t.id)));
+                        actions.push(tip_text(button(text("取消")).on_press(Message::CancelTask(t.id)), "取消"));
                 }
                 "失败" | "已取消" => {
                     actions =
-                        actions.push(button(text("重试")).on_press(Message::RetryTask(t.id)));
+                        actions.push(tip_text(button(text("重试")).on_press(Message::RetryTask(t.id)), "重试"));
                 }
                 _ => {}
             },
             MainTab::Done => {
                 actions = actions
-                    .push(button(text("定位文件")).on_press(Message::RevealFile(t.out.clone())));
+                    .push(tip_text(button(text("定位文件")).on_press(Message::RevealFile(t.out.clone())), "定位文件"));
             }
             MainTab::Trash => {
                 actions =
-                    actions.push(button(text("恢复")).on_press(Message::RestoreTask(t.id)));
+                    actions.push(tip_text(button(text("恢复")).on_press(Message::RestoreTask(t.id)), "恢复"));
                 actions =
-                    actions.push(button(text("彻底删除")).on_press(Message::PurgeTask(t.id)));
+                    actions.push(tip_text(button(text("彻底删除")).on_press(Message::PurgeTask(t.id)), "彻底删除"));
             }
             MainTab::History => {
                 if t.deleted {
                     actions =
-                        actions.push(button(text("恢复")).on_press(Message::RestoreTask(t.id)));
+                        actions.push(tip_text(button(text("恢复")).on_press(Message::RestoreTask(t.id)), "恢复"));
                     actions = actions
-                        .push(button(text("彻底删除")).on_press(Message::PurgeTask(t.id)));
+                        .push(tip_text(button(text("彻底删除")).on_press(Message::PurgeTask(t.id)), "彻底删除"));
                 } else if t.status == "完成" {
                     actions = actions.push(
-                        button(text("定位文件")).on_press(Message::RevealFile(t.out.clone())),
+                        tip_text(button(text("定位文件")).on_press(Message::RevealFile(t.out.clone())), "定位文件"),
                     );
                 }
             }
         }
         // 删除按钮（回收站页除外，那里已经有彻底删除；已删任务也不需要）
         if self.tab != MainTab::Trash && !t.deleted {
-            actions = actions.push(button(text("删除")).on_press(Message::DeleteTask(t.id)));
+            actions = actions.push(tip_text(button(text("删除")).on_press(Message::DeleteTask(t.id)), "删除"));
         }
         // 详情按钮（点开任务详情弹窗）
-        actions = actions.push(button(text("详情")).on_press(Message::ShowDetail(t.id)));
+        actions = actions.push(tip_text(button(text("详情")).on_press(Message::ShowDetail(t.id)), "查看任务详情"));
         // 状态和 ETA 二选一：完成/已暂停/已取消/失败时 eta_text 已包含状态，
         // 再并排显示会读成“完成 完成 12:43”。
         let mut row1 = row![text(truncate_name(&name)).width(Fill)]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Center);
-        // 批量选择模式：行首复选框（照 egui 版 batch_mode）
+        // 批量选择模式：行首复选框（照 egui 版 batch_mode）；0.8.1：补悬浮提示。
         if self.batch_mode {
             let checked = self.selected.contains(&t.id);
             let id = t.id;
-            row1 = row![checkbox(checked).label("").on_toggle(move |_| Message::BatchToggle(id))]
-                .push(row1)
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center);
+            row1 = row![tip_text(
+                checkbox(checked)
+                    .label("")
+                    .on_toggle(move |_| Message::BatchToggle(id)),
+                "选择此任务"
+            )]
+            .push(row1)
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center);
         }
         if !matches!(t.status.as_str(), "完成" | "已暂停" | "已取消" | "失败") {
             row1 = row1.push(text(t.status.clone()).size(12));
@@ -3443,8 +3493,8 @@ impl App {
         .spacing(8)
         .align_y(iced::alignment::Vertical::Center);
         if self.tg.authorized == Some(true) {
-            header = header.push(button(text("刷新群列表")).on_press(Message::TgRefreshDialogs));
-            header = header.push(button(text("退出登录")).on_press(Message::TgLogout));
+            header = header.push(tip_text(button(text("刷新群列表")).on_press(Message::TgRefreshDialogs), "刷新群列表"));
+            header = header.push(tip_text(button(text("退出登录")).on_press(Message::TgLogout), "退出登录 Telegram"));
         }
         let mut col = column![header].spacing(PAGE_SPACING);
         if !self.tg.status_line.is_empty() {
@@ -3537,13 +3587,13 @@ impl App {
         }
         form = form.push(
             row![
-                button(text("发送验证码"))
-                    .on_press_maybe((!busy).then_some(Message::TgSendCode)),
-                button(text("登录"))
+                tip_text(button(text("发送验证码"))
+                    .on_press_maybe((!busy).then_some(Message::TgSendCode)), "发送验证码"),
+                tip_text(button(text("登录"))
                     .on_press_maybe(
                         (!busy && !self.tg.code.trim().is_empty()).then_some(Message::TgSignIn)
                     )
-                    .style(button::primary),
+                    .style(button::primary), "登录 Telegram"),
                 checkbox(self.tg.remember_session)
                     .label("保存登录（下次打开直接已登录）")
                     .on_toggle(Message::TgRemember),
@@ -3570,8 +3620,8 @@ impl App {
         };
         row![
             text(format!("保存位置：{dir_txt}")).size(14),
-            button(text("浏览…")).on_press(Message::TgPickSaveDir),
-            button(text("打开文件夹")).on_press(Message::TgOpenSaveDir),
+            tip_text(button(text("浏览…")).on_press(Message::TgPickSaveDir), "浏览文件夹"),
+            tip_text(button(text("打开文件夹")).on_press(Message::TgOpenSaveDir), "打开文件夹"),
         ]
         .spacing(8)
         .align_y(iced::alignment::Vertical::Center)
@@ -3618,11 +3668,15 @@ impl App {
         } else {
             ""
         };
-        button(text(format!("{label}{mark}")).size(12))
-            .style(button::text)
-            .width(Length::Fixed(width))
-            .on_press(Message::TgSort(key))
-            .into()
+        // 0.8.1：提示说明按哪一列排序（按钮本身只显示列名 + 方向箭头）。
+        tip(
+            button(text(format!("{label}{mark}")).size(12))
+                .style(button::text)
+                .width(Length::Fixed(width))
+                .on_press(Message::TgSort(key)),
+            text(format!("按{label}排序")).size(12),
+            tooltip::Position::Top,
+        )
     }
 
     /// 0.7.3：标题列里标题文本的可用宽度（px）。窗口宽 − dock 60
@@ -3738,12 +3792,12 @@ impl App {
         let n_sel = self.tg.video_selected.len();
         let has_sel = n_sel > 0;
         let buttons = row![
-            button(text(format!("下载选中（{n_sel}）")))
-                .on_press_maybe(has_sel.then_some(Message::TgDownloadSelected)),
-            button(text("加入队列"))
-                .on_press_maybe(has_sel.then_some(Message::TgQueueAddSelected)),
-            button(text("全选")).on_press(Message::TgSelectAll),
-            button(text("清空选择")).on_press(Message::TgClearSelection),
+            tip_text(button(text(format!("下载选中（{n_sel}）")))
+                .on_press_maybe(has_sel.then_some(Message::TgDownloadSelected)), "下载选中"),
+            tip_text(button(text("加入队列"))
+                .on_press_maybe(has_sel.then_some(Message::TgQueueAddSelected)), "加入队列"),
+            tip_text(button(text("全选")).on_press(Message::TgSelectAll), "全选"),
+            tip_text(button(text("清空选择")).on_press(Message::TgClearSelection), "清空选择"),
         ]
         .spacing(8);
         container(
@@ -3796,17 +3850,18 @@ impl App {
             .wrapping(text::Wrapping::None);
         let title_el: Element<'_, Message> = if truncated {
             // 全文放进定宽浮层：窄标题贴着内容、长标题在 480px 内换行显示全文。
-            // 浮层容器必须带 bordered_box 样式（不透明底 + 1px 边框），
-            // 否则 tooltip 内容是透明的，会和底下的行文字叠在一起看不清。
+            // 0.8.1：浮层本身就是白底黑字（共享 tooltip_style，浅色深色都一样），
+            // 里层容器不再画自己的底色（原来 bordered_box 是主题底色，暗色下会变暗），
+            // 只留定宽 + 内边距，文字颜色从浮层样式继承。
             tooltip(
                 title_txt,
                 container(text(title).size(12))
-                    .style(container::bordered_box)
                     .width(Length::Shrink)
                     .max_width(480.0)
                     .padding(8),
                 tooltip::Position::Top,
             )
+            .style(tooltip_style)
             .into()
         } else {
             title_txt.into()
@@ -3815,9 +3870,13 @@ impl App {
             row![
                 container(
                     row![
-                        checkbox(checked)
-                            .label("")
-                            .on_toggle(move |_| Message::TgVideoToggle(msg_id)),
+                        // 0.8.1：行首复选框没有文字说明，补悬浮提示。
+                        tip_text(
+                            checkbox(checked)
+                                .label("")
+                                .on_toggle(move |_| Message::TgVideoToggle(msg_id)),
+                            "选择此视频",
+                        ),
                         title_el,
                     ]
                     .spacing(8)
@@ -3867,16 +3926,16 @@ impl App {
         row![
             text("下载队列").size(14),
             space::horizontal(),
-            button(text("开始下载"))
-                .on_press_maybe(any_waiting.then_some(Message::TgQueueStart)),
-            button(text("全部暂停"))
-                .on_press_maybe(any_active.then_some(Message::TgQueuePauseAll)),
-            button(text("全部继续"))
-                .on_press_maybe(any_paused.then_some(Message::TgQueueResumeAll)),
-            button(text("重试失败"))
-                .on_press_maybe(any_paused.then_some(Message::TgQueueRetryFailed)),
-            button(text("清空已完成"))
-                .on_press_maybe(any_done.then_some(Message::TgQueueClearCompleted)),
+            tip_text(button(text("开始下载"))
+                .on_press_maybe(any_waiting.then_some(Message::TgQueueStart)), "开始下载"),
+            tip_text(button(text("全部暂停"))
+                .on_press_maybe(any_active.then_some(Message::TgQueuePauseAll)), "全部暂停"),
+            tip_text(button(text("全部继续"))
+                .on_press_maybe(any_paused.then_some(Message::TgQueueResumeAll)), "全部继续"),
+            tip_text(button(text("重试失败"))
+                .on_press_maybe(any_paused.then_some(Message::TgQueueRetryFailed)), "重试失败"),
+            tip_text(button(text("清空已完成"))
+                .on_press_maybe(any_done.then_some(Message::TgQueueClearCompleted)), "清空已完成"),
         ]
         .spacing(8)
         .align_y(iced::alignment::Vertical::Center)
@@ -3912,27 +3971,27 @@ impl App {
         let done = q.status == "已完成";
         if done && !q.out_path.is_empty() {
             actions = actions.push(
-                button(text("定位")).on_press(Message::TgQueueReveal(q.out_path.clone())),
+                tip_text(button(text("定位")).on_press(Message::TgQueueReveal(q.out_path.clone())), "定位文件"),
             );
         }
         match q.status.as_str() {
             "下载中" => {
                 actions = actions
-                    .push(button(text("暂停")).on_press(Message::TgQueuePause(q.msg_id)));
+                    .push(tip_text(button(text("暂停")).on_press(Message::TgQueuePause(q.msg_id)), "暂停"));
             }
             "已暂停" => {
                 actions = actions
-                    .push(button(text("继续")).on_press(Message::TgQueueResume(q.msg_id)));
+                    .push(tip_text(button(text("继续")).on_press(Message::TgQueueResume(q.msg_id)), "继续"));
             }
             "失败" => {
                 actions = actions
-                    .push(button(text("重试")).on_press(Message::TgQueueRetry(q.msg_id)));
+                    .push(tip_text(button(text("重试")).on_press(Message::TgQueueRetry(q.msg_id)), "重试"));
             }
             _ => {}
         }
         if q.status != "下载中" {
             actions = actions
-                .push(button(text("删除")).on_press(Message::TgQueueRemove(q.msg_id)));
+                .push(tip_text(button(text("删除")).on_press(Message::TgQueueRemove(q.msg_id)), "删除"));
         }
         let mut meta = row![text(format!(
             "{} / {}（{:.1}%）",
@@ -4032,7 +4091,8 @@ impl App {
                     text(host_sidebar_toggle_tooltip(self.term.host_sidebar_collapsed))
                         .size(12),
                     tooltip::Position::Bottom,
-                );
+                )
+                .style(tooltip_style);
                 bar = bar.push(collapse);
                 bar = bar.push(self.term_session_tabs());
                 // ＋ 钉在滚动区外面：标签多了横向滚动时 ＋ 不会被推出可视区。
@@ -4043,7 +4103,8 @@ impl App {
                         .style(button::secondary),
                     text("新建本地终端").size(12),
                     tooltip::Position::Bottom,
-                );
+                )
+                .style(tooltip_style);
                 bar = bar.push(add);
                 // 右端：断开 + 文件传输。
                 let mut right = row![].spacing(8).align_y(iced::alignment::Vertical::Center);
@@ -4055,10 +4116,10 @@ impl App {
                     .is_some_and(|s| s.kind == TermSessionKind::Ssh);
                 if active_is_ssh {
                     right = right.push(
-                        button(text("断开"))
+                        tip_text(button(text("断开"))
                             .on_press(Message::TermSshDisconnect)
                             .padding([4, 10])
-                            .style(button::secondary),
+                            .style(button::secondary), "断开 SSH 连接"),
                     );
                 }
                 // 文件传输按钮：图标 + 短文字；SFTP 开着时图标用主题强调色标出活动态。
@@ -4072,7 +4133,7 @@ impl App {
                     icon(Icon::FileTransfer, 16.0)
                 };
                 right = right.push(
-                    button(
+                    tip_text(button(
                         row![sftp_icon, text("文件传输").size(12)]
                             .spacing(6)
                             .align_y(iced::alignment::Vertical::Center),
@@ -4083,7 +4144,7 @@ impl App {
                         button::primary
                     } else {
                         button::secondary
-                    }),
+                    }), "打开文件传输"),
                 );
                 bar = bar.push(right);
             }
@@ -4200,9 +4261,16 @@ impl App {
                 close.style(button::secondary)
             };
             tabs = tabs.push(
-                container(row![label, close].spacing(0))
-                    .style(container::rounded_box)
-                    .padding(0),
+                // 0.8.1：标签按钮补“切换到这个会话”、× 补“关闭这个会话”。
+                container(
+                    row![
+                        tip_text(label, "切换到这个会话"),
+                        tip_text(close, "关闭这个会话")
+                    ]
+                    .spacing(0),
+                )
+                .style(container::rounded_box)
+                .padding(0),
             );
         }
         scrollable(tabs)
@@ -4266,11 +4334,12 @@ impl App {
                 .width(Fill);
             list = list.push(
                 row![
-                    row_btn,
-                    button(icon(Icon::Close, 13.0))
+                    // 0.8.1：整行就是连接按钮，补“连接这台主机”。
+                    tip_text(row_btn, "连接这台主机"),
+                    tip_text(button(icon(Icon::Close, 13.0))
                         .on_press(Message::TermSshSavedDelete(i))
                         .style(button::text)
-                        .padding([4, 6]),
+                        .padding([4, 6]), "删除这台主机"),
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
@@ -4290,14 +4359,14 @@ impl App {
                 ]
                 .spacing(6)
                 .align_y(iced::alignment::Vertical::Center),
-                button(
+                tip_text(button(
                     row![icon(Icon::NewHost, 16.0), text("新建主机").size(13)]
                         .spacing(6)
                         .align_y(iced::alignment::Vertical::Center),
                 )
                 .on_press(Message::TermNewHost)
                 .style(button::primary)
-                .width(Fill),
+                .width(Fill), "新建主机"),
                 scrollable(list).height(Fill).width(Fill),
                 text(format!("会话 {} 个", self.term.sessions.len())).size(11),
             ]
@@ -4411,7 +4480,7 @@ impl App {
                             .on_input(Message::TermSshKeyPath)
                             .padding(6)
                             .width(Fill),
-                        button(text("浏览…")).on_press(Message::TermSshPickKey),
+                        tip_text(button(text("浏览…")).on_press(Message::TermSshPickKey), "浏览密钥文件"),
                     ]
                     .spacing(8)
                     .align_y(iced::alignment::Vertical::Center),
@@ -4436,10 +4505,10 @@ impl App {
         form = form.push(
             row![
                 space::horizontal(),
-                button(text("取消")).on_press(Message::TermNewHostCancel),
-                button(text("连接"))
+                tip_text(button(text("取消")).on_press(Message::TermNewHostCancel), "取消"),
+                tip_text(button(text("连接"))
                     .on_press_maybe(can_connect.then_some(Message::TermSshConnect))
-                    .style(button::primary),
+                    .style(button::primary), "连接"),
             ]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Center),
@@ -4541,9 +4610,9 @@ impl App {
             .size(12),
             space::horizontal(),
             if sftp.session.is_none() && !sftp.opening {
-                button(text("重新连接")).on_press(Message::SftpOpen)
+                tip_text(button(text("重新连接")).on_press(Message::SftpOpen), "重新连接 SFTP")
             } else {
-                button(text("断开 SFTP")).on_press(Message::SftpDisconnect)
+                tip_text(button(text("断开 SFTP")).on_press(Message::SftpDisconnect), "断开 SFTP")
             },
         ]
         .spacing(8)
@@ -4555,24 +4624,24 @@ impl App {
         .spacing(8)
         .height(Fill);
         let transfer_row = row![
-            button(text("↓ 下载到本地"))
+            tip_text(button(text("↓ 下载到本地"))
                 .on_press_maybe(
                     (!sftp.busy
                         && sftp.connected
                         && sftp.remote_selected.is_some())
                     .then_some(Message::SftpDownload),
                 )
-                .style(button::primary),
-            button(text("↑ 上传到远程"))
+                .style(button::primary), "下载到本地"),
+            tip_text(button(text("↑ 上传到远程"))
                 .on_press_maybe(
                     (!sftp.busy && sftp.connected && sftp.local_selected.is_some())
                         .then_some(Message::SftpUpload),
                 )
-                .style(button::primary),
+                .style(button::primary), "上传到远程"),
             if sftp.busy {
-                button(text("取消传输")).on_press(Message::SftpCancel)
+                tip_text(button(text("取消传输")).on_press(Message::SftpCancel), "取消传输")
             } else {
-                button(text("取消传输"))
+                tip_text(button(text("取消传输")), "取消传输")
             },
             text(&sftp.notice).size(12),
         ]
@@ -4623,16 +4692,18 @@ impl App {
             } else {
                 btn.style(button::text)
             };
-            list = list.push(btn);
+            // 0.8.1：行按钮就是文件名本身，提示说明点一下是选中（目录/文件）。
+            let row_tip = if entry.is_dir { "选中此目录" } else { "选中此文件" };
+            list = list.push(tip_text(btn, row_tip));
         }
         let enter_row = row![
-            button(text("进入选中目录"))
+            tip_text(button(text("进入选中目录"))
                 .on_press_maybe(
                     sftp.local_selected
                         .and_then(|i| sftp.local_entries.get(i))
                         .is_some_and(|e| e.is_dir)
                         .then_some(Message::SftpLocalEnter),
-                ),
+                ), "进入选中目录"),
             text("点一行选中它，目录再点“进入选中目录”。").size(12),
         ]
         .spacing(8)
@@ -4642,8 +4713,8 @@ impl App {
                 row![
                     text("本地").size(14),
                     space::horizontal(),
-                    button(text("上级")).on_press(Message::SftpLocalUp),
-                    button(text("刷新")).on_press(Message::SftpLocalRefresh),
+                    tip_text(button(text("上级")).on_press(Message::SftpLocalUp), "返回上级目录"),
+                    tip_text(button(text("刷新")).on_press(Message::SftpLocalRefresh), "刷新"),
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
@@ -4685,16 +4756,18 @@ impl App {
             } else {
                 btn.style(button::text)
             };
-            list = list.push(btn);
+            // 0.8.1：同本地栏，提示说明点一下是选中（目录/文件）。
+            let row_tip = if entry.is_dir { "选中此目录" } else { "选中此文件" };
+            list = list.push(tip_text(btn, row_tip));
         }
         let enter_row = row![
-            button(text("进入选中目录"))
+            tip_text(button(text("进入选中目录"))
                 .on_press_maybe(
                     sftp.remote_selected
                         .and_then(|i| sftp.remote_entries.get(i))
                         .is_some_and(|e| e.is_dir)
                         .then_some(Message::SftpRemoteEnter),
-                ),
+                ), "进入选中目录"),
             text("点一行选中它，目录再点“进入选中目录”。").size(12),
         ]
         .spacing(8)
@@ -4704,8 +4777,8 @@ impl App {
                 row![
                     text("远程").size(14),
                     space::horizontal(),
-                    button(text("上级")).on_press(Message::SftpRemoteUp),
-                    button(text("刷新")).on_press(Message::SftpRemoteRefresh),
+                    tip_text(button(text("上级")).on_press(Message::SftpRemoteUp), "返回上级目录"),
+                    tip_text(button(text("刷新")).on_press(Message::SftpRemoteRefresh), "刷新"),
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
@@ -4815,10 +4888,11 @@ impl App {
         };
         let mut row_btns = row![space::horizontal()].spacing(8);
         for (i, (label, msg)) in buttons.into_iter().enumerate() {
-            let btn = button(text(label)).on_press(msg);
+            let btn = button(text(label.clone())).on_press(msg);
             // 第一个是首选操作（覆盖 / 从头重传 / 重试），其余默认样式。
             let btn = if i == 0 { btn.style(button::primary) } else { btn };
-            row_btns = row_btns.push(btn);
+            // 0.8.1：提示就是按钮文字本身（label 是 String，text() 直接收走，不借用）。
+            row_btns = row_btns.push(tip(btn, text(label).size(12), tooltip::Position::Top));
         }
         container(
             column![
@@ -4856,10 +4930,10 @@ impl App {
                 text("确认指纹无误再信任：首次连接请通过其它渠道核对指纹，信任后会保存到 known_hosts。").size(12),
                 row![
                     space::horizontal(),
-                    button(text("取消")).on_press(Message::TermPromptCancel),
-                    button(text("信任并保存"))
+                    tip_text(button(text("取消")).on_press(Message::TermPromptCancel), "取消"),
+                    tip_text(button(text("信任并保存"))
                         .on_press(Message::TermPromptTrust)
-                        .style(button::primary),
+                        .style(button::primary), "信任并保存此主机密钥"),
                 ]
                 .spacing(8),
             ]
@@ -4888,10 +4962,10 @@ impl App {
                 col = col.push(
                     row![
                         space::horizontal(),
-                        button(text("取消")).on_press(Message::TermPromptCancel),
-                        button(text("信任并保存"))
+                        tip_text(button(text("取消")).on_press(Message::TermPromptCancel), "取消"),
+                        tip_text(button(text("信任并保存"))
                             .on_press(Message::TermPromptTrust)
-                            .style(button::primary),
+                            .style(button::primary), "信任并保存此主机密钥"),
                     ]
                     .spacing(8),
                 );
@@ -4907,10 +4981,10 @@ impl App {
                     .padding(6),
                 row![
                     space::horizontal(),
-                    button(text("取消")).on_press(Message::TermPromptCancel),
-                    button(text("确定"))
+                    tip_text(button(text("取消")).on_press(Message::TermPromptCancel), "取消"),
+                    tip_text(button(text("确定"))
                         .on_press(Message::TermPromptSubmit)
-                        .style(button::primary),
+                        .style(button::primary), "确定"),
                 ]
                 .spacing(8),
             ]
@@ -4926,10 +5000,10 @@ impl App {
                     .padding(6),
                 row![
                     space::horizontal(),
-                    button(text("取消")).on_press(Message::TermPromptCancel),
-                    button(text("确定"))
+                    tip_text(button(text("取消")).on_press(Message::TermPromptCancel), "取消"),
+                    tip_text(button(text("确定"))
                         .on_press(Message::TermPromptSubmit)
-                        .style(button::primary),
+                        .style(button::primary), "确定"),
                 ]
                 .spacing(8),
             ]
@@ -4953,7 +5027,7 @@ impl App {
         } else {
             if !serve_local {
                 serve_row = serve_row
-                    .push(button(text("启动嗅探服务")).on_press(Message::StartServe));
+                    .push(tip_text(button(text("启动嗅探服务")).on_press(Message::StartServe), "启动嗅探服务"));
             }
             if serve_local {
                 serve_row = serve_row
@@ -4963,7 +5037,7 @@ impl App {
             }
         }
         if serve_local {
-            serve_row = serve_row.push(button(text("停止嗅探服务")).on_press(Message::StopServe));
+            serve_row = serve_row.push(tip_text(button(text("停止嗅探服务")).on_press(Message::StopServe), "停止嗅探服务"));
         }
         serve_row = serve_row.push(
             checkbox(self.store.auth.serve_autostart)
@@ -4996,9 +5070,9 @@ impl App {
                             text("浏览器：").size(14),
                             pick_list(browsers, Some(selected_browser), ext_browser_opt)
                                 .width(Length::Fixed(140.0)),
-                            button(text("安装扩展"))
+                            tip_text(button(text("安装扩展"))
                                 .on_press(Message::InstallExtension)
-                                .style(button::primary),
+                                .style(button::primary), "安装扩展"),
                         ]
                         .spacing(8)
                         .align_y(iced::alignment::Vertical::Center),
@@ -5051,10 +5125,10 @@ impl App {
                             crate::update::current_version()
                         ))
                         .size(14),
-                        button(text("立即更新"))
+                        tip_text(button(text("立即更新"))
                             .on_press(Message::UpdateStartDownload(version.clone()))
-                            .style(button::primary),
-                        button(text("稍后再说")).on_press(Message::UpdateDismiss),
+                            .style(button::primary), "立即更新"),
+                        tip_text(button(text("稍后再说")).on_press(Message::UpdateDismiss), "稍后再说"),
                     ]
                     .spacing(8)
                     .align_y(iced::alignment::Vertical::Center),
@@ -5064,11 +5138,11 @@ impl App {
                     if self.update_state.show_notes {
                         col = col.push(text(notes).size(12));
                         col = col.push(
-                            button(text("收起更新内容")).on_press(Message::UpdateToggleNotes),
+                            tip_text(button(text("收起更新内容")).on_press(Message::UpdateToggleNotes), "收起更新内容"),
                         );
                     } else {
                         col = col.push(
-                            button(text("看更新了什么")).on_press(Message::UpdateToggleNotes),
+                            tip_text(button(text("看更新了什么")).on_press(Message::UpdateToggleNotes), "看更新了什么"),
                         );
                     }
                 }
@@ -5091,7 +5165,7 @@ impl App {
                 let mut col = column![
                     row![
                         text(format!("正在下载新版本 {version}…")).size(14),
-                        button(text("取消")).on_press(Message::UpdateCancel),
+                        tip_text(button(text("取消")).on_press(Message::UpdateCancel), "取消"),
                     ]
                     .spacing(8)
                     .align_y(iced::alignment::Vertical::Center),
@@ -5120,7 +5194,7 @@ impl App {
                     row![
                         text(format!("正在编译新版本 {version}（全新编译，一般 2–4 分钟）…"))
                             .size(14),
-                        button(text("取消")).on_press(Message::UpdateCancel),
+                        tip_text(button(text("取消")).on_press(Message::UpdateCancel), "取消"),
                     ]
                     .spacing(8)
                     .align_y(iced::alignment::Vertical::Center),
@@ -5135,8 +5209,8 @@ impl App {
                 column![
                     text(format!("更新到 {version} 失败：{message}")).size(14),
                     row![
-                        button(text("重试")).on_press(Message::UpdateRetry),
-                        button(text("关闭")).on_press(Message::UpdateClose),
+                        tip_text(button(text("重试")).on_press(Message::UpdateRetry), "重试"),
+                        tip_text(button(text("关闭")).on_press(Message::UpdateClose), "关闭"),
                     ]
                     .spacing(8),
                 ]
@@ -5154,7 +5228,7 @@ impl App {
             UpdateStatus::Error(message) => container(
                 column![
                     text(format!("检查更新失败：{message}")).size(14),
-                    button(text("关闭")).on_press(Message::UpdateClose),
+                    tip_text(button(text("关闭")).on_press(Message::UpdateClose), "关闭"),
                 ]
                 .spacing(6),
             )
@@ -5195,7 +5269,7 @@ impl App {
                     "数据目录",
                     row![
                         text(data_dir).size(12).width(Fill),
-                        button(text("打开")).on_press(Message::OpenDataDir),
+                        tip_text(button(text("打开")).on_press(Message::OpenDataDir), "打开数据目录"),
                     ]
                     .spacing(8)
                     .align_y(iced::alignment::Vertical::Center)
@@ -5203,15 +5277,14 @@ impl App {
                 ),
                 label_row(
                     "GitHub",
-                    button(text("github.com/dardiao/HapCD"))
-                        .on_press(Message::OpenGithub)
-                        .into(),
+                    tip_text(button(text("github.com/dardiao/HapCD"))
+                        .on_press(Message::OpenGithub), "在浏览器中打开 GitHub"),
                 ),
                 row![
                     space::horizontal(),
-                    button(text("关闭"))
+                    tip_text(button(text("关闭"))
                         .on_press(Message::HideVersionInfo)
-                        .style(button::primary),
+                        .style(button::primary), "关闭"),
                 ]
                 .spacing(8),
             ]
@@ -5241,9 +5314,9 @@ impl App {
                     text("这个任务已经不在列表里了。").size(14),
                     row![
                         space::horizontal(),
-                        button(text("关闭"))
+                        tip_text(button(text("关闭"))
                             .on_press(Message::HideDetail)
-                            .style(button::primary),
+                            .style(button::primary), "关闭"),
                     ]
                     .spacing(8),
                 ]
@@ -5274,24 +5347,24 @@ impl App {
         let mut actions = row![].spacing(8);
         match t.status.as_str() {
             "下载中" => {
-                actions = actions.push(button(text("暂停")).on_press(Message::PauseTask(id)));
-                actions = actions.push(button(text("取消")).on_press(Message::CancelTask(id)));
+                actions = actions.push(tip_text(button(text("暂停")).on_press(Message::PauseTask(id)), "暂停"));
+                actions = actions.push(tip_text(button(text("取消")).on_press(Message::CancelTask(id)), "取消"));
             }
             "已暂停" => {
-                actions = actions.push(button(text("继续")).on_press(Message::ResumeTask(id)));
-                actions = actions.push(button(text("取消")).on_press(Message::CancelTask(id)));
+                actions = actions.push(tip_text(button(text("继续")).on_press(Message::ResumeTask(id)), "继续"));
+                actions = actions.push(tip_text(button(text("取消")).on_press(Message::CancelTask(id)), "取消"));
             }
             "失败" | "已取消" => {
-                actions = actions.push(button(text("重试")).on_press(Message::RetryTask(id)));
+                actions = actions.push(tip_text(button(text("重试")).on_press(Message::RetryTask(id)), "重试"));
             }
             "完成" => {
                 actions = actions
-                    .push(button(text("定位文件")).on_press(Message::RevealFile(t.out.clone())));
+                    .push(tip_text(button(text("定位文件")).on_press(Message::RevealFile(t.out.clone())), "定位文件"));
             }
             _ => {}
         }
         if !t.deleted {
-            actions = actions.push(button(text("删除")).on_press(Message::DeleteTask(id)));
+            actions = actions.push(tip_text(button(text("删除")).on_press(Message::DeleteTask(id)), "删除"));
         }
         container(
             column![
@@ -5311,9 +5384,9 @@ impl App {
                 row![
                     actions,
                     space::horizontal(),
-                    button(text("关闭"))
+                    tip_text(button(text("关闭"))
                         .on_press(Message::HideDetail)
-                        .style(button::primary),
+                        .style(button::primary), "关闭"),
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center),
@@ -5374,8 +5447,8 @@ impl App {
                             .on_submit(Message::SubmitCreate)
                             .padding(6)
                             .width(Fill),
-                        button(text("浏览…"))
-                            .on_press(Message::PickFolder(PickTarget::CreateDir)),
+                        tip_text(button(text("浏览…"))
+                            .on_press(Message::PickFolder(PickTarget::CreateDir)), "浏览文件夹"),
                     ]
                     .spacing(8),
                 ]
@@ -5415,10 +5488,10 @@ impl App {
                 .align_y(iced::alignment::Vertical::Center),
                 row![
                     space::horizontal(),
-                    button(text("取消")).on_press(Message::HideCreate),
-                    button(text("确定"))
+                    tip_text(button(text("取消")).on_press(Message::HideCreate), "取消"),
+                    tip_text(button(text("确定"))
                         .on_press(Message::SubmitCreate)
-                        .style(button::primary),
+                        .style(button::primary), "确定"),
                 ]
                 .spacing(8),
             ]
@@ -5440,7 +5513,8 @@ impl App {
             } else {
                 btn.style(button::text)
             };
-            tabs_row = tabs_row.push(btn);
+            // 0.8.1：提示就是页签名本身。
+            tabs_row = tabs_row.push(tip_text(btn, label));
         }
         let content = match self.settings_tab {
             SettingsTab::General => self.settings_general(),
@@ -5455,9 +5529,9 @@ impl App {
                 content,
                 row![
                     space::horizontal(),
-                    button(text("关闭"))
+                    tip_text(button(text("关闭"))
                         .on_press(Message::HideSettings)
-                        .style(button::primary),
+                        .style(button::primary), "关闭"),
                 ]
                 .spacing(8),
             ]
@@ -5474,11 +5548,16 @@ impl App {
         let mode_btn = |label: &'static str, active: bool, mode: &'static str| {
             let btn =
                 button(text(label)).on_press(Message::SetDownloadMode(mode.to_string()));
-            if active {
-                btn.style(button::primary)
-            } else {
-                btn.style(button::text)
-            }
+            // 0.8.1：提示就是模式名本身。
+            let btn = tip_text(
+                if active {
+                    btn.style(button::primary)
+                } else {
+                    btn.style(button::text)
+                },
+                label,
+            );
+            btn
         };
         column![
             column![
@@ -5488,8 +5567,8 @@ impl App {
                         .on_input(Message::SetOutDir)
                         .padding(6)
                         .width(Fill),
-                    button(text("浏览…"))
-                        .on_press(Message::PickFolder(PickTarget::SettingsOutDir)),
+                    tip_text(button(text("浏览…"))
+                        .on_press(Message::PickFolder(PickTarget::SettingsOutDir)), "浏览文件夹"),
                 ]
                 .spacing(8),
             ]
@@ -5566,8 +5645,12 @@ impl App {
                     text_color: iced::Color::TRANSPARENT,
                     ..button::Style::default()
                 });
-            let _ = name;
-            dots = dots.push(btn);
+            // 0.8.1：圆点本身没有文字，提示报出颜色名。
+            dots = dots.push(tip(
+                btn,
+                text(format!("主题色：{name}")).size(12),
+                tooltip::Position::Top,
+            ));
         }
         dots.align_y(iced::alignment::Vertical::Center).into()
     }
@@ -5605,8 +5688,8 @@ impl App {
                 checkbox(self.settings_draft.auto_check_update).label("启动时检查更新")
                     .on_toggle(Message::SetAutoCheckUpdate),
                 text(format!("当前版本 {}", crate::update::current_version())).size(12),
-                button(text("检查更新")).on_press(Message::CheckUpdate),
-                button(text("版本信息")).on_press(Message::ShowVersionInfo),
+                tip_text(button(text("检查更新")).on_press(Message::CheckUpdate), "检查更新"),
+                tip_text(button(text("版本信息")).on_press(Message::ShowVersionInfo), "版本信息"),
             ]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Center),
@@ -6831,6 +6914,24 @@ mod tests {
             vec!["https://example.com/a.mp4".to_string()]
         );
         assert!(split_create_urls("  \n \n").is_empty());
+    }
+
+    #[test]
+    fn tooltip_style_is_white_on_black_in_both_themes() {
+        // 0.8.1：全程序统一白底黑字悬浮提示（Warp 风格），浅色深色主题都一样——
+        // tooltip_style 根本不看 theme 参数，两个主题下断言同一套值。
+        // 白 #FFFFFF、黑 #000000、1px 浅灰边框、6px 圆角。
+        for theme in [Theme::Light, Theme::Dark] {
+            let style = tooltip_style(&theme);
+            assert_eq!(
+                style.background,
+                Some(iced::Background::Color(iced::Color::WHITE))
+            );
+            assert_eq!(style.text_color, Some(iced::Color::BLACK));
+            assert_eq!(style.border.width, 1.0);
+            assert_eq!(style.border.color, iced::Color::from_rgb(0.82, 0.82, 0.82));
+            assert_eq!(style.border.radius, 6.0.into());
+        }
     }
 }
 
