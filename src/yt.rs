@@ -174,6 +174,11 @@ pub struct AppSettings {
     /// 响应剪贴板：出现新的下载链接时自动打开创建任务
     #[serde(default)]
     pub clipboard_watch: bool,
+    /// 终端页主机边栏是否收起（0.6.0：顶栏按钮 / Cmd+B 切换，存在
+    /// settings.json 里，下次打开还保持；默认 false = 展开。
+    /// 老设置文件没有这个字段也能读）。
+    #[serde(default)]
+    pub term_host_sidebar_collapsed: bool,
 }
 
 fn default_download_mode() -> String {
@@ -289,6 +294,7 @@ impl Default for AppSettings {
             auto_update_out_dir: true,
             play_sound: true,
             clipboard_watch: false,
+            term_host_sidebar_collapsed: false,
         }
     }
 }
@@ -300,6 +306,24 @@ pub fn home_dir() -> PathBuf {
         .or_else(|_| std::env::var("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// 改 HOME 的测试共用的串行锁：HOME 是进程全局的，并行跑的测试
+/// 互相改会让对方读到错的目录（hosts.json 写到一个目录、读到另一个
+/// 目录就报 NotFound；设置默认值也被读错）。
+/// 所有改 HOME 的测试（gui.rs、telegram.rs）和依赖设置默认值的测试
+/// 都要在函数开头拿这把锁，整个测试体期间拿着。
+/// 0.6.1 的教训：这把锁原来只在 gui.rs 的 tests 模块里，telegram.rs
+/// 那个改 HOME 的测试拿不到，Mac 上多核并行一跑就互相踩；
+/// 一个测试 panic 还会毒化锁，连累其他测试报 PoisonError，
+/// 所以拿锁时用 into_inner() 恢复中毒的锁。
+#[cfg(test)]
+pub static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 拿测试用 HOME 锁（中毒也恢复，不让一个测试的 panic 连累其他测试）。
+#[cfg(test)]
+pub fn lock_test_home() -> std::sync::MutexGuard<'static, ()> {
+    TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 一次 yt-dlp 鉴权尝试：None = 不带 Cookie，Some = 用那个浏览器或 cookies.txt

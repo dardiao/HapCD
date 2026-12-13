@@ -1471,6 +1471,9 @@ mod tests {
         // 0.11.1 的 bug：登录按钮先发 save_config 再发 sign_in，save_config
         // 无条件清空 client / login_token，导致 sign_in 报“请先点发送验证码”。
         // 修完：api 没变就不清，变了才清（这时 token 本来就失效了）。
+        // 0.6.1：这个测试也改 HOME，必须拿共享的 HOME 锁，否则并行跑时
+        // 会踩到 gui.rs 那些改 HOME 的测试（Mac 上 4 个测试因此挂过）。
+        let _home_guard = crate::yt::lock_test_home();
         let tmp = std::env::temp_dir().join(format!(
             "hapcd-tg-test-{}-{}",
             std::process::id(),

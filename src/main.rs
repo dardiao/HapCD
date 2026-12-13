@@ -19,6 +19,8 @@ mod engine;
 mod gui;
 mod tasks;
 mod hf;
+// 图标模块（0.6.0）：gui.rs 的图标轨 / 终端页按钮都在用 icon()。
+mod icons;
 mod limiter;
 mod progress;
 mod queue;

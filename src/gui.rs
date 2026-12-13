@@ -1,8 +1,9 @@
 //! 图形界面（V4，Iced 0.14）：主界面照迅雷的样子重做的下载管理器。
 //!
-//! 两栏布局：左边 230px 宽栏（HapCD + 版本；导航下载/Telegram/扩展；
-//! 底部当前速度 + 月亮切明暗、齿轮开设置）+ 内容区（顶部页签：正在下载 /
-//! 已完成 / 回收站 / 下载记录；工具条；表格式任务列表：名称 / 大小 / 状态）。
+//! 两栏布局：左边 60px 图标轨（0.6.0，固定不收起：exec 标志 + 导航图标，
+//! 悬停出名字，图标竖列居中；底部主题图标（太阳/月亮/跟随系统三态）+ 设置齿轮）+ 内容区
+//!（顶部页签：正在下载 / 已完成 / 回收站 / 下载记录；工具条；表格式任务列表：
+//! 名称 / 大小 / 状态）。下载进行时总速度读数在下载页底部状态行显示。
 //! 创建任务和设置是窗口内遮罩弹窗（stack + opaque，照官方 examples/modal）。
 //! 深色/明亮两套主题（内置 Theme::Light/Dark）。
 //!
@@ -12,6 +13,7 @@
 //! 第二阶段：Telegram 页接真实 grammers 引擎（登录、群/频道、视频列表、
 //! 下载队列全是真的）；扩展页还留“迁移中”占位。
 
+use crate::icons::{exec_logo, Icon, icon, icon_colored};
 use crate::progress::{fmt_speed, human_size};
 use crate::tasks::{eta_text, fmt_eta_secs, task_display_name, GuiTask, TaskStore};
 use crate::telegram::{TelegramBridge, TgDialog, TgQueueItem, TgVideo};
@@ -34,12 +36,11 @@ use iced::mouse;
 use serde::{Deserialize, Serialize};
 use shellrs_ssh::{ConnectionPromptReply, ConnectionSecret};
 use iced::time::{self, milliseconds};
-use iced::widget::canvas::{Cache, Geometry, LineCap, Path, Stroke, stroke};
 use iced::widget::{
-    button, canvas, center, checkbox, column, container, mouse_area, opaque, pick_list,
-    progress_bar, row, scrollable, space, stack, text, text_editor, text_input,
+    button, center, checkbox, column, container, mouse_area, opaque, pick_list, progress_bar,
+    row, scrollable, space, stack, text, text_editor, text_input, tooltip,
 };
-use iced::{Element, Fill, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme};
+use iced::{Element, Fill, Length, Size, Subscription, Task, Theme};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
@@ -60,11 +61,18 @@ const THEME_COLORS: [(&str, (u8, u8, u8), (u8, u8, u8)); 8] = [
 /// 扩展安装可选的浏览器（照 egui 版 EXT_BROWSERS）。
 const EXT_BROWSERS: [&str; 4] = ["Chrome", "Edge", "Chromium", "Firefox"];
 
+/// 主侧栏：0.6.0 起是固定 60px 的图标轨（Navop dock 栏式），永不收起、
+/// 不变化——可收起的只有终端页的主机边栏。`sidebar()` 的宽度和
+/// `term_area_size` 里算画布尺寸用的必须是同一个数，否则格子数和
+/// 画布实际像素对不上、终端文字会被右边界切掉（0.3.0 的 bug）。
+const MAIN_SIDEBAR_W: f32 = 60.0;
 /// 终端页左侧主机边栏的固定宽度。`term_host_sidebar` 的宽度和
 /// `term_area_size` 里算画布尺寸用的必须是同一个数，否则格子数和
 /// 画布实际像素对不上、终端文字会被右边界切掉（0.3.0 的 bug）。
+/// 收起时宽度按 0 算（`term_host_sidebar_width()`）。
 const TERM_HOST_SIDEBAR_W: f32 = 220.0;
-/// 终端页顶部标签栏的固定高度（`term_area_size` 高度公式用它）。
+/// 终端页标签栏的固定高度（0.7.1：标签栏从标题栏搬回终端页顶部，
+/// 恢复 0.6.0 的布局；`term_area_size` 高度公式用它扣顶）。
 const TERM_TAB_BAR_H: f32 = 36.0;
 /// 终端页底部状态行的固定高度（`term_area_size` 高度公式用它）。
 const TERM_STATUS_H: f32 = 18.0;
@@ -105,6 +113,128 @@ fn split_create_urls(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// 收起/展开主机边栏的快捷键：Cmd+B（macOS）/ Ctrl+B（Windows/Linux）。
+///
+/// 按物理键 `Code::KeyB` 判，不按字符判：Ctrl+B 在 Linux/X11 下逻辑键
+/// 是控制字符 `\x02` 而不是 `'b'`，按字符判会漏掉；逻辑键 `b`/`B` 只
+/// 是物理键没认出来（`Unidentified`）时的兜底。
+/// `Modifiers::command()` 就是“本平台的主修饰键”（macOS 是 ⌘/logo，
+/// 其它平台是 Ctrl），所以 mac 上 Ctrl+B 不劫持——要留给终端里的 ^B
+///（例如 readline 里光标左移）；Alt 按着时也不触发。
+fn is_host_sidebar_toggle_shortcut(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    physical_key: keyboard::key::Physical,
+) -> bool {
+    use keyboard::key::{Code, Physical};
+    if !modifiers.command() || modifiers.alt() {
+        return false;
+    }
+    if physical_key == Physical::Code(Code::KeyB) {
+        return true;
+    }
+    // 物理键已识别成别的键（例如 KeyA）时，字符兜底不能把它翻过来；
+    // 只有物理键没认出来（Unidentified）时才看逻辑字符 b/B。
+    if let Physical::Code(_) = physical_key {
+        return false;
+    }
+    matches!(
+        key.as_ref(),
+        keyboard::Key::Character("b") | keyboard::Key::Character("B")
+    )
+}
+
+/// 收起按钮的 tooltip：按当前状态换文案；快捷键名按平台写
+///（macOS 是 ⌘B，其它平台是 Ctrl+B）。
+fn host_sidebar_toggle_tooltip(collapsed: bool) -> String {
+    let key = if cfg!(target_os = "macos") {
+        "⌘B"
+    } else {
+        "Ctrl+B"
+    };
+    if collapsed {
+        format!("显示侧栏 {key}")
+    } else {
+        format!("隐藏侧栏 {key}")
+    }
+}
+
+/// 0.7.3：Telegram 视频表的网格线颜色。取卡片底色（extended palette
+/// background.weak，和 rounded_box 的底一致），亮底压暗、暗底提亮 0.10，
+/// 刚好能看出来、不扎眼。
+fn tg_grid_color(theme: &Theme) -> iced::Color {
+    let bg = theme.extended_palette().background.weak.color;
+    let lum = 0.299 * bg.r + 0.587 * bg.g + 0.114 * bg.b;
+    let d = 0.10;
+    if lum > 0.5 {
+        iced::Color::from_rgb(
+            (bg.r - d).max(0.0),
+            (bg.g - d).max(0.0),
+            (bg.b - d).max(0.0),
+        )
+    } else {
+        iced::Color::from_rgb(
+            (bg.r + d).min(1.0),
+            (bg.g + d).min(1.0),
+            (bg.b + d).min(1.0),
+        )
+    }
+}
+
+/// 0.7.3：网格底样式——只设底色为线色。表格用“底色网格法”：外层容器
+/// 和行容器底色是线色，单元格底色是表底色，1px 间距透出线，形成网格。
+/// （iced::Border 只有统一宽度，画不出单边框，所以不用 border。）
+fn tg_grid_bg_style(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(iced::Background::Color(tg_grid_color(theme))),
+        ..container::Style::default()
+    }
+}
+
+/// 0.7.3：网格单元格底样式——底色是表底色（background.weak，和卡片底一致）。
+fn tg_grid_cell_style(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(iced::Background::Color(
+            theme.extended_palette().background.weak.color,
+        )),
+        ..container::Style::default()
+    }
+}
+
+/// 0.7.3：标题单行截断。先把换行/回车折成空格（Telegram 文本可能带换行，
+/// 不折会把行撑成多行）；再按 12px 字号估算宽度——ASCII 约 6.5px、其余
+/// 字符约 12px；超出 max_width_px 就截断并加 "…"。
+/// 返回（显示文本，是否被截断）。宁可多截一个字，也不让它溢出换行。
+fn tg_truncate_title(text: &str, max_width_px: f32) -> (String, bool) {
+    const ASCII_W: f32 = 6.5;
+    const CJK_W: f32 = 12.0;
+    const ELLIPSIS_W: f32 = 12.0;
+    let single: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    let width_of = |s: &str| -> f32 {
+        s.chars()
+            .map(|c| if c.is_ascii() { ASCII_W } else { CJK_W })
+            .sum()
+    };
+    if width_of(&single) <= max_width_px {
+        return (single, false);
+    }
+    let mut out = String::new();
+    let mut w = 0.0;
+    for c in single.chars() {
+        let cw = if c.is_ascii() { ASCII_W } else { CJK_W };
+        if w + cw + ELLIPSIS_W > max_width_px {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    (out, true)
+}
+
 pub fn run_gui() -> anyhow::Result<()> {
     iced::application(App::new, App::update, App::view)
         .title("HapCD")
@@ -131,6 +261,16 @@ impl Page {
         (Self::Extensions, "扩展"),
         (Self::Terminal, "终端"),
     ];
+
+    /// 图标轨里的图标（0.6.0，HapDNS 风格手绘图标）。
+    fn icon(self) -> Icon {
+        match self {
+            Self::Tasks => Icon::Download,
+            Self::Telegram => Icon::Telegram,
+            Self::Extensions => Icon::Extension,
+            Self::Terminal => Icon::Terminal,
+        }
+    }
 }
 
 /// 主区顶上的页签（照迅雷）：正在下载 / 已完成 / 回收站 / 下载记录
@@ -470,6 +610,11 @@ struct TermUi {
     show_new_host: bool, // “新建主机”弹窗开着（表单只在这里渲染）
     show_sftp: bool,     // 主区域在看 SFTP 双栏（而不是终端画布）
     host_search: String, // 主机边栏的搜索框：按名字/主机/用户名过滤显示
+    /// 主机边栏是否收起（0.6.0：顶栏按钮 / Cmd+B 切换；初始值从
+    /// settings.json 的 `term_host_sidebar_collapsed` 读，切换后写回
+    /// 设置，Tick 里存盘，下次打开还保持。图标轨（60px）固定不收起，
+    /// 只有这条 220px 边栏可收放）。
+    host_sidebar_collapsed: bool,
     // 正在连接的 SSH 会话 id 集合（0.4.0：原来是单个 Option，同时连
     // 两台时后一个会盖掉前一个，表单的“正在连接”就再也清不掉、也
     // 没法再连第二台；现在每路连接各记各的，互不干扰）。
@@ -493,6 +638,7 @@ impl Default for TermUi {
             show_new_host: false,
             show_sftp: false,
             host_search: String::new(),
+            host_sidebar_collapsed: false,
             connecting_sessions: std::collections::HashSet::new(),
             hosts: Vec::new(),
             hosts_loaded: false,
@@ -544,7 +690,6 @@ struct App {
     ext_browser: usize, // 扩展页装扩展时选的浏览器：下标对应 EXT_BROWSERS
     update_state: UpdateCheckState, // 在线更新：启动自动查 + 手动查 + 下载编译替换
     show_version_info: bool, // 版本信息弹窗（应用程序/版本/更新通道/更新状态/数据目录）
-    gauge: Gauge,            // 边栏 canvas 速度仪表
     last_clipboard: String,  // 上次看到的剪贴板内容（变了才处理）
     last_clip_check: Instant, // 上次查剪贴板的时间（1 秒查一次）
     clipboard_pending: bool, // 正在等一次剪贴板读的结果（没回来前不重复发）
@@ -686,6 +831,7 @@ enum Message {
     TermSshDisconnect,
     TermNewHost,      // 打开“新建主机”弹窗（表单清空成默认值）
     TermNewHostCancel, // 关掉“新建主机”弹窗（点遮罩或取消）
+    TermToggleHostSidebar, // 收起 / 展开主机边栏（顶栏按钮或 Cmd+B）
     TermHostSearch(String), // 主机边栏搜索框：只过滤显示
     TermSftpToggle,   // 主区域在终端画布和 SFTP 双栏之间切换
     TermSshSavedConnect(usize), // 直接连上这台已保存主机（新开 SSH 会话标签）
@@ -695,7 +841,7 @@ enum Message {
     TermPromptPassword(String),
     TermPromptSubmit,
     TermScroll(i32), // 滚轮滚动的行数：正数 = 往上进历史，负数 = 往下回到底
-    TermKey(keyboard::Key, keyboard::Modifiers),
+    TermKey(keyboard::Key, keyboard::Modifiers, keyboard::key::Physical),
     TermResize(Size),
     // ---- SFTP 双栏（0.3.0）：只在终端页的 SFTP 页签里用 ----
     SftpOpen, // 在当前选中的 SSH 会话上打开 SFTP（后台线程）
@@ -722,7 +868,7 @@ impl App {
     fn new() -> Self {
         let store = TaskStore::new();
         let auth = store.auth.clone();
-        Self {
+        let mut app = Self {
             settings_draft: auth.clone(),
             max_concurrent_text: auth.max_concurrent.to_string(),
             threads_text: auth.threads.to_string(),
@@ -743,7 +889,6 @@ impl App {
             ext_browser: 0,
             update_state: UpdateCheckState::default(),
             show_version_info: false,
-            gauge: Gauge::new(),
             last_clipboard: String::new(),
             last_clip_check: Instant::now(),
             clipboard_pending: false,
@@ -751,7 +896,11 @@ impl App {
             batch_mode: false,
             selected: HashSet::new(),
             cat_filter: None,
-        }
+        };
+        // 主机边栏收起状态从设置恢复（0.6.0，settings.json 里
+        // term_host_sidebar_collapsed；老文件没有该字段时默认展开）。
+        app.term.host_sidebar_collapsed = auth.term_host_sidebar_collapsed;
+        app
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -762,8 +911,11 @@ impl App {
             //（只在终端页、无弹窗、对应会话存在时才进会话）。
             keyboard::listen().filter_map(|event| match event {
                 keyboard::Event::KeyPressed {
-                    key, modifiers, ..
-                } => Some(Message::TermKey(key, modifiers)),
+                    key,
+                    modifiers,
+                    physical_key,
+                    ..
+                } => Some(Message::TermKey(key, modifiers, physical_key)),
                 _ => None,
             }),
             // 窗口尺寸：Iced 0.14 的 window::resize_events（(Id, Size)，
@@ -901,23 +1053,6 @@ impl App {
                     if at.elapsed() > Duration::from_millis(1500) {
                         std::process::exit(0);
                     }
-                }
-                // 边栏速度仪表跟着真实总速度走（值变了才清 canvas 缓存）。
-                let total_speed: f64 = self
-                    .store
-                    .tasks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|t| t.status == "下载中")
-                    .map(|t| t.speed_bps)
-                    .sum();
-                let value = (total_speed / 10_000_000.0).clamp(0.0, 1.0) as f32;
-                let label = fmt_speed(total_speed);
-                if (self.gauge.value - value).abs() > f32::EPSILON || self.gauge.label != label {
-                    self.gauge.value = value;
-                    self.gauge.label = label;
-                    self.gauge.cache.clear();
                 }
                 // 剪贴板监听：开着时每秒读一次剪贴板（iced 自带 clipboard::read，
                 // 不用再加 arboard；上一次读还没回来时不重复发）。
@@ -1204,12 +1339,13 @@ impl App {
                 Task::none()
             }
             Message::ToggleTheme => {
-                // 跟随系统时按当前实际的明暗反着切（切完变成显式的明亮/暗黑）
-                let dark_now = self.is_dark();
-                self.settings_draft.theme = if dark_now {
-                    "light".to_string()
-                } else {
-                    "dark".to_string()
+                // 0.6.2：三态循环，按 theme 字符串本身轮转（light → dark →
+                // follow → light）。跟随系统的值是 "follow"（yt.rs 的
+                // default_theme），is_dark() 里非 light/dark 都按跟随系统算。
+                self.settings_draft.theme = match self.store.auth.theme.as_str() {
+                    "light" => "dark".to_string(),
+                    "dark" => "follow".to_string(),
+                    _ => "light".to_string(),
                 };
                 self.apply_settings();
                 Task::none()
@@ -1726,6 +1862,10 @@ impl App {
                 self.term.show_new_host = false;
                 Task::none()
             }
+            Message::TermToggleHostSidebar => {
+                self.term_toggle_host_sidebar();
+                Task::none()
+            }
             Message::TermHostSearch(v) => {
                 self.term.host_search = v;
                 Task::none()
@@ -1781,11 +1921,12 @@ impl App {
                 }
                 Task::none()
             }
-            Message::TermKey(key, modifiers) => {
-                // 只在终端页（本地/SSH 页签）、没有任何弹窗打开时才转发
-                // 给当前选中的会话；SFTP 页签里不转发（画布不可见）。
-                // 另外 keyboard::listen() 只发 Ignored 的按键：焦点在输入框里
-                // 时按键被输入框吃掉，本来就到不了这里。
+            Message::TermKey(key, modifiers, physical_key) => {
+                // Cmd+B（macOS）/ Ctrl+B（Windows/Linux）先拦下来收放
+                // 主机边栏，不往终端里发字符；只在终端页、没有任何弹窗
+                // 打开时才响应。文本输入框有焦点时按键本来就被输入框
+                // 吃掉、到不了这里（和下面转发给终端同一套机制），所以
+                // 在搜索框 / 新建主机弹窗里按 Cmd+B 不会误触发。
                 let modal_open = self.show_create
                     || self.show_settings
                     || self.show_version_info
@@ -1793,6 +1934,17 @@ impl App {
                     || self.term.prompt.is_some()
                     || self.term.show_new_host
                     || self.term.sftp.question.is_some();
+                if self.page == Page::Terminal
+                    && !modal_open
+                    && is_host_sidebar_toggle_shortcut(&key, modifiers, physical_key)
+                {
+                    self.term_toggle_host_sidebar();
+                    return Task::none();
+                }
+                // 只在终端页（本地/SSH 页签）、没有任何弹窗打开时才转发
+                // 给当前选中的会话；SFTP 页签里不转发（画布不可见）。
+                // 另外 keyboard::listen() 只发 Ignored 的按键：焦点在输入框里
+                // 时按键被输入框吃掉，本来就到不了这里。
                 if self.page == Page::Terminal
                     && !modal_open
                     && !self.term.show_sftp
@@ -1941,7 +2093,10 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let base = row![self.sidebar(), self.main()].into();
+        // 0.7.1：回到原生标题栏（0.7.0 的自定义标题栏已删），主区
+        // 就是原来的 row![sidebar, main]；终端页的标签栏在 terminal_page()
+        // 顶部另起一行（0.6.0 的布局）。
+        let base = row![self.sidebar(), self.main()].height(Fill).into();
         // SSH 提问弹窗排最前面：它盖在任何别的弹窗之上，答完才能继续。
         // SFTP 传输提问（目标已存在等）其次：传输在等回答，界面先让它答。
         if self.term.prompt.is_some() {
@@ -1963,63 +2118,98 @@ impl App {
         }
     }
 
-    /// 左侧 230px 边栏：导航 + 底部速度汇总 + 主题切换 + 设置。
+    /// 左侧 60px 图标轨（0.6.0，固定不收起，Navop dock 栏式）：
+    /// 顶部 exec 标志（0.7.1，用户指定：黑底 + 绿 `>` + 绿下箭头）；
+    /// 导航是图标按钮，悬停出名字，当前页高亮；底部只有两个图标按钮：
+    /// 主题切换（太阳/月亮/跟随系统三态循环）+ 设置（齿轮）。速度仪表
+    /// 0.6.2 已拿掉，总速度改在下载页底部状态行用文字显示。
+    /// 0.7.1：轨里的图标放成一列竖列、垂直居中（exec 标志 + 4 个导航
+    /// 图标 + 主题按钮 + 设置按钮是一组），不再是原来那种“上面一坨、
+    /// 下面两个、中间一大片空”的排布。
+    /// 可收起的只有终端页的主机边栏，这条轨永远在那儿、不变化。
     fn sidebar(&self) -> Element<'_, Message> {
-        // 速度已经画进边栏的 canvas 仪表里（Tick 里更新），这里只数下载中/已完成
-        let (downloading, done) = {
-            let tasks = self.store.tasks.lock().unwrap();
-            let downloading = tasks.iter().filter(|t| t.status == "下载中").count();
-            let done = tasks
-                .iter()
-                .filter(|t| !t.deleted && t.status == "完成")
-                .count();
-            (downloading, done)
-        };
-        let mut nav = column![
-            text("HapCD").size(20),
-            text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(12),
-        ]
-        .spacing(2)
-        .padding(12);
+        // 0.7.2：exec 标志置顶（用户要求 logo 置顶），固定在 dock 最顶部，
+        // 上边距约 10px（外层 padding 8 + 这里补 2）；不放在下面的居中列里。
+        // 画法不变：40px，接近黑的圆角方块底 + 绿色 `>` + 绿色下箭头，无文字。
+        let logo = container(exec_logo(40.0))
+            .width(Fill)
+            .align_x(iced::alignment::Horizontal::Center)
+            .padding(2.0);
+        // 下面 6 个图标一列竖列。Button 会把内容放左上角，所以每个图标
+        // 先包进一个满宽 + 水平居中的 container，图标才能在按钮里居中；
+        // 再让整列占满 dock 内容区宽度，图标列就水平居中了。
+        // （0.7.1 的问题：按钮左对齐，图标贴着 dock 左边，右边空约 20px。）
+        let mut icons = column![].spacing(8).width(Fill);
         for (page, label) in Page::ALL {
             let active = *page == self.page;
-            let btn = button(row![text(*label).width(Fill)].padding([6, 10]).width(Fill))
-                .width(Fill)
-                .on_press(Message::Nav(*page));
+            let btn = button(
+                container(icon(page.icon(), 20.0))
+                    .width(Fill)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
+            .width(Fill)
+            .padding([10, 0])
+            .on_press(Message::Nav(*page));
             let btn = if active {
                 btn.style(button::primary)
             } else {
                 btn.style(button::text)
             };
-            nav = nav.push(btn);
+            // 悬停出名字（tooltip 在轨右侧弹出）。
+            let btn = tooltip(
+                btn,
+                text(*label).size(12),
+                tooltip::Position::Right,
+            );
+            icons = icons.push(btn);
         }
-        let theme_btn = button(text(if self.is_dark() {
-            "浅色模式"
-        } else {
-            "深色模式"
-        }))
-        .width(Fill)
-        .on_press(Message::ToggleTheme);
-        let settings_btn = button(text("设置"))
+        // 主题按钮：图标按当前 theme 字符串显示（light=太阳，dark=月亮，
+        // 其他=跟随系统），点一下按 light → dark → follow 循环。
+        let (theme_icon, theme_tip) = match self.store.auth.theme.as_str() {
+            "light" => (Icon::Sun, "浅色（点击切换到深色）"),
+            "dark" => (Icon::Moon, "深色（点击切换到跟随系统）"),
+            _ => (Icon::System, "跟随系统（点击切换到浅色）"),
+        };
+        let theme_btn = tooltip(
+            button(
+                container(icon(theme_icon, 20.0))
+                    .width(Fill)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
             .width(Fill)
-            .on_press(Message::ShowSettings);
-        // 速度仪表：canvas 画的表盘（spike 验证过的 Gauge），数值在 Tick 里跟着真实总速度走。
-        let gauge = canvas(&self.gauge)
+            .padding([10, 0])
+            .style(button::text)
+            .on_press(Message::ToggleTheme),
+            text(theme_tip).size(12),
+            tooltip::Position::Right,
+        );
+        let settings_btn = tooltip(
+            button(
+                container(icon(Icon::Settings, 20.0))
+                    .width(Fill)
+                    .align_x(iced::alignment::Horizontal::Center),
+            )
             .width(Fill)
-            .height(Length::Fixed(120.0));
+            .padding([10, 0])
+            .style(button::text)
+            .on_press(Message::ShowSettings),
+            text("设置").size(12),
+            tooltip::Position::Right,
+        );
+        icons = icons.push(theme_btn).push(settings_btn);
+        // logo 在顶；6 个图标一列，垂直居中在 logo 下方的剩余空间里。
         container(
             column![
-                nav,
-                space::vertical(),
-                container(gauge).padding([0, 8]),
-                text(format!("下载中 {} 个 · 已完成 {} 个", downloading, done)).size(12),
-                theme_btn,
-                settings_btn,
+                logo,
+                container(icons)
+                    .width(Fill)
+                    .height(Fill)
+                    .align_y(iced::alignment::Vertical::Center),
             ]
             .spacing(8)
             .height(Fill),
         )
-        .width(Length::Fixed(230.0))
+        .width(Length::Fixed(MAIN_SIDEBAR_W))
         .height(Fill)
         .padding(8)
         .style(container::rounded_box)
@@ -2101,6 +2291,25 @@ impl App {
                 list = list.push(self.task_row(t));
             }
         }
+        // 底部状态行：有下载进行时在状态文本右边加总速度读数（0.6.2：
+        // dock 的速度仪表拿掉后搬过来的文字版；没下载时只显示原来的状态文本）。
+        let (total_speed, downloading_n) = downloading_speed(&tasks);
+        let status_row = if downloading_n > 0 {
+            row![
+                text(&self.status_line).size(12),
+                space::horizontal(),
+                text(format!(
+                    "↓ {} · 下载中 {} 个",
+                    fmt_speed(total_speed),
+                    downloading_n
+                ))
+                .size(12),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center)
+        } else {
+            row![text(&self.status_line).size(12)]
+        };
         // 主下载页不再显示更新提示条（设置 → 高级里仍可手动检查更新，
         // 后台定期检查也不停）；update_panel 只留给设置页用。
         let mut main_col = column![];
@@ -2128,7 +2337,7 @@ impl App {
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center),
                 scrollable(list).height(Fill).width(Fill),
-                text(&self.status_line).size(12),
+                status_row,
             ]
             .spacing(10),
         );
@@ -2494,14 +2703,46 @@ impl App {
         self.term.sessions.close(id);
     }
 
-    /// 终端 canvas 占的主区尺寸（像素）：窗口宽 − 230 主侧边栏 −
-    /// 终端页 container 左右 padding 16×2 − 主机边栏 220 − 边栏与主区
-    /// 间距 8；窗口高 − 标签栏高 36 − 状态行高 18 − 上下 padding
-    /// 16×2 − 终端页列间距 10 − 主区列间距 8。
+    /// 收起 / 展开主机边栏：翻状态、按当前窗口尺寸重算 PTY、把新
+    /// 状态写回设置（`set_auth` 标脏，Tick 里存进 settings.json，
+    /// 下次打开还保持）。图标轨固定 60px，不参与收放。
+    fn term_toggle_host_sidebar(&mut self) {
+        let collapsed = !self.term.host_sidebar_collapsed;
+        self.term.host_sidebar_collapsed = collapsed;
+        let mut auth = self.store.auth.clone();
+        auth.term_host_sidebar_collapsed = collapsed;
+        self.store.set_auth(auth);
+        self.term_apply_size();
+    }
+
+    /// 主机边栏当前占的宽度：展开 220px，收起 0（画布和 SFTP 双栏
+    /// 占满腾出来的宽度）。和 `term_host_sidebar()` 的渲染条件是
+    /// 同一个状态，格子数和画布实际像素不会对不上。
+    fn term_host_sidebar_width(&self) -> f32 {
+        if self.term.host_sidebar_collapsed {
+            0.0
+        } else {
+            TERM_HOST_SIDEBAR_W
+        }
+    }
+
+    /// 终端 canvas 占的主区尺寸（像素）：窗口宽 − 60 图标轨 −
+    /// 终端页 container 左右 padding 16×2 − 主机边栏（展开 220 /
+    /// 收起 0）− 边栏与主区间距 8；窗口高 − 标签栏高 36 − 状态行
+    /// 高 18 − 上下 padding 16×2 − 终端页列间距 10 − 标签栏与
+    /// 内容之间的 8px 间距。
+    /// 0.7.1：标签栏从标题栏搬回终端页顶部，高度公式回到 0.6.0 的
+    /// “窗口高 − 104”（36 标签栏 + 18 状态行 + 32 padding + 10
+    /// 列间距 + 8 标签栏与内容间距）。1024×768 画布 704×664、
+    /// 1600×900 画布 1280×796；行数不变，仍是 39 / 47 行。
     /// 宽度必须把主机边栏扣掉：0.4.0 只扣了侧边栏和 padding，算出的
     /// 格子数比画布实际能放的多，终端文字会被右边界切掉。
     fn term_area_size(&self) -> Size {
-        let w = (self.term.window_size.width - 230.0 - 32.0 - TERM_HOST_SIDEBAR_W - 8.0)
+        let w = (self.term.window_size.width
+            - MAIN_SIDEBAR_W
+            - 32.0
+            - self.term_host_sidebar_width()
+            - 8.0)
             .max(100.0);
         let h = (self.term.window_size.height
             - TERM_TAB_BAR_H
@@ -3314,35 +3555,116 @@ impl App {
             .into()
     }
 
+    /// 0.7.3：标题列里标题文本的可用宽度（px）。窗口宽 − dock 60
+    /// − 页面 padding 32 − 卡片 padding 20 − 表框 2 − 日期/大小/
+    /// 消息 id 三列（固定宽 + 单元格内边距 16）− 列间隙 3
+    /// − 标题单元格内边距 16 − 复选框及间距 24 − 安全余量 8。
+    /// 多扣 8px 安全余量：宁可多截一个字，也不让标题溢出换行。
+    fn tg_title_text_width(&self) -> f32 {
+        let w = self.term.window_size.width;
+        let fixed = MAIN_SIDEBAR_W
+            + 32.0
+            + 20.0
+            + 2.0
+            + (Self::TG_DATE_W + 16.0)
+            + (Self::TG_SIZE_W + 16.0)
+            + (Self::TG_ID_W + 16.0)
+            + 3.0
+            + 16.0
+            + 24.0
+            + 8.0;
+        (w - fixed).max(120.0)
+    }
+
+    /// 0.7.3：视频表表头（网格）：标题列 + 日期/大小/消息 id 三个排序按钮。
+    /// 单元格与数据行同宽、同内边距，列分隔线对齐。
+    fn tg_video_header(&self) -> Element<'_, Message> {
+        container(
+            row![
+                container(text("标题 / 说明").size(12).width(Fill))
+                    .style(tg_grid_cell_style)
+                    .padding([4, 8])
+                    .width(Fill),
+                container(self.tg_sort_button("日期", TgVideoSort::Date, Self::TG_DATE_W))
+                    .style(tg_grid_cell_style)
+                    .padding([4, 8]),
+                container(self.tg_sort_button("大小", TgVideoSort::Size, Self::TG_SIZE_W))
+                    .style(tg_grid_cell_style)
+                    .padding([4, 8]),
+                container(self.tg_sort_button("消息 id", TgVideoSort::Id, Self::TG_ID_W))
+                    .style(tg_grid_cell_style)
+                    .padding([4, 8]),
+            ]
+            .spacing(1)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .style(tg_grid_bg_style)
+        .width(Fill)
+        .into()
+    }
+
     /// 视频框（整宽，只显示要下载的视频）：标题+搜索、表头、滚动列表、批量按钮。
+    /// 0.7.3：列表改成网格表——外层 1px 表框，每行之间有横线、每列之间有竖线
+    /// （底色网格法：外层和行容器底色是线色，单元格底色是表底色，1px 间距透出线）；
+    /// 标题单行截断，悬停看全文。没选群 / 正在拉列表时不画空表，只显示一句状态。
     fn tg_video_card(&self) -> Element<'_, Message> {
         let title = if self.tg.selected_group_name.is_empty() {
             "视频".to_string()
         } else {
             format!("视频 — {}", self.tg.selected_group_name)
         };
-        let header = row![
-            text("标题 / 说明").size(12).width(Fill),
-            self.tg_sort_button("日期", TgVideoSort::Date, Self::TG_DATE_W),
-            self.tg_sort_button("大小", TgVideoSort::Size, Self::TG_SIZE_W),
-            self.tg_sort_button("消息 id", TgVideoSort::Id, Self::TG_ID_W),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center);
-        let mut list = column![].spacing(4);
-        if self.tg.videos_loading {
-            list = list.push(text("正在拉视频列表…（最近 500 条）").size(12));
-        } else if self.tg.selected_group.is_none() {
-            list = list.push(
-                text("上面选一个群，这里列出它最近 500 条里的视频（大于 5MB 的）。").size(12),
-            );
-        } else if self.tg.videos.is_empty() {
-            list = list.push(text("这个群最近 500 条里没有大于 5MB 的视频。").size(12));
-        } else {
-            for v in self.tg_visible_videos() {
-                list = list.push(self.tg_video_row(&v));
+        let show_table = self.tg.selected_group.is_some() && !self.tg.videos_loading;
+        let table: Element<'_, Message> = if show_table {
+            let mut list = column![].spacing(1);
+            let visible = self.tg_visible_videos();
+            if visible.is_empty() {
+                let msg = if self.tg.videos.is_empty() {
+                    "这个群最近 500 条里没有大于 5MB 的视频。"
+                } else {
+                    "没有匹配的视频。"
+                };
+                list = list.push(
+                    container(text(msg).size(12))
+                        .style(tg_grid_cell_style)
+                        .padding([4, 8])
+                        .width(Fill),
+                );
+            } else {
+                for v in visible {
+                    list = list.push(self.tg_video_row(&v));
+                }
             }
-        }
+            container(
+                column![
+                    self.tg_video_header(),
+                    scrollable(
+                        container(list).style(tg_grid_bg_style).width(Fill)
+                    )
+                    .height(Fill)
+                    .width(Fill)
+                    .style(|theme: &Theme, status| {
+                        // 滚动区空白处（行不够填满时）用表底色，别透出外层线色，
+                        // 不然空着的表身会比有数据的行深一块。
+                        let mut s = scrollable::default(theme, status);
+                        s.container = tg_grid_cell_style(theme);
+                        s
+                    }),
+                ]
+                .spacing(1),
+            )
+            .style(tg_grid_bg_style)
+            .padding(1)
+            .width(Fill)
+            .height(Fill)
+            .into()
+        } else {
+            let msg = if self.tg.videos_loading {
+                "正在拉视频列表…（最近 500 条）"
+            } else {
+                "上面选一个群，这里列出它最近 500 条里的视频（大于 5MB 的）。"
+            };
+            text(msg).size(12).into()
+        };
         let n_sel = self.tg.video_selected.len();
         let has_sel = n_sel > 0;
         let buttons = row![
@@ -3367,8 +3689,7 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center),
-                header,
-                scrollable(list).height(Fill).width(Fill),
+                table,
                 buttons,
             ]
             .spacing(8),
@@ -3380,7 +3701,12 @@ impl App {
         .into()
     }
 
-    /// 视频列表里的一行：复选框 + 标题（左）+ 日期/大小/消息 id（右，跟表头对齐）。
+    /// 视频列表里的一行（网格）：复选框 + 标题（单行截断，悬停看全文）
+    /// + 日期/大小/消息 id（右，跟表头对齐）。
+    /// 0.7.3：每个单元格底色是表底色，单元格之间 1px 间距透出行容器的线色，
+    /// 形成列分隔线；行与行之间 1px 间距透出列表容器的线色，形成行分隔线。
+    /// 标题只占一行（Wrapping::None 兜底，绝不换行），超出列宽的截断加 "…"，
+    /// 被截断时鼠标悬停弹出全文（tooltip 在行上方，移开即消失）。
     fn tg_video_row(&self, v: &TgVideo) -> Element<'_, Message> {
         let checked = self.tg.video_selected.contains(&v.msg_id);
         let title = if v.text.is_empty() {
@@ -3388,24 +3714,67 @@ impl App {
         } else {
             v.text.clone()
         };
+        let (shown, truncated) = tg_truncate_title(&title, self.tg_title_text_width());
         // 日期/size 都先 clone 成 owned——text(&v.date) 会借 v，返回的 Element
         // 生命周期跟 &self 对不上。
         let date = v.date.clone();
         let size = human_size(v.size);
         let msg_id = v.msg_id;
-        row![
-            checkbox(checked)
-                .label("")
-                .on_toggle(move |_| Message::TgVideoToggle(msg_id)),
-            text(title).width(Fill),
-            text(date).size(12).width(Length::Fixed(Self::TG_DATE_W)),
-            text(size).size(12).width(Length::Fixed(Self::TG_SIZE_W)),
-            text(format!("#{msg_id}"))
-                .size(12)
-                .width(Length::Fixed(Self::TG_ID_W)),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center)
+        let title_txt = text(shown)
+            .size(12)
+            .width(Fill)
+            .wrapping(text::Wrapping::None);
+        let title_el: Element<'_, Message> = if truncated {
+            // 全文放进定宽浮层：窄标题贴着内容、长标题在 480px 内换行显示全文。
+            // 浮层容器必须带 bordered_box 样式（不透明底 + 1px 边框），
+            // 否则 tooltip 内容是透明的，会和底下的行文字叠在一起看不清。
+            tooltip(
+                title_txt,
+                container(text(title).size(12))
+                    .style(container::bordered_box)
+                    .width(Length::Shrink)
+                    .max_width(480.0)
+                    .padding(8),
+                tooltip::Position::Top,
+            )
+            .into()
+        } else {
+            title_txt.into()
+        };
+        container(
+            row![
+                container(
+                    row![
+                        checkbox(checked)
+                            .label("")
+                            .on_toggle(move |_| Message::TgVideoToggle(msg_id)),
+                        title_el,
+                    ]
+                    .spacing(8)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .style(tg_grid_cell_style)
+                .padding([4, 8])
+                .width(Fill),
+                container(text(date).size(12).width(Length::Fixed(Self::TG_DATE_W)))
+                    .style(tg_grid_cell_style)
+                    .padding([4, 8]),
+                container(text(size).size(12).width(Length::Fixed(Self::TG_SIZE_W)))
+                    .style(tg_grid_cell_style)
+                    .padding([4, 8]),
+                container(
+                    text(format!("#{msg_id}"))
+                        .size(12)
+                        .width(Length::Fixed(Self::TG_ID_W))
+                )
+                .style(tg_grid_cell_style)
+                .padding([4, 8]),
+            ]
+            .spacing(1)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .style(tg_grid_bg_style)
+        .width(Fill)
         .into()
     }
 
@@ -3533,11 +3902,15 @@ impl App {
     // 右侧顶上还有一直显示的已保存主机列表。canvas 填满主区，外包
     // mouse_area 收滚轮滚动回滚。
 
-    /// 终端页（0.5.0，ShellS 风格）：左侧 220px 主机边栏 + 右侧列
-    /// （顶部标签栏、下面是画布或 SFTP 双栏、底部状态行）。
-    /// 标签栏：每个会话一个圆角标签（名字 + 状态短文字，选中态高亮），
-    /// × 只关那一个；末尾 ＋ 新建一个本地终端；标签多了横向滚动。
-    /// 标签栏最右是“文件传输”按钮，主区域在画布和 SFTP 之间切换。
+    /// 终端页（0.5.0，ShellS 风格；0.6.0 加主机边栏收起；0.7.1 标签栏
+    /// 搬回终端页顶部另起一行，恢复 0.6.0 的布局）：左侧 220px 主机边栏
+    /// （可收起，收起后画布/SFTP 占满腾出来的宽度）+ 右侧列（顶上标签栏、
+    /// 画布或 SFTP 双栏、底部状态行）。
+    /// 会话标签在顶上的标签栏里（`term_tab_bar()`）：每个会话一个圆角标签
+    /// （名字 + 状态短文字，选中态高亮），× 只关那一个；末尾 ＋ 新建一个
+    /// 本地终端；标签多了横向滚动。标签栏最右是“文件传输”按钮，主区域在
+    /// 画布和 SFTP 之间切换。收起按钮在标签栏最左（不在边栏里），收起后
+    /// 按钮还在，随时能叫回边栏。
     fn terminal_page(&self) -> Element<'_, Message> {
         let content: Element<'_, Message> = if self.term.show_sftp {
             self.term_sftp_view()
@@ -3559,18 +3932,22 @@ impl App {
                 .into(),
             }
         };
-        let main_col = column![
-            container(self.term_tab_bar()).height(Length::Fixed(TERM_TAB_BAR_H)),
-            content,
-        ]
-        .spacing(8)
-        .height(Fill)
-        .width(Fill);
+        // 0.7.1：标签栏在终端页顶部另起一行（恢复 0.6.0 的布局），
+        // 标签栏和内容之间 8px 间距（`term_area_size` 高度公式里扣掉）。
+        let main_col = column![self.term_tab_bar(), content]
+            .spacing(8)
+            .height(Fill)
+            .width(Fill);
+        // 主机边栏收起时整个不渲染（不是压成 0 宽），主区占满腾出来的宽度；
+        // 格子数按 `term_area_size()`（收起态不扣 220px）重算。
+        let mut main_row = row![].spacing(8).height(Fill);
+        if !self.term.host_sidebar_collapsed {
+            main_row = main_row.push(self.term_host_sidebar());
+        }
+        main_row = main_row.push(main_col);
         container(
             column![
-                row![self.term_host_sidebar(), main_col]
-                    .spacing(8)
-                    .height(Fill),
+                main_row,
                 container(text(&self.term.status_line).size(12))
                     .height(Length::Fixed(TERM_STATUS_H)),
             ]
@@ -3582,18 +3959,97 @@ impl App {
         .into()
     }
 
+    /// 终端页顶部的标签栏（0.7.1：从 0.7.0 的自定义标题栏搬回终端页
+    /// 顶部另起一行，恢复 0.6.0 的布局）：从左到右是收起边栏按钮 →
+    /// 会话 tab 横向滚动（名字 + 状态 + ×，选中高亮，点切换，
+    /// id "term-tab-bar"，新会话滚到最右）→ ＋ 新建；右端是“断开”
+    /// （仅活动 SSH 会话）+“文件传输”。
+    fn term_tab_bar(&self) -> Element<'_, Message> {
+        let mut bar = row![]
+            .spacing(8)
+            .height(Length::Fixed(TERM_TAB_BAR_H))
+            .align_y(iced::alignment::Vertical::Center);
+        // 收起边栏按钮：收起后按钮还在标签栏里，随时叫回边栏。
+        let collapse = tooltip(
+            button(icon(Icon::SidebarCollapse, 16.0))
+                .on_press(Message::TermToggleHostSidebar)
+                .padding([4, 8])
+                .style(button::secondary),
+            text(host_sidebar_toggle_tooltip(self.term.host_sidebar_collapsed)).size(12),
+            tooltip::Position::Bottom,
+        );
+        bar = bar.push(collapse);
+        bar = bar.push(self.term_session_tabs());
+        // ＋ 钉在滚动区外面：标签多了横向滚动时 ＋ 不会被推出可视区。
+        let add = tooltip(
+            button(icon(Icon::Plus, 14.0))
+                .on_press(Message::TermNewLocal)
+                .padding([4, 10])
+                .style(button::secondary),
+            text("新建本地终端").size(12),
+            tooltip::Position::Bottom,
+        );
+        bar = bar.push(add);
+        // 右端：断开 + 文件传输。
+        let mut right = row![].spacing(8).align_y(iced::alignment::Vertical::Center);
+        let active_is_ssh = self
+            .term
+            .sessions
+            .active_id
+            .and_then(|id| self.term.sessions.get(id))
+            .is_some_and(|s| s.kind == TermSessionKind::Ssh);
+        if active_is_ssh {
+            right = right.push(
+                button(text("断开"))
+                    .on_press(Message::TermSshDisconnect)
+                    .padding([4, 10])
+                    .style(button::secondary),
+            );
+        }
+        // 文件传输按钮：图标 + 短文字；SFTP 开着时图标用主题强调色标出活动态。
+        let sftp_icon = if self.term.show_sftp {
+            icon_colored(
+                Icon::FileTransfer,
+                16.0,
+                Some(self.theme().palette().primary),
+            )
+        } else {
+            icon(Icon::FileTransfer, 16.0)
+        };
+        right = right.push(
+            button(
+                row![sftp_icon, text("文件传输").size(12)]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center),
+            )
+            .on_press(Message::TermSftpToggle)
+            .padding([4, 10])
+            .style(if self.term.show_sftp {
+                button::primary
+            } else {
+                button::secondary
+            }),
+        );
+        bar = bar.push(right);
+        bar.into()
+    }
+
     /// 新开一路会话后把标签栏滚到最右，让刚激活的新标签可见
     ///（标签多了横向滚动时默认停在最左，新标签会被藏在滚动区外）。
     fn term_tabs_scroll_to_end() -> Task<Message> {
         iced::widget::operation::snap_to_end("term-tab-bar")
     }
 
-    /// 顶部会话标签栏：每个会话（本地或 SSH）一个标签，显示名字 +
-    /// 状态短文字（运行中 / 正在连接… / 已退出 / 错误，沿用
+    /// 终端页的会话标签横向滚动区（0.7.0：从旧 term_tab_bar 拆出来；
+    /// 0.7.1：由终端页顶部的 `term_tab_bar()` 渲染；收起边栏按钮、
+    /// ＋ 新建、断开、文件传输都在标签栏里，这里只剩 tab 本身）：
+    /// 每个会话（本地或 SSH）一个标签，显示名字 + 状态短文字
+    /// （运行中 / 正在连接… / 已退出 / 错误，沿用
     /// `term_active_state_short` 的短状态逻辑，按会话算），× 关闭，
-    /// 点标签切换；末尾 ＋ 新建本地终端；最右“文件传输”切 SFTP。
-    /// 标签多了放不下时横向滚动（Iced scrollable 横向）。
-    fn term_tab_bar(&self) -> Element<'_, Message> {
+    /// 点标签切换。标签多了放不下时横向滚动（Iced scrollable 横向），
+    /// id "term-tab-bar" 保留，新会话后 `term_tabs_scroll_to_end()`
+    /// 滚到最右。
+    fn term_session_tabs(&self) -> Element<'_, Message> {
         let mut tabs = row![].spacing(6);
         for session in &self.term.sessions.sessions {
             let status = self.term_session_state_short(session);
@@ -3613,7 +4069,7 @@ impl App {
             } else {
                 label.style(button::secondary)
             };
-            let close = button(text("×").size(13))
+            let close = button(icon(Icon::Close, 12.0))
                 .on_press(Message::TermSessionClose(session.id))
                 .padding([4, 6]);
             let close = if active {
@@ -3627,54 +4083,18 @@ impl App {
                     .padding(0),
             );
         }
-        let add = button(text("＋").size(14))
-            .on_press(Message::TermNewLocal)
-            .padding([4, 10])
-            .style(button::secondary);
-        // ＋ 钉在滚动区外面：标签多了横向滚动时 ＋ 不会被推出可视区，
-        // 否则 3 个标签（1024 宽）就只剩半个 ＋，再多就彻底点不到了。
-        let tabs_scroll = scrollable(tabs)
+        scrollable(tabs)
             .id(iced::widget::Id::new("term-tab-bar"))
             .direction(scrollable::Direction::Horizontal(
                 scrollable::Scrollbar::default(),
             ))
             .height(Fill)
-            .width(Fill);
-        let mut right = row![].spacing(8);
-        let active_is_ssh = self
-            .term
-            .sessions
-            .active_id
-            .and_then(|id| self.term.sessions.get(id))
-            .is_some_and(|s| s.kind == TermSessionKind::Ssh);
-        if active_is_ssh {
-            right = right.push(
-                button(text("断开"))
-                    .on_press(Message::TermSshDisconnect)
-                    .padding([4, 10])
-                    .style(button::secondary),
-            );
-        }
-        row![
-            tabs_scroll,
-            add,
-            right,
-            button(text("文件传输"))
-                .on_press(Message::TermSftpToggle)
-                .padding([4, 10])
-                .style(if self.term.show_sftp {
-                    button::primary
-                } else {
-                    button::secondary
-                }),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center)
-        .into()
+            .width(Fill)
+            .into()
     }
 
-    /// 左侧主机边栏（固定 220px）：搜索框 + “＋ 新建主机”按钮 +
-    /// 已保存主机列表。点一行就连上（新开 SSH 会话标签，不顶掉已有
+    /// 左侧主机边栏（固定 220px）：搜索框（放大镜图标 + 输入框）+
+    /// “新建主机”按钮（图标 + 短文字）+ 已保存主机列表。点一行就连上（新开 SSH 会话标签，不顶掉已有
     /// 的）；每行一个小 × 删除（内存和 hosts.json 一起删）。
     /// 搜索按名字/主机/用户名过滤，只影响显示。
     /// 主机边栏搜索框的过滤结果（原下标，供连接/删除消息用）：
@@ -3725,7 +4145,7 @@ impl App {
             list = list.push(
                 row![
                     row_btn,
-                    button(text("×").size(13))
+                    button(icon(Icon::Close, 13.0))
                         .on_press(Message::TermSshSavedDelete(i))
                         .style(button::text)
                         .padding([4, 6]),
@@ -3737,14 +4157,25 @@ impl App {
         container(
             column![
                 text("主机").size(14),
-                text_input("搜索名字 / 主机 / 用户名…", &self.term.host_search)
-                    .on_input(Message::TermHostSearch)
-                    .padding(6)
-                    .width(Fill),
-                button(text("＋ 新建主机"))
-                    .on_press(Message::TermNewHost)
-                    .style(button::primary)
-                    .width(Fill),
+                // 搜索框：放大镜图标 + 输入框（text_input 本身没有图标槽，
+                // 图标放输入框左边一行里）。
+                row![
+                    icon(Icon::Search, 16.0),
+                    text_input("搜索名字 / 主机 / 用户名…", &self.term.host_search)
+                        .on_input(Message::TermHostSearch)
+                        .padding(6)
+                        .width(Fill),
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+                button(
+                    row![icon(Icon::NewHost, 16.0), text("新建主机").size(13)]
+                        .spacing(6)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .on_press(Message::TermNewHost)
+                .style(button::primary)
+                .width(Fill),
                 scrollable(list).height(Fill).width(Fill),
                 text(format!("会话 {} 个", self.term.sessions.len())).size(11),
             ]
@@ -5084,129 +5515,6 @@ impl App {
     }
 }
 
-// ---------------------------------------------------------------- Gauge
-// 边栏速度仪表（照 spike 验证过的实现）：表盘圆 + 240° 刻度弧（折线近似）+ 指针 + 数字。
-// 角度按屏幕坐标（y 向下）顺时针算：0° 朝东，150° 是左下，30° 是右下。
-// 满格按 10 MB/s 算（照 egui 版 draw_speed_gauge）；值在 Tick 里跟着真实总速度走，
-// 值变了才 clear() 缓存，不然画面不更新（spike 里踩过的坑）。
-
-struct Gauge {
-    value: f32, // 0.0..=1.0（速度 / 10MB/s）
-    label: String,
-    cache: Cache,
-}
-
-impl Gauge {
-    fn new() -> Self {
-        Self {
-            value: 0.0,
-            label: "0 B/s".to_string(),
-            cache: Cache::default(),
-        }
-    }
-}
-
-impl<Message> canvas::Program<Message> for Gauge {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let palette = theme.extended_palette();
-        let value = self.value.clamp(0.0, 1.0);
-        let label = self.label.clone();
-        let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
-            let center = frame.center();
-            let radius = frame.width().min(frame.height()) / 2.0 - 8.0;
-
-            // 表盘底
-            let dial = Path::circle(center, radius);
-            frame.fill(&dial, palette.background.strong.color);
-
-            // 刻度弧：从 150° 到 30° 顺时针扫过顶部（共 240°）
-            let start = 150.0f32;
-            let sweep = 240.0f32;
-            let arc = |from: f32, to: f32| {
-                let steps = 48;
-                let mut pts = Vec::with_capacity(steps + 1);
-                for i in 0..=steps {
-                    let t = i as f32 / steps as f32;
-                    let a = (from + (to - from) * t).to_radians();
-                    pts.push(Point::new(
-                        center.x + radius * 0.92 * a.cos(),
-                        center.y + radius * 0.92 * a.sin(),
-                    ));
-                }
-                Path::new(|builder| {
-                    builder.move_to(pts[0]);
-                    for p in &pts[1..] {
-                        builder.line_to(*p);
-                    }
-                })
-            };
-            let track = arc(start, start + sweep);
-            frame.stroke(
-                &track,
-                Stroke {
-                    width: 5.0,
-                    style: stroke::Style::Solid(palette.secondary.strong.color),
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                },
-            );
-            // 已走过的弧
-            if value > 0.02 {
-                let done = arc(start, start + sweep * value);
-                frame.stroke(
-                    &done,
-                    Stroke {
-                        width: 5.0,
-                        style: stroke::Style::Solid(palette.primary.strong.color),
-                        line_cap: LineCap::Round,
-                        ..Stroke::default()
-                    },
-                );
-            }
-
-            // 指针：角度 = 起点 + sweep * value
-            let angle = (start + sweep * value).to_radians();
-            let tip = Point::new(
-                center.x + radius * 0.68 * angle.cos(),
-                center.y + radius * 0.68 * angle.sin(),
-            );
-            let needle = Path::line(center, tip);
-            frame.stroke(
-                &needle,
-                Stroke {
-                    width: 2.5,
-                    style: stroke::Style::Solid(palette.primary.strong.color),
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                },
-            );
-            let hub = Path::circle(center, 4.0);
-            frame.fill(&hub, palette.primary.strong.color);
-
-            // 数字
-            frame.fill_text(canvas::Text {
-                content: label,
-                size: (radius / 3.2).into(),
-                position: Point::new(center.x, center.y + radius * 0.45),
-                color: palette.background.base.text,
-                align_x: iced::widget::text::Alignment::Center,
-                align_y: iced::alignment::Vertical::Center,
-                ..canvas::Text::default()
-            });
-        });
-        vec![geometry]
-    }
-}
-
 // ---------------------------------------------------------------- Modal
 // 照 iced 官方 examples/modal（0.14）：stack + opaque + mouse_area。
 // 外层 opaque 让遮罩盖住底下；内层 opaque(content) 让点弹窗内部不透到遮罩上。
@@ -5240,6 +5548,19 @@ where
         ),
     ]
     .into()
+}
+
+/// 下载中任务的总速度（B/s）和个数。
+/// 算法就是原来 Tick 里给边栏仪表算的那份（下载中任务的 speed_bps 求和）；
+/// 0.6.2 仪表拿掉后，下载页底部状态行复用它，不另写一套。
+fn downloading_speed(tasks: &[GuiTask]) -> (f64, usize) {
+    let mut total = 0.0;
+    let mut n = 0;
+    for t in tasks.iter().filter(|t| t.status == "下载中") {
+        total += t.speed_bps;
+        n += 1;
+    }
+    (total, n)
 }
 
 /// 任务属于哪个页签（照 egui 版的过滤）
@@ -5391,10 +5712,8 @@ fn reveal_in_file_manager(path: &std::path::Path) {
 mod tests {
     use super::*;
 
-    /// 改 HOME 的测试共用的串行锁：HOME 是进程全局的，并行跑的测试
-    /// 互相改会让对方读到错的目录（hosts.json 读到空文件 EOF）。
-    /// 四个改 HOME 的测试都在函数开头拿这把锁，整个测试体期间拿着。
-    static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    // 改 HOME 的锁在 crate::yt::lock_test_home()（共享的，telegram.rs
+    // 的测试也要拿同一把；中毒时恢复，不让一个测试的 panic 连累其他测试）。
     #[test]
     fn clipboard_url_heuristic_matches_egui_rules() {
         // 视频页面（没后缀也认）
@@ -5412,6 +5731,72 @@ mod tests {
         assert!(!looks_like_download_url("ftp://example.com/a.mp4"));
         assert!(!looks_like_download_url(""));
         assert!(!looks_like_download_url("随便复制的一段话"));
+    }
+
+    #[test]
+    fn tg_truncate_title_short_text_unchanged() {
+        // 短标题：原样返回，不截断。
+        assert_eq!(tg_truncate_title("精选系列—探花", 551.0), ("精选系列—探花".to_string(), false));
+        assert_eq!(tg_truncate_title("", 551.0), (String::new(), false));
+        // 刚好放得下（"ab" = 13px）也不截断。
+        assert_eq!(tg_truncate_title("ab", 13.0), ("ab".to_string(), false));
+    }
+
+    #[test]
+    fn tg_truncate_title_long_cjk_gets_ellipsis() {
+        // 中文 12px/字：100px 预算放 7 个字 + "…"（7*12+12=96），第 8 个字放不下。
+        assert_eq!(
+            tg_truncate_title("一二三四五六七八九十", 100.0),
+            ("一二三四五六七…".to_string(), true)
+        );
+        // 预算太窄、连一个字 + "…" 都放不下时，只剩 "…"。
+        assert_eq!(tg_truncate_title("abc", 13.0), ("…".to_string(), true));
+    }
+
+    #[test]
+    fn tg_truncate_title_long_ascii_gets_ellipsis() {
+        // ASCII 6.5px/字：100px 预算放 13 个 "a" + "…"（13*6.5+12=96.5）。
+        assert_eq!(
+            tg_truncate_title(&"a".repeat(100), 100.0),
+            (format!("{}…", "a".repeat(13)), true)
+        );
+    }
+
+    #[test]
+    fn tg_truncate_title_folds_newlines_and_mixed_width() {
+        // 换行折成空格：行数不会被撑成多行。
+        assert_eq!(
+            tg_truncate_title("第一行\n第二行", 551.0),
+            ("第一行 第二行".to_string(), false)
+        );
+        // 中英混排："abc中文" = 43.5px，下一个 'd' 再加 "…" 就超 60px 预算。
+        assert_eq!(
+            tg_truncate_title("abc中文defgh", 60.0),
+            ("abc中文…".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn tg_title_text_width_follows_window_width() {
+        // 0.7.3：标题列宽 = 窗口宽 − 473（dock 60 + 页面 32 + 卡片 20
+        // + 表框 2 + 三列固定宽及内边距 308 + 列间隙 3 + 标题内边距 16
+        // + 复选框 24 + 安全余量 8）。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-tg-title-width-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        app.term.window_size = Size::new(1024.0, 768.0);
+        assert_eq!(app.tg_title_text_width(), 551.0);
+        app.term.window_size = Size::new(1600.0, 900.0);
+        assert_eq!(app.tg_title_text_width(), 1127.0);
     }
 
     #[test]
@@ -5464,7 +5849,7 @@ mod tests {
     fn ssh_saved_host_roundtrip_save_reload_dedup_and_fill() {
         // hosts.json 链路：保存 → 写盘 → 新 App 重载 → 去重 → 点一下填进表单。
         // 数据目录用临时 HOME（照 telegram 测试的做法），不碰真 ~/.hapcd/。
-        let _home_guard = TEST_HOME_LOCK.lock().unwrap();
+        let _home_guard = crate::yt::lock_test_home();
         let tmp = std::env::temp_dir().join(format!(
             "hapcd-hosts-test-{}-{}",
             std::process::id(),
@@ -5646,7 +6031,7 @@ mod tests {
         // 0.4.0 多 SSH：连续点两次“连接”（同一台 127.0.0.1:1），得两路
         // 独立会话，谁也不顶掉谁；两路都失败后 connecting 集合清空，
         // 本地终端不受影响。数据目录用临时 HOME，不碰真 ~/.hapcd/。
-        let _home_guard = TEST_HOME_LOCK.lock().unwrap();
+        let _home_guard = crate::yt::lock_test_home();
         let tmp = std::env::temp_dir().join(format!(
             "hapcd-two-ssh-test-{}-{}",
             std::process::id(),
@@ -5731,25 +6116,303 @@ mod tests {
 
     #[test]
     fn term_area_size_subtracts_host_sidebar_width() {
-        // 0.5.0：画布宽度必须把 220px 主机边栏扣掉，否则格子数比画布
-        // 实际能放的多、终端文字被右边界切掉。1024×768 默认窗口：
-        // 宽 1024-230-32-220-8=534 → 534/7.8=68 列；
-        // 高 768-36-18-32-10-8=664 → 664/16.9=39 行。
+        // 0.6.0：图标轨 60px（固定不收起）+ 主机边栏展开 220px。
+        // 展开态 1024×768：宽 1024-60-32-220-8=704 → 704/7.8=90 列；
+        // 0.7.1：标签栏搬回终端页顶部，高度公式回到 0.6.0 的
+        // “窗口高 − 104”：高 768-36-18-32-10-8=664 → 664/16.9=39 行。
+        // 0.6.1：这个测试断言默认展开态（collapsed=false，来自设置），
+        // 所以也要拿 HOME 锁 + 用全新临时 HOME，否则并行跑的其他测试
+        // 改了 HOME、App::new() 读到别人存的 collapsed=true 就挂。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-term-size-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
         let app = App::new();
-        assert_eq!(app.term_size(), (68, 39));
+        assert!(!app.term.host_sidebar_collapsed);
+        assert_eq!(app.term_area_size(), Size::new(704.0, 664.0));
+        assert_eq!(app.term_size(), (90, 39));
         let (cols, _) = app.term_size();
-        assert!((cols as f32) * 7.8 <= 534.0, "格子总宽不能超过画布实际宽度");
-        // 更宽的窗口也一样：1600×900 → 宽 1110 → 142 列，796/16.9=47 行。
+        assert!((cols as f32) * 7.8 <= 704.0, "格子总宽不能超过画布实际宽度");
+        // 更宽的窗口也一样：1600×900 → 宽 1280 → 164 列，796/16.9=47 行。
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
-        assert_eq!(wide.term_size(), (142, 47));
+        assert_eq!(wide.term_area_size(), Size::new(1280.0, 796.0));
+        assert_eq!(wide.term_size(), (164, 47));
+    }
+
+    #[test]
+    fn term_area_size_collapsed_sidebar_gives_canvas_the_width_back() {
+        // 0.6.0 收起态：主机边栏 220px 不扣，画布占满腾出来的宽度。
+        // 1024×768：宽 1024-60-32-8=924 → 924/7.8=118 列，行数不变 39 行；
+        // 1600×900：宽 1600-60-32-8=1500 → 1500/7.8=192 列，47 行。
+        // 0.7.1：高度公式同展开态（窗口高 − 104）：664 / 796px，行数不变。
+        let mut app = App::new();
+        app.term.host_sidebar_collapsed = true;
+        assert_eq!(app.term_area_size(), Size::new(924.0, 664.0));
+        assert_eq!(app.term_size(), (118, 39));
+        let (cols, _) = app.term_size();
+        assert!((cols as f32) * 7.8 <= 924.0, "格子总宽不能超过画布实际宽度");
+        let mut wide = App::new();
+        wide.term.window_size = Size::new(1600.0, 900.0);
+        wide.term.host_sidebar_collapsed = true;
+        assert_eq!(wide.term_area_size(), Size::new(1500.0, 796.0));
+        assert_eq!(wide.term_size(), (192, 47));
+    }
+
+    #[test]
+    fn host_sidebar_toggle_flips_state_and_resizes_grid() {
+        // 标签栏按钮的消息：展开 → 收起（格子 90→118 列）→ 再点回来。
+        // 图标轨固定 60px，不参与收放：两次切换只动主机边栏。
+        // 0.6.1：初始格子数 (90, 39) 依赖默认展开态，同样拿 HOME 锁 +
+        // 全新临时 HOME，免得并行测试改了 HOME 导致读到收起态。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-toggle-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        assert_eq!(app.term_size(), (90, 39));
+        let _ = app.update(Message::TermToggleHostSidebar);
+        assert!(app.term.host_sidebar_collapsed);
+        assert!(app.store.auth.term_host_sidebar_collapsed);
+        assert_eq!(app.term_size(), (118, 39));
+        let _ = app.update(Message::TermToggleHostSidebar);
+        assert!(!app.term.host_sidebar_collapsed);
+        assert!(!app.store.auth.term_host_sidebar_collapsed);
+        assert_eq!(app.term_size(), (90, 39));
+    }
+
+    #[test]
+    fn theme_button_cycles_light_dark_follow() {
+        // 0.6.2：主题按钮三态循环 light → dark → follow → light，
+        // 按 theme 字符串本身轮转，不再按 is_dark() 反切。
+        // 临时 HOME + 锁：App::new() 读设置，免得并行测试互相踩。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-theme-cycle-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        // 从 light 起：draft 和 auth 都先对齐，避免旧草稿干扰。
+        app.store.auth.theme = "light".to_string();
+        app.settings_draft.theme = "light".to_string();
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.store.auth.theme, "dark");
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.store.auth.theme, "follow");
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.store.auth.theme, "light");
+        // 从 follow 起也一样：follow → light。
+        app.store.auth.theme = "follow".to_string();
+        app.settings_draft.theme = "follow".to_string();
+        let _ = app.update(Message::ToggleTheme);
+        assert_eq!(app.store.auth.theme, "light");
+    }
+
+    #[test]
+    fn downloading_speed_sums_only_downloading_tasks() {
+        // 0.6.2：下载页底部状态行的总速度 = 下载中任务 speed_bps 求和，
+        // 其他状态（完成/排队/已暂停）不计；没下载时个数为 0。
+        let mk = |status: &str, speed_bps: f64| GuiTask {
+            id: 1,
+            url: "https://example.com/a.mp4".to_string(),
+            out: "/tmp/a.mp4".to_string(),
+            status: status.to_string(),
+            downloaded: 0,
+            total: 0,
+            speed: String::new(),
+            speed_bps,
+            avg_bps: 0.0,
+            started_at: None,
+            finished_at: None,
+            deleted: false,
+            deleted_at: None,
+            created_at: 0,
+            error: String::new(),
+            sniffed: false,
+            yt_page: false,
+            threads: 8,
+            limit: String::new(),
+            paused: false,
+            cancelled: false,
+            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            name_derived: false,
+            yt_out: None,
+            skip_probe: false,
+            checksum: String::new(),
+            auto_retries: 0,
+            failed_at: None,
+        };
+        let tasks = vec![
+            mk("下载中", 1_500_000.0),
+            mk("下载中", 500_000.0),
+            mk("完成", 9_999_999.0),
+            mk("排队", 7_000_000.0),
+            mk("已暂停", 3_000_000.0),
+        ];
+        assert_eq!(downloading_speed(&tasks), (2_000_000.0, 2));
+        assert_eq!(downloading_speed(&[]), (0.0, 0));
+        assert_eq!(downloading_speed(&tasks[2..]), (0.0, 0));
+    }
+
+    #[test]
+    fn host_sidebar_shortcut_matches_physical_b_with_command_modifier() {
+        // 快捷键判别：物理键 KeyB + 本平台主修饰键（Linux 上是 Ctrl，
+        // macOS 上是 Cmd/logo）才算；只按 B、只按 Ctrl、Alt+B 都不算。
+        use keyboard::key::{Code, Physical};
+        let b = keyboard::Key::Character("b".into());
+        let plain_b = keyboard::Key::Character("b".into());
+        assert!(is_host_sidebar_toggle_shortcut(
+            &b,
+            keyboard::Modifiers::COMMAND,
+            Physical::Code(Code::KeyB)
+        ));
+        // 物理键是 KeyB 时逻辑键是控制字符 \x02（Linux 上 Ctrl+B 的
+        // 样子）也认——按字符判会漏掉这一路。
+        let ctrl_char = keyboard::Key::Character("\u{2}".into());
+        assert!(is_host_sidebar_toggle_shortcut(
+            &ctrl_char,
+            keyboard::Modifiers::COMMAND,
+            Physical::Code(Code::KeyB)
+        ));
+        assert!(!is_host_sidebar_toggle_shortcut(
+            &plain_b,
+            keyboard::Modifiers::empty(),
+            Physical::Code(Code::KeyB)
+        ));
+        assert!(!is_host_sidebar_toggle_shortcut(
+            &b,
+            keyboard::Modifiers::COMMAND | keyboard::Modifiers::ALT,
+            Physical::Code(Code::KeyB)
+        ));
+        assert!(!is_host_sidebar_toggle_shortcut(
+            &b,
+            keyboard::Modifiers::COMMAND,
+            Physical::Code(Code::KeyA)
+        ));
+        // mac 上 Ctrl+B（control 不是 command）不劫持：留给终端里的 ^B。
+        #[cfg(target_os = "macos")]
+        assert!(!is_host_sidebar_toggle_shortcut(
+            &b,
+            keyboard::Modifiers::CTRL,
+            Physical::Code(Code::KeyB)
+        ));
+    }
+
+    #[test]
+    fn host_sidebar_shortcut_message_toggles_only_on_terminal_page() {
+        // TermKey 通路：终端页上 Ctrl+B（Linux）/ Cmd+B（macOS）收起，
+        // 再按展开；切到别的页按了没反应；弹窗开着时也不触发。
+        // 0.6.3：这个测试断言初始是展开态（第一下收起），所以也要拿
+        // HOME 锁 + 全新临时 HOME——用户 Mac 上真实 settings.json 里
+        // 存着 collapsed=true（之前收起过），不隔离就第一下变成展开，
+        // 断言直接挂。0.6.1 修 term_area_size 和 host_sidebar_toggle 时
+        // 漏了这一个。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-shortcut-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        use keyboard::key::{Code, Physical};
+        let mut app = App::new();
+        app.page = Page::Terminal;
+        let toggle = Message::TermKey(
+            keyboard::Key::Character("b".into()),
+            keyboard::Modifiers::COMMAND,
+            Physical::Code(Code::KeyB),
+        );
+        let _ = app.update(toggle.clone());
+        assert!(app.term.host_sidebar_collapsed);
+        let _ = app.update(toggle);
+        assert!(!app.term.host_sidebar_collapsed);
+        // 不在终端页：不触发。
+        app.page = Page::Tasks;
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("b".into()),
+            keyboard::Modifiers::COMMAND,
+            Physical::Code(Code::KeyB),
+        ));
+        assert!(!app.term.host_sidebar_collapsed);
+        // 弹窗开着（新建主机）：不触发。
+        app.page = Page::Terminal;
+        app.term.show_new_host = true;
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("b".into()),
+            keyboard::Modifiers::COMMAND,
+            Physical::Code(Code::KeyB),
+        ));
+        assert!(!app.term.host_sidebar_collapsed);
+    }
+
+    #[test]
+    fn host_sidebar_collapsed_persists_in_settings() {
+        // 持久化：收起状态写进 settings.json（Tick 存盘），新 App
+        // 启动时读回来还保持；老设置文件没有该字段时默认展开。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-sidebar-persist-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        // 老设置：没有 term_host_sidebar_collapsed 字段也能读，默认展开。
+        let old_settings = serde_json::json!({"theme": "dark"});
+        std::fs::create_dir_all(crate::yt::data_dir()).unwrap();
+        std::fs::write(
+            crate::yt::settings_path(),
+            serde_json::to_string_pretty(&old_settings).unwrap(),
+        )
+        .unwrap();
+        let app = App::new();
+        assert!(!app.term.host_sidebar_collapsed);
+        assert!(!app.store.auth.term_host_sidebar_collapsed);
+        // 收起 → Tick 存盘 → 文件里有 true → 新 App 读回来还是收起。
+        let mut app = app;
+        let _ = app.update(Message::TermToggleHostSidebar);
+        assert!(app.term.host_sidebar_collapsed);
+        let _ = app.update(Message::Tick);
+        let text = std::fs::read_to_string(crate::yt::settings_path()).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved["term_host_sidebar_collapsed"], true);
+        let app2 = App::new();
+        assert!(app2.term.host_sidebar_collapsed);
+        assert_eq!(app2.term_size(), (118, 39));
     }
 
     #[test]
     fn new_host_dialog_connect_uses_name_as_tab_and_saves_it() {
         // 0.5.0 新建主机弹窗：填名字 + 主机 + 用户名，点“连接”后
         // 会话标签用名字，hosts.json 里按 host+port+user 去重存下名字。
-        let _home_guard = TEST_HOME_LOCK.lock().unwrap();
+        let _home_guard = crate::yt::lock_test_home();
         let tmp = std::env::temp_dir().join(format!(
             "hapcd-new-host-test-{}-{}",
             std::process::id(),
@@ -5826,7 +6489,7 @@ mod tests {
         // 0.4.0：嗅探服务已连上后，最后一条日志若还是“正在启动嗅探服务…”
         // 就是过时的，状态行回“就绪”，不再顶着它；没连上时（真在启动）
         // 还是正常显示那句。临时 HOME 保证默认设置（嗅探不自启）。
-        let _home_guard = TEST_HOME_LOCK.lock().unwrap();
+        let _home_guard = crate::yt::lock_test_home();
         let tmp = std::env::temp_dir().join(format!(
             "hapcd-stale-sniff-test-{}-{}",
             std::process::id(),
