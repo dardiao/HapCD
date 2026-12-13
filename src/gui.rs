@@ -71,11 +71,37 @@ const MAIN_SIDEBAR_W: f32 = 60.0;
 /// 画布实际像素对不上、终端文字会被右边界切掉（0.3.0 的 bug）。
 /// 收起时宽度按 0 算（`term_host_sidebar_width()`）。
 const TERM_HOST_SIDEBAR_W: f32 = 220.0;
-/// 终端页标签栏的固定高度（0.7.1：标签栏从标题栏搬回终端页顶部，
-/// 恢复 0.6.0 的布局；`term_area_size` 高度公式用它扣顶）。
-const TERM_TAB_BAR_H: f32 = 36.0;
+/// 窗口级标题栏的固定高度（0.8.0：36px 全宽一行，横跨 dock + 内容区；
+/// 终端页的会话标签栏搬进这里；`term_area_size` 高度公式用它扣顶）。
+const TITLE_BAR_H: f32 = 36.0;
 /// 终端页底部状态行的固定高度（`term_area_size` 高度公式用它）。
 const TERM_STATUS_H: f32 = 18.0;
+
+/// macOS 红绿灯避让宽度：Navop 实测值 `macos_title_bar_content_padding = 88px`
+///（红绿灯本身约 64px 宽，88px 留有余量；spike 在用户 Mac 上验证过）。
+/// 其他平台没有红绿灯，留 0。
+#[cfg(target_os = "macos")]
+const TRAFFIC_LIGHT_INSET: f32 = 88.0;
+#[cfg(not(target_os = "macos"))]
+const TRAFFIC_LIGHT_INSET: f32 = 0.0;
+
+/// 0.8.0 视觉统一（Navop 干净风）：四页共用的小样式。audit 结果：
+/// 下载/Telegram/终端页外层 padding 都是 16、主列间距都是 10、行内
+/// 间距都是 8、卡片内边距都是 12，只有扩展页写了 12（主列间距和
+/// serve 行间距）；页面大标题 Telegram/扩展都是 20、卡片标题都是
+/// 14，只有登录表单标题写了 16。统一成下面这套数，各页外层容器和
+/// 卡片都用它，免得每页各写一套慢慢走样。功能逻辑一律不动。
+const PAGE_PADDING: f32 = 16.0;
+/// 页面主列间距（下载/Telegram/终端页本来就是 10，扩展页的 12 改过来）。
+const PAGE_SPACING: f32 = 10.0;
+/// 行内间距（四页本来就都是 8，扩展页 serve 行的 12 改过来）。
+const ROW_SPACING: f32 = 8.0;
+/// 卡片内边距（登录表单、扩展页两张卡本来就是 12）。
+const CARD_PADDING: f32 = 12.0;
+/// 页面大标题字号（Telegram/扩展页本来就是 20；f32，text().size() 只认 f32/u32）。
+const PAGE_TITLE_SIZE: f32 = 20.0;
+/// 卡片标题字号（扩展页两张卡本来就是 14，登录表单标题的 16 改过来）。
+const SECTION_TITLE_SIZE: f32 = 14.0;
 
 /// 剪贴板里的文本是不是下载链接：单行 http(s) 地址，且是视频页面或带可下载后缀。
 /// 随便一个网页链接不算（不然复制个 GitHub 链接也会弹创建任务）。照 egui 版。
@@ -238,11 +264,34 @@ fn tg_truncate_title(text: &str, max_width_px: f32) -> (String, bool) {
 pub fn run_gui() -> anyhow::Result<()> {
     iced::application(App::new, App::update, App::view)
         .title("HapCD")
-        .window_size(Size::new(1024.0, 768.0))
+        .window(window_settings())
         .subscription(App::subscription)
         .theme(App::theme)
         .run()
         .map_err(|e| anyhow::anyhow!("GUI 启动失败：{}", e))
+}
+
+/// 窗口设置（0.8.0，照 spike 验证过的写法）：decorations 保持 true
+///（原生窗口：真红绿灯 + 原生圆角；decorations=false 是 0.7.0 被用户
+/// 否掉的全无边框路线，绝对不要开）；macOS 再加三行 PlatformSpecific
+///（标题栏透明 + 内容区顶到窗口顶），Linux/Windows 上这三行不存在，
+/// 布局不受影响。size 1024×768、min_size 640×480 和原来一样。
+fn window_settings() -> iced::window::Settings {
+    iced::window::Settings {
+        size: Size::new(1024.0, 768.0),
+        min_size: Some(Size::new(640.0, 480.0)),
+        decorations: true,
+        #[cfg(target_os = "macos")]
+        platform_specific: {
+            use iced::window::settings::PlatformSpecific;
+            PlatformSpecific {
+                title_hidden: true,
+                titlebar_transparent: true,
+                fullsize_content_view: true,
+            }
+        },
+        ..iced::window::Settings::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -814,6 +863,9 @@ enum Message {
     TgQueueRetry(i64),
     TgQueueRemove(i64),
     TgQueueReveal(String),
+    // ---- 标题栏（0.8.0）：空白处按下拖窗口、双击最大化/还原 ----
+    TitleBarDrag,
+    TitleBarToggleMaximize,
     // ---- 终端（Phase 1 + 0.3.0 多会话 / SFTP） ----
     TermNewLocal,
     TermSessionSwitch(u64),
@@ -1853,6 +1905,15 @@ impl App {
                 }
                 Task::none()
             }
+            Message::TitleBarDrag => {
+                // 标题栏空白处按下：拖窗口（spike 验证过的写法；iced 0.14
+                // 没有 window::Id::PRIMARY，走 window::latest()）。
+                iced::window::latest().and_then(iced::window::drag)
+            }
+            Message::TitleBarToggleMaximize => {
+                // 标题栏空白处双击：最大化/还原。
+                iced::window::latest().and_then(iced::window::toggle_maximize)
+            }
             Message::TermNewHost => {
                 self.term.ssh_form = SshForm::default();
                 self.term.show_new_host = true;
@@ -2093,10 +2154,17 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        // 0.7.1：回到原生标题栏（0.7.0 的自定义标题栏已删），主区
-        // 就是原来的 row![sidebar, main]；终端页的标签栏在 terminal_page()
-        // 顶部另起一行（0.6.0 的布局）。
-        let base = row![self.sidebar(), self.main()].height(Fill).into();
+        // 0.8.0：窗口级标题栏行（36px 全宽，横跨 dock + 内容区，
+        // 在 sidebar 上方；红绿灯在窗口左上角，标题栏必须横跨整个
+        // 窗口宽度）+ 下面原来的 row![sidebar, main]。终端页的标签栏
+        // 不再在 terminal_page() 里另起一行，搬进了标题栏。
+        let base = column![
+            self.title_bar_row(),
+            row![self.sidebar(), self.main()].height(Fill),
+        ]
+        .spacing(0)
+        .height(Fill)
+        .into();
         // SSH 提问弹窗排最前面：它盖在任何别的弹窗之上，答完才能继续。
         // SFTP 传输提问（目标已存在等）其次：传输在等回答，界面先让它答。
         if self.term.prompt.is_some() {
@@ -2339,7 +2407,7 @@ impl App {
                 scrollable(list).height(Fill).width(Fill),
                 status_row,
             ]
-            .spacing(10),
+            .spacing(PAGE_SPACING),
         );
         // 批量操作条：批量模式下才出现
         if self.batch_mode {
@@ -2357,7 +2425,7 @@ impl App {
             );
         }
         container(main_col)
-        .padding(16)
+        .padding(PAGE_PADDING)
         .width(Fill)
         .height(Fill)
         .into()
@@ -2728,13 +2796,16 @@ impl App {
 
     /// 终端 canvas 占的主区尺寸（像素）：窗口宽 − 60 图标轨 −
     /// 终端页 container 左右 padding 16×2 − 主机边栏（展开 220 /
-    /// 收起 0）− 边栏与主区间距 8；窗口高 − 标签栏高 36 − 状态行
-    /// 高 18 − 上下 padding 16×2 − 终端页列间距 10 − 标签栏与
-    /// 内容之间的 8px 间距。
-    /// 0.7.1：标签栏从标题栏搬回终端页顶部，高度公式回到 0.6.0 的
-    /// “窗口高 − 104”（36 标签栏 + 18 状态行 + 32 padding + 10
-    /// 列间距 + 8 标签栏与内容间距）。1024×768 画布 704×664、
-    /// 1600×900 画布 1280×796；行数不变，仍是 39 / 47 行。
+    /// 收起 0）− 边栏与主区间距 8；窗口高 − 标题栏高 36 − 状态行
+    /// 高 18 − 上下 padding 16×2 − 终端页列间距 10。
+    /// 0.8.0：标签栏搬进窗口级标题栏，终端页内不再扣“标签栏与内容
+    /// 之间的 8px 间距”，高度公式从 0.7.1 的“窗口高 − 104”变成
+    /// “窗口高 − 96”（36 标题栏 + 18 状态行 + 32 padding + 10
+    /// 列间距）。1024×768 画布 704×672、1600×900 画布 1280×804；
+    /// 行数不变，仍是 39 / 47 行（多了 8px，不够跨过一个 16.9px 的行高）。
+    /// macOS 上 fullsize_content_view 让 Iced 内容区包含原来系统标题栏
+    /// 的高度，但 window_size 取的是可绘制区尺寸，所以 H − 96 的公式
+    /// 在 macOS 和 Linux 下一致。
     /// 宽度必须把主机边栏扣掉：0.4.0 只扣了侧边栏和 padding，算出的
     /// 格子数比画布实际能放的多，终端文字会被右边界切掉。
     fn term_area_size(&self) -> Size {
@@ -2745,11 +2816,10 @@ impl App {
             - 8.0)
             .max(100.0);
         let h = (self.term.window_size.height
-            - TERM_TAB_BAR_H
+            - TITLE_BAR_H
             - TERM_STATUS_H
             - 32.0
-            - 10.0
-            - 8.0)
+            - 10.0)
             .max(60.0);
         Size::new(w, h)
     }
@@ -3366,7 +3436,7 @@ impl App {
             None => "…",
         };
         let mut header = row![
-            text("Telegram").size(20),
+            text("Telegram").size(PAGE_TITLE_SIZE),
             text(auth_txt).size(14),
             space::horizontal(),
         ]
@@ -3376,7 +3446,7 @@ impl App {
             header = header.push(button(text("刷新群列表")).on_press(Message::TgRefreshDialogs));
             header = header.push(button(text("退出登录")).on_press(Message::TgLogout));
         }
-        let mut col = column![header].spacing(10);
+        let mut col = column![header].spacing(PAGE_SPACING);
         if !self.tg.status_line.is_empty() {
             col = col.push(text(&self.tg.status_line).size(12));
         }
@@ -3390,7 +3460,7 @@ impl App {
             col = col.push(self.tg_queue_list());
         }
         container(col)
-            .padding(16)
+            .padding(PAGE_PADDING)
             .width(Fill)
             .height(Fill)
             .into()
@@ -3400,7 +3470,7 @@ impl App {
     fn tg_login_form(&self) -> Element<'_, Message> {
         let busy = self.tg.login_busy;
         let mut form = column![
-            text("登录 Telegram").size(16),
+            text("登录 Telegram").size(SECTION_TITLE_SIZE),
             text("api_id / api_hash 去 https://my.telegram.org 申请：登录 → API development tools → Create application。只填一次，下次打开不用再填。")
                 .size(12),
         ]
@@ -3485,7 +3555,7 @@ impl App {
             form = form.push(text("正在联系 Telegram…").size(12));
         }
         container(form)
-            .padding(12)
+            .padding(CARD_PADDING)
             .style(container::rounded_box)
             .width(Fill)
             .into()
@@ -3902,15 +3972,141 @@ impl App {
     // 右侧顶上还有一直显示的已保存主机列表。canvas 填满主区，外包
     // mouse_area 收滚轮滚动回滚。
 
-    /// 终端页（0.5.0，ShellS 风格；0.6.0 加主机边栏收起；0.7.1 标签栏
-    /// 搬回终端页顶部另起一行，恢复 0.6.0 的布局）：左侧 220px 主机边栏
-    /// （可收起，收起后画布/SFTP 占满腾出来的宽度）+ 右侧列（顶上标签栏、
-    /// 画布或 SFTP 双栏、底部状态行）。
-    /// 会话标签在顶上的标签栏里（`term_tab_bar()`）：每个会话一个圆角标签
-    /// （名字 + 状态短文字，选中态高亮），× 只关那一个；末尾 ＋ 新建一个
-    /// 本地终端；标签多了横向滚动。标签栏最右是“文件传输”按钮，主区域在
-    /// 画布和 SFTP 之间切换。收起按钮在标签栏最左（不在边栏里），收起后
-    /// 按钮还在，随时能叫回边栏。
+    /// 标题栏里显示的页面名：非终端页显示名字，终端页显示会话标签
+    ///（不是名字），所以返回 None。测试直接断言这个函数，不用去
+    /// 拆 Element 树。
+    fn title_bar_page_name(&self) -> Option<&'static str> {
+        match self.page {
+            Page::Tasks => Some("下载"),
+            Page::Telegram => Some("Telegram"),
+            Page::Extensions => Some("扩展"),
+            Page::Terminal => None,
+        }
+    }
+
+    /// 窗口级标题栏行（0.8.0：36px 全宽，横跨 dock + 内容区；照 spike
+    /// 验证过的机制——decorations 保持 true 原生窗口，macOS 三行
+    /// PlatformSpecific 透明标题栏，真红绿灯 + 原生圆角都在）。
+    /// 终端页 = 0.7.1 的 term_tab_bar 整个搬上来：收起边栏按钮 → 会话
+    /// 标签横向滚动 → ＋新建，右端“断开”+“文件传输”，逻辑一字不动；
+    /// 其他页 = 页面名 + 右侧空白。macOS 上行首留 88px 空白避开红绿灯
+    ///（其他平台 0），空白区（88px 避让区 + 标签与右端按钮之间的剩余
+    /// 空间）是拖动区：按下拖窗口、双击最大化/还原。
+    /// 样式不画底色块（不用 rounded_box、不用深色块），和主题底色融为
+    /// 一体，看起来像原生标题栏区。
+    /// 关键坑（spike 实测）：不要把整个标签包进一个 mouse_area，会吃掉
+    /// × 按钮的点击——标签文字是 button、× 是外面的独立 button 并列
+    /// 在 row 里（term_session_tabs 原样保留这个结构，这里只负责搬运）。
+    fn title_bar_row(&self) -> Element<'_, Message> {
+        // 红绿灯避让区：macOS 88px 空白（系统红绿灯画在这里的上方，
+        // 点在按钮上的点击红绿灯自己吃掉）；它本身也是拖动区。
+        let inset = mouse_area(
+            container(text(""))
+                .width(Length::Fixed(TRAFFIC_LIGHT_INSET))
+                .height(Length::Fixed(TITLE_BAR_H)),
+        )
+        .on_press(Message::TitleBarDrag)
+        .on_double_click(Message::TitleBarToggleMaximize);
+        // 右侧剩余空白区：拖窗口 + 双击最大化。标签滚动区占 3 份、这里
+        // 占 1 份——标签多了还有地方横向滚动，空白区也始终留一块可拖。
+        let drag_spacer = mouse_area(
+            container(text(""))
+                .width(Length::FillPortion(1))
+                .height(Length::Fixed(TITLE_BAR_H)),
+        )
+        .on_press(Message::TitleBarDrag)
+        .on_double_click(Message::TitleBarToggleMaximize);
+        let mut bar = row![inset]
+            .spacing(8)
+            .height(Length::Fixed(TITLE_BAR_H))
+            .align_y(iced::alignment::Vertical::Center);
+        match self.title_bar_page_name() {
+            None => {
+                // 终端页：0.7.1 term_tab_bar 的内容原样搬上来。
+                // 收起边栏按钮：收起后按钮还在标题栏里，随时叫回边栏。
+                let collapse = tooltip(
+                    button(icon(Icon::SidebarCollapse, 16.0))
+                        .on_press(Message::TermToggleHostSidebar)
+                        .padding([4, 8])
+                        .style(button::secondary),
+                    text(host_sidebar_toggle_tooltip(self.term.host_sidebar_collapsed))
+                        .size(12),
+                    tooltip::Position::Bottom,
+                );
+                bar = bar.push(collapse);
+                bar = bar.push(self.term_session_tabs());
+                // ＋ 钉在滚动区外面：标签多了横向滚动时 ＋ 不会被推出可视区。
+                let add = tooltip(
+                    button(icon(Icon::Plus, 14.0))
+                        .on_press(Message::TermNewLocal)
+                        .padding([4, 10])
+                        .style(button::secondary),
+                    text("新建本地终端").size(12),
+                    tooltip::Position::Bottom,
+                );
+                bar = bar.push(add);
+                // 右端：断开 + 文件传输。
+                let mut right = row![].spacing(8).align_y(iced::alignment::Vertical::Center);
+                let active_is_ssh = self
+                    .term
+                    .sessions
+                    .active_id
+                    .and_then(|id| self.term.sessions.get(id))
+                    .is_some_and(|s| s.kind == TermSessionKind::Ssh);
+                if active_is_ssh {
+                    right = right.push(
+                        button(text("断开"))
+                            .on_press(Message::TermSshDisconnect)
+                            .padding([4, 10])
+                            .style(button::secondary),
+                    );
+                }
+                // 文件传输按钮：图标 + 短文字；SFTP 开着时图标用主题强调色标出活动态。
+                let sftp_icon = if self.term.show_sftp {
+                    icon_colored(
+                        Icon::FileTransfer,
+                        16.0,
+                        Some(self.theme().palette().primary),
+                    )
+                } else {
+                    icon(Icon::FileTransfer, 16.0)
+                };
+                right = right.push(
+                    button(
+                        row![sftp_icon, text("文件传输").size(12)]
+                            .spacing(6)
+                            .align_y(iced::alignment::Vertical::Center),
+                    )
+                    .on_press(Message::TermSftpToggle)
+                    .padding([4, 10])
+                    .style(if self.term.show_sftp {
+                        button::primary
+                    } else {
+                        button::secondary
+                    }),
+                );
+                bar = bar.push(right);
+            }
+            Some(name) => {
+                bar = bar.push(text(name).size(14));
+            }
+        }
+        bar = bar.push(drag_spacer);
+        container(bar)
+            .width(Fill)
+            .height(Length::Fixed(TITLE_BAR_H))
+            .into()
+    }
+
+    /// 终端页（0.5.0，ShellS 风格；0.6.0 加主机边栏收起；0.8.0 标签栏
+    /// 搬进窗口级标题栏，见 `title_bar_row()`）：左侧 220px 主机边栏
+    /// （可收起，收起后画布/SFTP 占满腾出来的宽度）+ 右侧列（画布或
+    /// SFTP 双栏、底部状态行）。
+    /// 会话标签在顶上的标题栏里：每个会话一个圆角标签（名字 + 状态短
+    /// 文字，选中态高亮），× 只关那一个；末尾 ＋ 新建一个本地终端；
+    /// 标签多了横向滚动。标题栏最右是“文件传输”按钮，主区域在画布和
+    /// SFTP 之间切换。收起按钮在标题栏最左（不在边栏里），收起后按钮
+    /// 还在，随时能叫回边栏。
     fn terminal_page(&self) -> Element<'_, Message> {
         let content: Element<'_, Message> = if self.term.show_sftp {
             self.term_sftp_view()
@@ -3932,12 +4128,10 @@ impl App {
                 .into(),
             }
         };
-        // 0.7.1：标签栏在终端页顶部另起一行（恢复 0.6.0 的布局），
-        // 标签栏和内容之间 8px 间距（`term_area_size` 高度公式里扣掉）。
-        let main_col = column![self.term_tab_bar(), content]
-            .spacing(8)
-            .height(Fill)
-            .width(Fill);
+        // 0.8.0：标签栏搬进窗口级标题栏（title_bar_row），这里只剩内容；
+        // 标签栏和内容之间的 8px 间距随之消失，term_area_size 高度公式
+        // 改成“窗口高 − 96”。
+        let main_col = column![content].height(Fill).width(Fill);
         // 主机边栏收起时整个不渲染（不是压成 0 宽），主区占满腾出来的宽度；
         // 格子数按 `term_area_size()`（收起态不扣 220px）重算。
         let mut main_row = row![].spacing(8).height(Fill);
@@ -3951,87 +4145,12 @@ impl App {
                 container(text(&self.term.status_line).size(12))
                     .height(Length::Fixed(TERM_STATUS_H)),
             ]
-            .spacing(10),
+            .spacing(PAGE_SPACING),
         )
-        .padding(16)
+        .padding(PAGE_PADDING)
         .width(Fill)
         .height(Fill)
         .into()
-    }
-
-    /// 终端页顶部的标签栏（0.7.1：从 0.7.0 的自定义标题栏搬回终端页
-    /// 顶部另起一行，恢复 0.6.0 的布局）：从左到右是收起边栏按钮 →
-    /// 会话 tab 横向滚动（名字 + 状态 + ×，选中高亮，点切换，
-    /// id "term-tab-bar"，新会话滚到最右）→ ＋ 新建；右端是“断开”
-    /// （仅活动 SSH 会话）+“文件传输”。
-    fn term_tab_bar(&self) -> Element<'_, Message> {
-        let mut bar = row![]
-            .spacing(8)
-            .height(Length::Fixed(TERM_TAB_BAR_H))
-            .align_y(iced::alignment::Vertical::Center);
-        // 收起边栏按钮：收起后按钮还在标签栏里，随时叫回边栏。
-        let collapse = tooltip(
-            button(icon(Icon::SidebarCollapse, 16.0))
-                .on_press(Message::TermToggleHostSidebar)
-                .padding([4, 8])
-                .style(button::secondary),
-            text(host_sidebar_toggle_tooltip(self.term.host_sidebar_collapsed)).size(12),
-            tooltip::Position::Bottom,
-        );
-        bar = bar.push(collapse);
-        bar = bar.push(self.term_session_tabs());
-        // ＋ 钉在滚动区外面：标签多了横向滚动时 ＋ 不会被推出可视区。
-        let add = tooltip(
-            button(icon(Icon::Plus, 14.0))
-                .on_press(Message::TermNewLocal)
-                .padding([4, 10])
-                .style(button::secondary),
-            text("新建本地终端").size(12),
-            tooltip::Position::Bottom,
-        );
-        bar = bar.push(add);
-        // 右端：断开 + 文件传输。
-        let mut right = row![].spacing(8).align_y(iced::alignment::Vertical::Center);
-        let active_is_ssh = self
-            .term
-            .sessions
-            .active_id
-            .and_then(|id| self.term.sessions.get(id))
-            .is_some_and(|s| s.kind == TermSessionKind::Ssh);
-        if active_is_ssh {
-            right = right.push(
-                button(text("断开"))
-                    .on_press(Message::TermSshDisconnect)
-                    .padding([4, 10])
-                    .style(button::secondary),
-            );
-        }
-        // 文件传输按钮：图标 + 短文字；SFTP 开着时图标用主题强调色标出活动态。
-        let sftp_icon = if self.term.show_sftp {
-            icon_colored(
-                Icon::FileTransfer,
-                16.0,
-                Some(self.theme().palette().primary),
-            )
-        } else {
-            icon(Icon::FileTransfer, 16.0)
-        };
-        right = right.push(
-            button(
-                row![sftp_icon, text("文件传输").size(12)]
-                    .spacing(6)
-                    .align_y(iced::alignment::Vertical::Center),
-            )
-            .on_press(Message::TermSftpToggle)
-            .padding([4, 10])
-            .style(if self.term.show_sftp {
-                button::primary
-            } else {
-                button::secondary
-            }),
-        );
-        bar = bar.push(right);
-        bar.into()
     }
 
     /// 新开一路会话后把标签栏滚到最右，让刚激活的新标签可见
@@ -4041,14 +4160,17 @@ impl App {
     }
 
     /// 终端页的会话标签横向滚动区（0.7.0：从旧 term_tab_bar 拆出来；
-    /// 0.7.1：由终端页顶部的 `term_tab_bar()` 渲染；收起边栏按钮、
-    /// ＋ 新建、断开、文件传输都在标签栏里，这里只剩 tab 本身）：
+    /// 0.8.0：由窗口级标题栏 `title_bar_row()` 渲染；收起边栏按钮、
+    /// ＋ 新建、断开、文件传输都在标题栏里，这里只剩 tab 本身）：
     /// 每个会话（本地或 SSH）一个标签，显示名字 + 状态短文字
     /// （运行中 / 正在连接… / 已退出 / 错误，沿用
     /// `term_active_state_short` 的短状态逻辑，按会话算），× 关闭，
     /// 点标签切换。标签多了放不下时横向滚动（Iced scrollable 横向），
     /// id "term-tab-bar" 保留，新会话后 `term_tabs_scroll_to_end()`
-    /// 滚到最右。
+    /// 滚到最右。宽度占标题栏剩余空间的 3/4（FillPortion(3)，拖动区
+    /// 占 1/4），标签多了还有地方，空白拖动区也始终留一块。
+    /// 注意：标签文字是 button、× 是外面的独立 button 并列在 row 里——
+    /// 不能把整个标签包进一个 mouse_area，会吃掉 × 的点击（spike 实测）。
     fn term_session_tabs(&self) -> Element<'_, Message> {
         let mut tabs = row![].spacing(6);
         for session in &self.term.sessions.sessions {
@@ -4089,7 +4211,7 @@ impl App {
                 scrollable::Scrollbar::default(),
             ))
             .height(Fill)
-            .width(Fill)
+            .width(Length::FillPortion(3))
             .into()
     }
 
@@ -4825,7 +4947,7 @@ impl App {
     fn extensions_page(&self) -> Element<'_, Message> {
         let serve_ok = *self.store.serve_ok.lock().unwrap();
         let serve_local = *self.store.serve_local.lock().unwrap();
-        let mut serve_row = row![].spacing(12).align_y(iced::alignment::Vertical::Center);
+        let mut serve_row = row![].spacing(ROW_SPACING).align_y(iced::alignment::Vertical::Center);
         if serve_ok {
             serve_row = serve_row.push(text("嗅探服务已连接（127.0.0.1:8472）").size(14));
         } else {
@@ -4856,20 +4978,20 @@ impl App {
         };
         container(
             column![
-                text("扩展").size(20),
+                text("扩展").size(PAGE_TITLE_SIZE),
                 container(
                     column![
-                        text("浏览器扩展嗅探").size(14),
+                        text("浏览器扩展嗅探").size(SECTION_TITLE_SIZE),
                         text("扩展抓到正在播放的视频后，会自动出现在任务列表里。").size(12),
                         serve_row,
                     ]
                     .spacing(8),
                 )
-                .padding(12)
+                .padding(CARD_PADDING)
                 .style(container::rounded_box),
                 container(
                     column![
-                        text("安装浏览器扩展").size(14),
+                        text("安装浏览器扩展").size(SECTION_TITLE_SIZE),
                         row![
                             text("浏览器：").size(14),
                             pick_list(browsers, Some(selected_browser), ext_browser_opt)
@@ -4887,12 +5009,12 @@ impl App {
                     ]
                     .spacing(8),
                 )
-                .padding(12)
+                .padding(CARD_PADDING)
                 .style(container::rounded_box),
             ]
-            .spacing(12),
+            .spacing(PAGE_SPACING),
         )
-        .padding(16)
+        .padding(PAGE_PADDING)
         .width(Fill)
         .height(Fill)
         .into()
@@ -6118,8 +6240,9 @@ mod tests {
     fn term_area_size_subtracts_host_sidebar_width() {
         // 0.6.0：图标轨 60px（固定不收起）+ 主机边栏展开 220px。
         // 展开态 1024×768：宽 1024-60-32-220-8=704 → 704/7.8=90 列；
-        // 0.7.1：标签栏搬回终端页顶部，高度公式回到 0.6.0 的
-        // “窗口高 − 104”：高 768-36-18-32-10-8=664 → 664/16.9=39 行。
+        // 0.8.0：标签栏搬进窗口级标题栏，终端页内不再扣标签栏与内容
+        // 之间的 8px 间距，高度公式变成“窗口高 − 96”：
+        // 高 768-36-18-32-10=672 → 672/16.9=39 行（行数不变）。
         // 0.6.1：这个测试断言默认展开态（collapsed=false，来自设置），
         // 所以也要拿 HOME 锁 + 用全新临时 HOME，否则并行跑的其他测试
         // 改了 HOME、App::new() 读到别人存的 collapsed=true 就挂。
@@ -6136,14 +6259,14 @@ mod tests {
         std::env::set_var("HOME", &tmp);
         let app = App::new();
         assert!(!app.term.host_sidebar_collapsed);
-        assert_eq!(app.term_area_size(), Size::new(704.0, 664.0));
+        assert_eq!(app.term_area_size(), Size::new(704.0, 672.0));
         assert_eq!(app.term_size(), (90, 39));
         let (cols, _) = app.term_size();
         assert!((cols as f32) * 7.8 <= 704.0, "格子总宽不能超过画布实际宽度");
-        // 更宽的窗口也一样：1600×900 → 宽 1280 → 164 列，796/16.9=47 行。
+        // 更宽的窗口也一样：1600×900 → 宽 1280 → 164 列，804/16.9=47 行。
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
-        assert_eq!(wide.term_area_size(), Size::new(1280.0, 796.0));
+        assert_eq!(wide.term_area_size(), Size::new(1280.0, 804.0));
         assert_eq!(wide.term_size(), (164, 47));
     }
 
@@ -6152,18 +6275,139 @@ mod tests {
         // 0.6.0 收起态：主机边栏 220px 不扣，画布占满腾出来的宽度。
         // 1024×768：宽 1024-60-32-8=924 → 924/7.8=118 列，行数不变 39 行；
         // 1600×900：宽 1600-60-32-8=1500 → 1500/7.8=192 列，47 行。
-        // 0.7.1：高度公式同展开态（窗口高 − 104）：664 / 796px，行数不变。
+        // 0.8.0：高度公式同展开态（窗口高 − 96）：672 / 804px，行数不变。
         let mut app = App::new();
         app.term.host_sidebar_collapsed = true;
-        assert_eq!(app.term_area_size(), Size::new(924.0, 664.0));
+        assert_eq!(app.term_area_size(), Size::new(924.0, 672.0));
         assert_eq!(app.term_size(), (118, 39));
         let (cols, _) = app.term_size();
         assert!((cols as f32) * 7.8 <= 924.0, "格子总宽不能超过画布实际宽度");
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
         wide.term.host_sidebar_collapsed = true;
-        assert_eq!(wide.term_area_size(), Size::new(1500.0, 796.0));
+        assert_eq!(wide.term_area_size(), Size::new(1500.0, 804.0));
         assert_eq!(wide.term_size(), (192, 47));
+    }
+
+    #[test]
+    fn title_bar_page_name_matches_page() {
+        // 0.8.0：标题栏行按当前页显示内容——终端页是会话标签（返回
+        // None），其他页显示页面名。直接断言 title_bar_page_name()，
+        // 不用去拆 Element 树。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-titlebar-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        app.page = Page::Tasks;
+        assert_eq!(app.title_bar_page_name(), Some("下载"));
+        app.page = Page::Telegram;
+        assert_eq!(app.title_bar_page_name(), Some("Telegram"));
+        app.page = Page::Extensions;
+        assert_eq!(app.title_bar_page_name(), Some("扩展"));
+        app.page = Page::Terminal;
+        assert_eq!(app.title_bar_page_name(), None);
+    }
+
+    #[test]
+    fn title_bar_row_and_view_build_for_every_page() {
+        // 0.8.0 冒烟：四页的标题栏行 + 整窗 view() 都能建成不 panic。
+        // 终端页的 terminal_page() 里不再单独渲染标签栏行（标签栏只在
+        // title_bar_row 里）；标签栏上移后画布高度变成 H − 96，见上面
+        // 两个 term_area_size 测试的 672 / 804 断言。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-titlebar-view-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        for page in [Page::Tasks, Page::Telegram, Page::Extensions, Page::Terminal] {
+            app.page = page;
+            let _ = app.title_bar_row();
+            let _ = app.view();
+        }
+        // 终端页单独再建一次：无会话时是空状态，不依赖标签栏行。
+        app.page = Page::Terminal;
+        let _ = app.terminal_page();
+    }
+
+    #[test]
+    fn title_bar_drag_and_maximize_messages_are_handled() {
+        // 0.8.0：标题栏空白处的拖窗口 / 双击最大化消息有人接（发
+        // window::latest().and_then(window::drag / toggle_maximize)），
+        // 不改任何应用状态（窗口操作本身由 iced 发出去，这里只断言
+        // update 不 panic、不碰状态）。
+        let mut app = App::new();
+        app.page = Page::Terminal;
+        let _ = app.update(Message::TitleBarDrag);
+        assert_eq!(app.page, Page::Terminal);
+        assert!(app.term.sessions.is_empty());
+        let _ = app.update(Message::TitleBarToggleMaximize);
+        assert_eq!(app.page, Page::Terminal);
+        assert!(app.term.sessions.is_empty());
+    }
+
+    #[test]
+    fn close_tab_via_x_never_selects_the_closed_tab() {
+        // 0.8.0 × 回归：点 × 是关闭会话，不是选中它——关掉非活动标签
+        // 时当前选中不动；关掉活动标签时选中移到幸存的会话，绝不能还
+        // 指着已关闭的 id。标签文字 button + × 独立 button 并列的结构
+        // （term_session_tabs）是这个行为的前提，别改成 mouse_area 包裹。
+        if !std::path::Path::new("/bin/bash").exists() {
+            return;
+        }
+        let mut app = App::new();
+        let _ = app.update(Message::TermNewLocal);
+        let _ = app.update(Message::TermNewLocal);
+        let _ = app.update(Message::TermNewLocal);
+        assert_eq!(app.term.sessions.len(), 3);
+        let ids: Vec<u64> = app
+            .term
+            .sessions
+            .sessions
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(app.term.sessions.active_id, Some(ids[2]));
+
+        // 关一个没选中的：选中不动，剩下 2 个。
+        let _ = app.update(Message::TermSessionClose(ids[0]));
+        assert_eq!(app.term.sessions.len(), 2);
+        assert!(app.term.sessions.get(ids[0]).is_none());
+        assert_eq!(app.term.sessions.active_id, Some(ids[2]));
+
+        // 关当前选中的：选中移到幸存者，绝不指着已关的 id。
+        let _ = app.update(Message::TermSessionClose(ids[2]));
+        assert_eq!(app.term.sessions.len(), 1);
+        assert!(app.term.sessions.get(ids[2]).is_none());
+        assert_eq!(app.term.sessions.active_id, Some(ids[1]));
+        assert!(app.term.sessions.get(ids[1]).is_some());
+
+        // 收尾：全关掉，不留 shell。
+        for id in app
+            .term
+            .sessions
+            .sessions
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<u64>>()
+        {
+            let _ = app.update(Message::TermSessionClose(id));
+        }
+        assert!(app.term.sessions.is_empty());
     }
 
     #[test]
