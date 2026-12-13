@@ -199,7 +199,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// 默认 User-Agent（GUI 设置里可以改）
-pub const DEFAULT_UA: &str = "HapCD/0.4.1";
+pub const DEFAULT_UA: &str = "HapCD/0.5.0";
 
 /// 向服务器要 Content-Disposition 里的文件名：先 HEAD，拿不到再 GET Range 0-0。
 /// 很多下载站的链接本身没文件名（比如 /1109824?module=download…），真名只在响应头里。

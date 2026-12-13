@@ -16,7 +16,7 @@ use crate::progress::{fmt_speed, human_size};
 use crate::tasks::{eta_text, fmt_eta_secs, task_display_name, GuiTask, TaskStore};
 use crate::telegram::{TelegramBridge, TgDialog, TgQueueItem, TgVideo};
 use crate::term::session::{SessionControl, TermEvent};
-use crate::term::sessions::{SessionStatus, TermSessionKind, TermSessions};
+use crate::term::sessions::{SessionStatus, TermSession, TermSessionKind, TermSessions};
 use crate::term::sftp::{
     LocalEntry, RemoteEntry, SftpEvent, SftpSession, TransferAnswer, TransferChoice,
     TransferDirection, TransferPhase, TransferProgress, TransferQuestion, TransferQuestionKind,
@@ -60,10 +60,14 @@ const THEME_COLORS: [(&str, (u8, u8, u8), (u8, u8, u8)); 8] = [
 /// 扩展安装可选的浏览器（照 egui 版 EXT_BROWSERS）。
 const EXT_BROWSERS: [&str; 4] = ["Chrome", "Edge", "Chromium", "Firefox"];
 
-/// 终端页左侧会话列表的固定宽度。`term_session_list` 的宽度和
+/// 终端页左侧主机边栏的固定宽度。`term_host_sidebar` 的宽度和
 /// `term_area_size` 里算画布尺寸用的必须是同一个数，否则格子数和
 /// 画布实际像素对不上、终端文字会被右边界切掉（0.3.0 的 bug）。
-const TERM_SESSION_LIST_W: f32 = 200.0;
+const TERM_HOST_SIDEBAR_W: f32 = 220.0;
+/// 终端页顶部标签栏的固定高度（`term_area_size` 高度公式用它）。
+const TERM_TAB_BAR_H: f32 = 36.0;
+/// 终端页底部状态行的固定高度（`term_area_size` 高度公式用它）。
+const TERM_STATUS_H: f32 = 18.0;
 
 /// 剪贴板里的文本是不是下载链接：单行 http(s) 地址，且是视频页面或带可下载后缀。
 /// 随便一个网页链接不算（不然复制个 GitHub 链接也会弹创建任务）。照 egui 版。
@@ -308,15 +312,6 @@ impl std::fmt::Display for TgGroupOpt {
 // 0.3.0）+ 每路 SSH 会话的提问通道与连接信息 + SFTP 双栏面板。
 // 会话只在第一次点开终端页时启动（懒启动），事件在 Tick 里 drain。
 
-/// 终端页的三个页签：本地终端 / SSH 终端 / SFTP 文件传输。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum TermTab {
-    #[default]
-    Local,
-    Ssh,
-    Sftp,
-}
-
 /// SSH 表单里的认证方式（pick_list 用，要 Display + PartialEq）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SshAuthKind {
@@ -333,16 +328,32 @@ impl std::fmt::Display for SshAuthKind {
     }
 }
 
-/// hosts.json 里的一项：只存 host/port/user，密码和密钥口令一律不存。
+/// hosts.json 里的一项：只存 host/port/user + 可选的名字，密码和密钥口令一律不存。
+/// `name` 是 0.5.0 加的：`#[serde(default)]`，老 hosts.json 没有这个字段也能读，
+/// 空名字显示 `user@host:port`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SavedHost {
+    #[serde(default)]
+    name: String,
     host: String,
     port: u16,
     user: String,
 }
 
-/// SSH 连接表单（未连接时显示；连上后隐藏，值留着给“已连接”那行显示）。
+impl SavedHost {
+    /// 边栏和标签用的显示名：有名字用名字，没有就用 `user@host:port`。
+    fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            format!("{}@{}:{}", self.user, self.host, self.port)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// SSH 连接表单（0.5.0 起只在“新建主机”弹窗里渲染，不再内联在终端页）。
 struct SshForm {
+    name: String, // 可空：空了就用 user@host 显示，也不在 hosts.json 里留名字
     host: String,
     port: String,
     user: String,
@@ -354,6 +365,7 @@ struct SshForm {
 impl Default for SshForm {
     fn default() -> Self {
         Self {
+            name: String::new(),
             host: String::new(),
             port: "22".to_string(),
             user: String::new(),
@@ -452,11 +464,12 @@ fn sftp_default_local_dir() -> PathBuf {
 }
 
 struct TermUi {
-    tab: TermTab,
     sessions: TermSessions,
     ssh_extras: HashMap<u64, SshExtra>,
     ssh_form: SshForm,
-    show_ssh_form: bool, // SSH 页签里强制显示连接表单（连新主机用）
+    show_new_host: bool, // “新建主机”弹窗开着（表单只在这里渲染）
+    show_sftp: bool,     // 主区域在看 SFTP 双栏（而不是终端画布）
+    host_search: String, // 主机边栏的搜索框：按名字/主机/用户名过滤显示
     // 正在连接的 SSH 会话 id 集合（0.4.0：原来是单个 Option，同时连
     // 两台时后一个会盖掉前一个，表单的“正在连接”就再也清不掉、也
     // 没法再连第二台；现在每路连接各记各的，互不干扰）。
@@ -474,11 +487,12 @@ struct TermUi {
 impl Default for TermUi {
     fn default() -> Self {
         Self {
-            tab: TermTab::Local,
             sessions: TermSessions::new(),
             ssh_extras: HashMap::new(),
             ssh_form: SshForm::default(),
-            show_ssh_form: false,
+            show_new_host: false,
+            show_sftp: false,
+            host_search: String::new(),
             connecting_sessions: std::collections::HashSet::new(),
             hosts: Vec::new(),
             hosts_loaded: false,
@@ -656,10 +670,10 @@ enum Message {
     TgQueueRemove(i64),
     TgQueueReveal(String),
     // ---- 终端（Phase 1 + 0.3.0 多会话 / SFTP） ----
-    TermTab(TermTab),
     TermNewLocal,
     TermSessionSwitch(u64),
     TermSessionClose(u64),
+    TermSshName(String),
     TermSshHost(String),
     TermSshPort(String),
     TermSshUser(String),
@@ -670,10 +684,11 @@ enum Message {
     TermKeyPicked(Option<std::path::PathBuf>),
     TermSshConnect,
     TermSshDisconnect,
-    TermSshNewForm, // SSH 页签里显示连接表单（连另一台主机）
-    TermSshFormCancel, // 收起连接表单（已有一路 SSH 会话时才有这个按钮）
-    TermSshSavedHost(usize),
-    TermSshSavedConnect(usize), // 填进表单并直接开始连接
+    TermNewHost,      // 打开“新建主机”弹窗（表单清空成默认值）
+    TermNewHostCancel, // 关掉“新建主机”弹窗（点遮罩或取消）
+    TermHostSearch(String), // 主机边栏搜索框：只过滤显示
+    TermSftpToggle,   // 主区域在终端画布和 SFTP 双栏之间切换
+    TermSshSavedConnect(usize), // 直接连上这台已保存主机（新开 SSH 会话标签）
     TermSshSavedDelete(usize),  // 从 hosts.json 里删掉这台主机
     TermPromptTrust,
     TermPromptCancel,
@@ -1592,33 +1607,33 @@ impl App {
                 Task::none()
             }
             // ---- 终端（Phase 1） ----
-            Message::TermTab(tab) => {
-                self.term.tab = tab;
-                // 切到 SFTP 页签时，如果当前选中的 SSH 会话已经连上、
-                // SFTP 还没开，就自动开一次（后台线程，不卡界面）。
-                if tab == TermTab::Sftp {
+            Message::TermSftpToggle => {
+                self.term.show_sftp = !self.term.show_sftp;
+                if self.term.show_sftp {
                     self.sftp_maybe_open();
                 }
-                if tab == TermTab::Local {
-                    self.term_ensure_local();
-                }
-                self.term_apply_size();
                 Task::none()
             }
             Message::TermNewLocal => {
                 // 只新增一个本地终端，不关已有的（0.3.0 多会话）。
                 // spawn 失败（没有 PTY / 没有 shell）时报中文错。
                 let (cols, rows) = self.term_size();
-                match self.term.sessions.spawn_local(cols as u32, rows as u32) {
+                let spawned = match self.term.sessions.spawn_local(cols as u32, rows as u32) {
                     Ok(_) => {
                         self.term.status_line = "已新建本地终端".to_string();
+                        true
                     }
                     Err(e) => {
                         self.term.status_line = format!("新建终端失败：{e}");
+                        false
                     }
-                }
+                };
                 self.term_apply_size();
-                Task::none()
+                if spawned {
+                    Self::term_tabs_scroll_to_end()
+                } else {
+                    Task::none()
+                }
             }
             Message::TermSessionSwitch(id) => {
                 self.term.sessions.switch(id);
@@ -1632,10 +1647,20 @@ impl App {
                         rows: rows as u32,
                     });
                 }
+                // 正在看 SFTP 时切了会话：SFTP 跟当前选中的 SSH 会话走，
+                // 绑的不是这路就先断开、再对这路试着开一次。
+                if self.term.show_sftp && self.term.sftp.for_session != Some(id) {
+                    self.sftp_shutdown();
+                    self.sftp_maybe_open();
+                }
                 Task::none()
             }
             Message::TermSessionClose(id) => {
                 self.term_close_session(id);
+                Task::none()
+            }
+            Message::TermSshName(v) => {
+                self.term.ssh_form.name = v;
                 Task::none()
             }
             Message::TermSshHost(v) => {
@@ -1674,7 +1699,7 @@ impl App {
             }
             Message::TermSshConnect => {
                 self.term_ssh_connect();
-                Task::none()
+                Self::term_tabs_scroll_to_end()
             }
             Message::TermSshDisconnect => {
                 // 断开当前选中的 SSH 会话（和列表里的 × 一样走 close）。
@@ -1692,31 +1717,32 @@ impl App {
                 }
                 Task::none()
             }
-            Message::TermSshNewForm => {
-                self.term.show_ssh_form = true;
+            Message::TermNewHost => {
+                self.term.ssh_form = SshForm::default();
+                self.term.show_new_host = true;
                 Task::none()
             }
-            Message::TermSshFormCancel => {
-                self.term.show_ssh_form = false;
+            Message::TermNewHostCancel => {
+                self.term.show_new_host = false;
                 Task::none()
             }
-            Message::TermSshSavedHost(i) => {
-                if let Some(h) = self.term.hosts.get(i) {
-                    self.term.ssh_form.host = h.host.clone();
-                    self.term.ssh_form.port = h.port.to_string();
-                    self.term.ssh_form.user = h.user.clone();
-                }
+            Message::TermHostSearch(v) => {
+                self.term.host_search = v;
                 Task::none()
             }
             Message::TermSshSavedConnect(i) => {
-                // 填进表单并直接开始连接（不用再点一次“连接”）。
+                // 直接连上这台已保存主机：填进表单（名字也带上，标签就用它）
+                // 再走正常连接流程，新开一路 SSH 会话标签，不顶掉已有的。
                 if let Some(h) = self.term.hosts.get(i).cloned() {
+                    self.term.ssh_form.name = h.name;
                     self.term.ssh_form.host = h.host;
                     self.term.ssh_form.port = h.port.to_string();
                     self.term.ssh_form.user = h.user;
                     self.term_ssh_connect();
+                    Self::term_tabs_scroll_to_end()
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::TermSshSavedDelete(i) => {
                 if i < self.term.hosts.len() {
@@ -1748,7 +1774,7 @@ impl App {
             Message::TermScroll(delta) => {
                 // 滚轮只滚当前选中的会话（canvas 包在 mouse_area 里，
                 // 看得见的那个才收得到滚轮事件）。
-                if delta != 0 && self.term.tab != TermTab::Sftp {
+                if delta != 0 && !self.term.show_sftp {
                     if let Some(term) = self.term.sessions.active_term() {
                         term.scroll_lines(delta);
                     }
@@ -1765,10 +1791,11 @@ impl App {
                     || self.show_version_info
                     || self.detail_task.is_some()
                     || self.term.prompt.is_some()
+                    || self.term.show_new_host
                     || self.term.sftp.question.is_some();
                 if self.page == Page::Terminal
                     && !modal_open
-                    && self.term.tab != TermTab::Sftp
+                    && !self.term.show_sftp
                 {
                     if let Some(bytes) = key_to_bytes(&key, modifiers) {
                         if let Some(session) = self.term.sessions.active() {
@@ -1921,6 +1948,8 @@ impl App {
             modal(base, self.term_prompt_dialog(), Message::TermPromptCancel)
         } else if self.term.sftp.question.is_some() {
             modal(base, self.sftp_question_dialog(), Message::SftpAnswerCancel)
+        } else if self.term.show_new_host {
+            modal(base, self.term_new_host_dialog(), Message::TermNewHostCancel)
         } else if self.show_version_info {
             modal(base, self.version_info_dialog(), Message::HideVersionInfo)
         } else if self.show_create {
@@ -2411,17 +2440,24 @@ impl App {
     }
 
     /// 记一台主机：按 host+port+user 去重，没记过才追加并写盘。
-    /// 点“连接”时调（连上之前就记，失败了下次也能一点重填）。
-    fn term_remember_host(&mut self, host: String, port: u16, user: String) {
-        if !self
+    /// 点“连接”时调（连上之前就记，失败了下次也能一点重连）。
+    /// 已记过的同名主机：新名字非空就把名字补上（弹窗里填了名字，
+    /// 老 hosts.json 那条原来没名字），再写盘。
+    fn term_remember_host(&mut self, name: String, host: String, port: u16, user: String) {
+        if let Some(existing) = self
             .term
             .hosts
-            .iter()
-            .any(|h| h.host == host && h.port == port && h.user == user)
+            .iter_mut()
+            .find(|h| h.host == host && h.port == port && h.user == user)
         {
-            self.term.hosts.push(SavedHost { host, port, user });
-            self.term_save_hosts();
+            if !name.trim().is_empty() && existing.name != name {
+                existing.name = name;
+                self.term_save_hosts();
+            }
+            return;
         }
+        self.term.hosts.push(SavedHost { name, host, port, user });
+        self.term_save_hosts();
     }
 
     /// 第一次点开终端页时起一个本地终端（懒启动，照 tg_ensure_bridge）。
@@ -2458,15 +2494,22 @@ impl App {
         self.term.sessions.close(id);
     }
 
-    /// 终端 canvas 占的主区尺寸（像素）：窗口宽 − 230 侧边栏 −
-    /// 主区 container 左右 padding 16×2 − 会话列表宽 − 列表与画布间距 8；
-    /// 窗口高 − 页签行约 36 − 工具条行约 36 − 状态行约 18 − 上下 padding 16×2 − 行间距 10×3。
-    /// 宽度必须把会话列表扣掉：0.3.0 只扣了侧边栏和 padding，算出的格子数
-    /// 比画布实际能放的多，终端文字会被右边界切掉。
+    /// 终端 canvas 占的主区尺寸（像素）：窗口宽 − 230 主侧边栏 −
+    /// 终端页 container 左右 padding 16×2 − 主机边栏 220 − 边栏与主区
+    /// 间距 8；窗口高 − 标签栏高 36 − 状态行高 18 − 上下 padding
+    /// 16×2 − 终端页列间距 10 − 主区列间距 8。
+    /// 宽度必须把主机边栏扣掉：0.4.0 只扣了侧边栏和 padding，算出的
+    /// 格子数比画布实际能放的多，终端文字会被右边界切掉。
     fn term_area_size(&self) -> Size {
-        let w = (self.term.window_size.width - 230.0 - 32.0 - TERM_SESSION_LIST_W - 8.0)
+        let w = (self.term.window_size.width - 230.0 - 32.0 - TERM_HOST_SIDEBAR_W - 8.0)
             .max(100.0);
-        let h = (self.term.window_size.height - 36.0 - 36.0 - 18.0 - 32.0 - 30.0).max(60.0);
+        let h = (self.term.window_size.height
+            - TERM_TAB_BAR_H
+            - TERM_STATUS_H
+            - 32.0
+            - 10.0
+            - 8.0)
+            .max(60.0);
         Size::new(w, h)
     }
 
@@ -2550,11 +2593,6 @@ impl App {
                 }
                 if became_connected {
                     self.term.connecting_sessions.remove(&item.id);
-                    // 刚连上的会话就是当前选中的才收起表单去看画布；用户
-                    // 可能正开着表单连另一台，别在后台把表单藏了。
-                    if self.term.sessions.active_id == Some(item.id) {
-                        self.term.show_ssh_form = false;
-                    }
                     self.term.status_line = "SSH 已连接".to_string();
                 }
             }
@@ -2651,7 +2689,12 @@ impl App {
             rows: rows as u32,
         });
         let (handle, remainder) = session.split();
-        let name = format!("{user}@{host}:{port}");
+        // 标签名：弹窗里填了名字就用名字，空了用 user@host:port。
+        let name = if self.term.ssh_form.name.trim().is_empty() {
+            format!("{user}@{host}:{port}")
+        } else {
+            self.term.ssh_form.name.trim().to_string()
+        };
         let id = self.term.sessions.add_ssh(
             name,
             TermState::new(cols, rows),
@@ -2666,9 +2709,13 @@ impl App {
         );
         // 每路连接各记各的：已有一路在连也不拦着再连一台。
         self.term.connecting_sessions.insert(id);
-        self.term.show_ssh_form = false;
-        // 主机去重（host+port+user）后存进 hosts.json，只存三项，不存密码。
-        self.term_remember_host(host, port, user);
+        self.term.show_new_host = false;
+        // 主机去重（host+port+user）后存进 hosts.json，只存名字+三项，不存密码。
+        // 名字非空才记名字：空名字的主机不占名字位，边栏显示 user@host:port。
+        let saved_name = self.term.ssh_form.name.trim().to_string();
+        self.term_remember_host(saved_name, host, port, user);
+        // 密码/口令只留在内存里用一次，弹窗关了就清掉，不留着。
+        self.term.ssh_form.password.clear();
         self.term.status_line = "正在连接…".to_string();
     }
 
@@ -3486,34 +3533,46 @@ impl App {
     // 右侧顶上还有一直显示的已保存主机列表。canvas 填满主区，外包
     // mouse_area 收滚轮滚动回滚。
 
-    /// 终端页：页签（本地终端 / SSH 终端 / SFTP）+ 当前页签的内容 + 状态行。
-    /// 本地和 SSH 页签左侧都是会话列表（本地 + SSH 同一个列表），右侧是
-    /// 当前选中会话的画布；SFTP 页签是双栏文件面板。
+    /// 终端页（0.5.0，ShellS 风格）：左侧 220px 主机边栏 + 右侧列
+    /// （顶部标签栏、下面是画布或 SFTP 双栏、底部状态行）。
+    /// 标签栏：每个会话一个圆角标签（名字 + 状态短文字，选中态高亮），
+    /// × 只关那一个；末尾 ＋ 新建一个本地终端；标签多了横向滚动。
+    /// 标签栏最右是“文件传输”按钮，主区域在画布和 SFTP 之间切换。
     fn terminal_page(&self) -> Element<'_, Message> {
-        let mut tabs_row = row![].spacing(8);
-        for (tab, label) in [
-            (TermTab::Local, "本地终端"),
-            (TermTab::Ssh, "SSH 终端"),
-            (TermTab::Sftp, "SFTP"),
-        ] {
-            let btn = button(text(label)).on_press(Message::TermTab(tab));
-            let btn = if tab == self.term.tab {
-                btn.style(button::primary)
-            } else {
-                btn.style(button::text)
-            };
-            tabs_row = tabs_row.push(btn);
-        }
-        let content = match self.term.tab {
-            TermTab::Local => self.term_local_view(),
-            TermTab::Ssh => self.term_ssh_view(),
-            TermTab::Sftp => self.term_sftp_view(),
+        let content: Element<'_, Message> = if self.term.show_sftp {
+            self.term_sftp_view()
+        } else {
+            match self
+                .term
+                .sessions
+                .active_id
+                .and_then(|id| self.term.sessions.get(id))
+            {
+                Some(session) => self.term_canvas_wrapped(&session.term),
+                None => container(
+                    text("没有会话，点 ＋ 新建一个本地终端，或从左侧选一台已保存的主机连上。")
+                        .size(14),
+                )
+                .padding(16)
+                .width(Fill)
+                .height(Fill)
+                .into(),
+            }
         };
+        let main_col = column![
+            container(self.term_tab_bar()).height(Length::Fixed(TERM_TAB_BAR_H)),
+            content,
+        ]
+        .spacing(8)
+        .height(Fill)
+        .width(Fill);
         container(
             column![
-                tabs_row,
-                content,
-                text(&self.term.status_line).size(12),
+                row![self.term_host_sidebar(), main_col]
+                    .spacing(8)
+                    .height(Fill),
+                container(text(&self.term.status_line).size(12))
+                    .height(Length::Fixed(TERM_STATUS_H)),
             ]
             .spacing(10),
         )
@@ -3523,209 +3582,219 @@ impl App {
         .into()
     }
 
-    /// 会话列表（本地和 SSH 页签左侧共用）：每行名字 + 状态，点一下切换，
-    /// × 关掉该会话；顶上是“新建终端”（只新增，不关已有的）。
-    fn term_session_list(&self) -> Element<'_, Message> {
-        let mut list = column![
-            text(format!("会话（{}）", self.term.sessions.len())).size(12),
-            button(text("＋ 新建终端"))
-                .on_press(Message::TermNewLocal)
-                .style(button::primary),
-        ]
-        .spacing(4);
+    /// 新开一路会话后把标签栏滚到最右，让刚激活的新标签可见
+    ///（标签多了横向滚动时默认停在最左，新标签会被藏在滚动区外）。
+    fn term_tabs_scroll_to_end() -> Task<Message> {
+        iced::widget::operation::snap_to_end("term-tab-bar")
+    }
+
+    /// 顶部会话标签栏：每个会话（本地或 SSH）一个标签，显示名字 +
+    /// 状态短文字（运行中 / 正在连接… / 已退出 / 错误，沿用
+    /// `term_active_state_short` 的短状态逻辑，按会话算），× 关闭，
+    /// 点标签切换；末尾 ＋ 新建本地终端；最右“文件传输”切 SFTP。
+    /// 标签多了放不下时横向滚动（Iced scrollable 横向）。
+    fn term_tab_bar(&self) -> Element<'_, Message> {
+        let mut tabs = row![].spacing(6);
         for session in &self.term.sessions.sessions {
-            let status = match &session.status {
-                SessionStatus::Running => {
-                    // SSH 会话在收到第一批输出前显示“正在连接…”而不是“运行中”。
-                    match self.term.ssh_extras.get(&session.id) {
-                        Some(extra) => extra.status.clone(),
-                        None => "运行中".to_string(),
-                    }
-                }
-                SessionStatus::Exited(code) => match code {
-                    Some(c) => format!("已退出（{c}）"),
-                    None => "已退出".to_string(),
-                },
-                SessionStatus::Error(msg) => format!("错误：{msg}"),
-            };
-            // 每行两行字但收紧：名字 12px、状态 11px，避免行高把列表撑得太 tall。
-            let row_btn = button(
-                column![
+            let status = self.term_session_state_short(session);
+            let active = Some(session.id) == self.term.sessions.active_id;
+            let label = button(
+                row![
                     text(session.name.clone()).size(12),
                     text(status).size(11),
                 ]
-                .spacing(0),
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
             )
             .on_press(Message::TermSessionSwitch(session.id))
-            .width(Fill);
-            let row_btn = if Some(session.id) == self.term.sessions.active_id {
-                row_btn.style(button::primary)
+            .padding([4, 8]);
+            let label = if active {
+                label.style(button::primary)
             } else {
-                row_btn.style(button::text)
+                label.style(button::secondary)
             };
+            let close = button(text("×").size(13))
+                .on_press(Message::TermSessionClose(session.id))
+                .padding([4, 6]);
+            let close = if active {
+                close.style(button::primary)
+            } else {
+                close.style(button::secondary)
+            };
+            tabs = tabs.push(
+                container(row![label, close].spacing(0))
+                    .style(container::rounded_box)
+                    .padding(0),
+            );
+        }
+        let add = button(text("＋").size(14))
+            .on_press(Message::TermNewLocal)
+            .padding([4, 10])
+            .style(button::secondary);
+        // ＋ 钉在滚动区外面：标签多了横向滚动时 ＋ 不会被推出可视区，
+        // 否则 3 个标签（1024 宽）就只剩半个 ＋，再多就彻底点不到了。
+        let tabs_scroll = scrollable(tabs)
+            .id(iced::widget::Id::new("term-tab-bar"))
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::default(),
+            ))
+            .height(Fill)
+            .width(Fill);
+        let mut right = row![].spacing(8);
+        let active_is_ssh = self
+            .term
+            .sessions
+            .active_id
+            .and_then(|id| self.term.sessions.get(id))
+            .is_some_and(|s| s.kind == TermSessionKind::Ssh);
+        if active_is_ssh {
+            right = right.push(
+                button(text("断开"))
+                    .on_press(Message::TermSshDisconnect)
+                    .padding([4, 10])
+                    .style(button::secondary),
+            );
+        }
+        row![
+            tabs_scroll,
+            add,
+            right,
+            button(text("文件传输"))
+                .on_press(Message::TermSftpToggle)
+                .padding([4, 10])
+                .style(if self.term.show_sftp {
+                    button::primary
+                } else {
+                    button::secondary
+                }),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center)
+        .into()
+    }
+
+    /// 左侧主机边栏（固定 220px）：搜索框 + “＋ 新建主机”按钮 +
+    /// 已保存主机列表。点一行就连上（新开 SSH 会话标签，不顶掉已有
+    /// 的）；每行一个小 × 删除（内存和 hosts.json 一起删）。
+    /// 搜索按名字/主机/用户名过滤，只影响显示。
+    /// 主机边栏搜索框的过滤结果（原下标，供连接/删除消息用）：
+    /// 按名字/主机/用户名包含匹配，只影响显示，不动 hosts 顺序。
+    fn term_visible_host_indices(&self) -> Vec<usize> {
+        let q = self.term.host_search.trim().to_lowercase();
+        self.term
+            .hosts
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                q.is_empty()
+                    || h.display_name().to_lowercase().contains(&q)
+                    || h.host.to_lowercase().contains(&q)
+                    || h.user.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn term_host_sidebar(&self) -> Element<'_, Message> {
+        let visible: Vec<(usize, &SavedHost)> = self
+            .term_visible_host_indices()
+            .into_iter()
+            .map(|i| (i, &self.term.hosts[i]))
+            .collect();
+        let mut list = column![].spacing(4);
+        if self.term.hosts.is_empty() {
+            list = list.push(
+                text("还没有已保存的主机：连一次就会自动记下来。").size(12),
+            );
+        } else if visible.is_empty() {
+            list = list.push(text("没有匹配的主机。").size(12));
+        }
+        for (i, h) in visible {
+            let label = h.display_name();
+            let sub = format!("{}@{}:{}", h.user, h.host, h.port);
+            // 没填名字的主机：显示名本身就是 user@host:port，不再重复一行。
+            let label_col = if h.name.trim().is_empty() {
+                column![text(label).size(12)].spacing(0)
+            } else {
+                column![text(label).size(12), text(sub).size(11)].spacing(0)
+            };
+            let row_btn = button(label_col)
+                .on_press(Message::TermSshSavedConnect(i))
+                .style(button::text)
+                .width(Fill);
             list = list.push(
                 row![
                     row_btn,
-                    button(text("×").size(14))
-                        .on_press(Message::TermSessionClose(session.id)),
+                    button(text("×").size(13))
+                        .on_press(Message::TermSshSavedDelete(i))
+                        .style(button::text)
+                        .padding([4, 6]),
                 ]
                 .spacing(4)
                 .align_y(iced::alignment::Vertical::Center),
             );
         }
-        container(scrollable(list).height(Fill))
-            .width(Length::Fixed(TERM_SESSION_LIST_W))
-            .into()
+        container(
+            column![
+                text("主机").size(14),
+                text_input("搜索名字 / 主机 / 用户名…", &self.term.host_search)
+                    .on_input(Message::TermHostSearch)
+                    .padding(6)
+                    .width(Fill),
+                button(text("＋ 新建主机"))
+                    .on_press(Message::TermNewHost)
+                    .style(button::primary)
+                    .width(Fill),
+                scrollable(list).height(Fill).width(Fill),
+                text(format!("会话 {} 个", self.term.sessions.len())).size(11),
+            ]
+            .spacing(8)
+            .height(Fill),
+        )
+        .width(Length::Fixed(TERM_HOST_SIDEBAR_W))
+        .height(Fill)
+        .padding(8)
+        .style(container::rounded_box)
+        .into()
     }
 
-    /// 当前选中会话的状态短文字（工具条里显示；完整错误信息在列表行和底部状态行里，
-    /// 这里不放，避免长文本把工具条的按钮挤出右边界）。
-    fn term_active_state_short(&self) -> String {
-        let Some(session) = self
-            .term
-            .sessions
-            .active_id
-            .and_then(|id| self.term.sessions.get(id))
-        else {
-            return "没有会话".to_string();
-        };
+    /// 一路会话的状态短文字（标签栏里每路都用它；完整错误信息在
+    /// 底部状态行里，这里不放，避免长文本把标签挤出右边界）。
+    fn term_session_state_short(&self, session: &TermSession) -> String {
         match &session.status {
             SessionStatus::Running => match self.term.ssh_extras.get(&session.id) {
                 Some(extra) => extra.status.clone(),
                 None => "运行中".to_string(),
             },
             SessionStatus::Exited(code) => match code {
-                Some(c) => format!("已退出（退出码 {c}）"),
+                Some(c) => format!("已退出（{c}）"),
                 None => "已退出".to_string(),
             },
             SessionStatus::Error(_) => "错误".to_string(),
         }
     }
 
-    /// 本地终端页签：左侧会话列表 + 右侧当前选中会话的画布。
-    fn term_local_view(&self) -> Element<'_, Message> {
-        let toolbar = row![text(self.term_active_state_short()).size(12)]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center);
-        let canvas_el = match self
-            .term
-            .sessions
-            .active_id
-            .and_then(|id| self.term.sessions.get(id))
-        {
-            Some(session) => self.term_canvas_wrapped(&session.term),
-            None => text("没有会话，点“新建终端”起一个。").size(14).into(),
-        };
-        row![
-            self.term_session_list(),
-            column![toolbar, canvas_el].spacing(8).height(Fill).width(Fill),
-        ]
-        .spacing(8)
-        .height(Fill)
-        .into()
-    }
-
-    /// SSH 终端页签：左侧会话列表；右侧顶上是已保存主机列表（一直显示，
-    /// 连上后也不藏），下面是连接表单或当前选中会话的画布。
-    fn term_ssh_view(&self) -> Element<'_, Message> {
-        let active = self
-            .term
-            .sessions
-            .active_id
-            .and_then(|id| self.term.sessions.get(id));
-        let active_is_ssh =
-            active.is_some_and(|s| s.kind == TermSessionKind::Ssh);
-        // 没连过 SSH、或者用户点了“＋ 新主机”时显示表单；否则显示画布。
-        let show_form = self.term.show_ssh_form || !active_is_ssh;
-        let right: Element<'_, Message> = if show_form {
-            self.term_ssh_form()
-        } else if let Some(session) = active {
-            let toolbar = row![
-                text(session.name.clone()).size(14),
-                text(self.term_active_state_short()).size(12),
-                space::horizontal(),
-                button(text("＋ 新主机")).on_press(Message::TermSshNewForm),
-                button(text("断开")).on_press(Message::TermSshDisconnect),
+    /// “新建主机”弹窗（照 view() 里现有的 stack! 弹窗模式，点遮罩或
+    /// [取消] 关闭；SSH 提问弹窗优先级更高，仍在最上层）：
+    /// 名称（可空）/ 主机 / 端口（默认 22）/ 用户名 / 认证方式
+    /// pick_list（密码 / 密钥文件）/ 密码（密文）或密钥文件路径 +
+    /// [浏览…] + 密钥口令（密文）。点 [连接]：名字非空就按
+    /// host+port+user 去重存进 hosts.json，然后走现有的
+    /// `term_ssh_connect` 新开一个 SSH 会话标签并选中它，关弹窗。
+    /// 连接按钮只看主机/用户名填没填（正在连别的也不拦着再连一台）。
+    fn term_new_host_dialog(&self) -> Element<'_, Message> {
+        let f = &self.term.ssh_form;
+        let mut form = column![
+            text("新建主机").size(20),
+            row![
+                text("名称：").size(14).width(Length::Fixed(80.0)),
+                text_input("可空，空了就用 user@host", &f.name)
+                    .on_input(Message::TermSshName)
+                    .padding(6)
+                    .width(Fill),
             ]
             .spacing(8)
-            .align_y(iced::alignment::Vertical::Center);
-            column![toolbar, self.term_canvas_wrapped(&session.term)]
-                .spacing(8)
-                .height(Fill)
-                .into()
-        } else {
-            text("没有会话，点“新建终端”起一个。").size(14).into()
-        };
-        row![
-            self.term_session_list(),
-            column![self.term_saved_hosts(), right]
-                .spacing(8)
-                .height(Fill)
-                .width(Fill),
-        ]
-        .spacing(8)
-        .height(Fill)
-        .into()
-    }
-
-    /// 已保存主机列表（SSH 页签右侧顶上，独立一块，一直显示）：
-    /// 每行 `user@host:port` + [连接]（填表并直接连）+ [删除]（去
-    /// hosts.json 里删掉）。行首的名字点一下只填进表单、不连。
-    fn term_saved_hosts(&self) -> Element<'_, Message> {
-        let mut saved = column![text("已保存的主机：").size(12)].spacing(4);
-        if self.term.hosts.is_empty() {
-            saved = saved.push(
-                text("还没有已保存的主机：连一次就会自动记下来。").size(12),
-            );
-        }
-        for (i, h) in self.term.hosts.iter().enumerate() {
-            let label = format!("{}@{}:{}", h.user, h.host, h.port);
-            saved = saved.push(
-                row![
-                    button(text(label).size(12))
-                        .on_press(Message::TermSshSavedHost(i))
-                        .width(Fill),
-                    button(text("连接").size(12))
-                        .on_press(Message::TermSshSavedConnect(i))
-                        .style(button::primary),
-                    button(text("删除").size(12))
-                        .on_press(Message::TermSshSavedDelete(i)),
-                ]
-                .spacing(4)
-                .align_y(iced::alignment::Vertical::Center),
-            );
-        }
-        container(saved)
-            .padding(8)
-            .style(container::rounded_box)
-            .width(Fill)
-            .into()
-    }
-
-    /// SSH 连接表单（SSH 页签里表单状态时显示；已有一路 SSH 会话时
-    /// 右上角有 [取消] 收起表单回画布）。
-    /// SSH 连接表单（SSH 页签里表单状态时显示；已有一路 SSH 会话时
-    /// 右上角有 [取消] 收起表单回画布）。已保存主机列表不在这里，
-    /// 在 `term_saved_hosts` 里单独一块、一直显示。
-    fn term_ssh_form(&self) -> Element<'_, Message> {
-        let f = &self.term.ssh_form;
-        let has_ssh = self
-            .term
-            .sessions
-            .sessions
-            .iter()
-            .any(|s| s.kind == TermSessionKind::Ssh);
-        let mut header = row![
-            text("连接 SSH 服务器").size(16),
-            space::horizontal(),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center);
-        if has_ssh {
-            header = header.push(button(text("取消")).on_press(Message::TermSshFormCancel));
-        }
-        let mut form = column![
-            header,
+            .align_y(iced::alignment::Vertical::Center),
             row![
                 text("主机：").size(14).width(Length::Fixed(80.0)),
                 text_input("example.com 或 IP", &f.host)
@@ -3813,18 +3882,22 @@ impl App {
         let can_connect = !f.host.trim().is_empty() && !f.user.trim().is_empty();
         form = form.push(
             row![
+                space::horizontal(),
+                button(text("取消")).on_press(Message::TermNewHostCancel),
                 button(text("连接"))
                     .on_press_maybe(can_connect.then_some(Message::TermSshConnect))
                     .style(button::primary),
-                text("密码和密钥口令只留在内存里，不会写进 hosts.json。").size(12),
             ]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Center),
         );
+        form = form.push(
+            text("密码和密钥口令只留在内存里，不会写进 hosts.json。").size(12),
+        );
         container(form)
-            .padding(12)
+            .width(Length::Fixed(520.0))
+            .padding(16)
             .style(container::rounded_box)
-            .width(Fill)
             .into()
     }
 
@@ -5318,6 +5391,10 @@ fn reveal_in_file_manager(path: &std::path::Path) {
 mod tests {
     use super::*;
 
+    /// 改 HOME 的测试共用的串行锁：HOME 是进程全局的，并行跑的测试
+    /// 互相改会让对方读到错的目录（hosts.json 读到空文件 EOF）。
+    /// 四个改 HOME 的测试都在函数开头拿这把锁，整个测试体期间拿着。
+    static TEST_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     #[test]
     fn clipboard_url_heuristic_matches_egui_rules() {
         // 视频页面（没后缀也认）
@@ -5387,6 +5464,7 @@ mod tests {
     fn ssh_saved_host_roundtrip_save_reload_dedup_and_fill() {
         // hosts.json 链路：保存 → 写盘 → 新 App 重载 → 去重 → 点一下填进表单。
         // 数据目录用临时 HOME（照 telegram 测试的做法），不碰真 ~/.hapcd/。
+        let _home_guard = TEST_HOME_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join(format!(
             "hapcd-hosts-test-{}-{}",
             std::process::id(),
@@ -5401,15 +5479,28 @@ mod tests {
         let mut app = App::new();
         app.term_ensure_hosts();
         assert!(app.term.hosts.is_empty(), "新数据目录里应没有已保存主机");
-        app.term_remember_host("43.108.96.51".to_string(), 22, "root".to_string());
+        app.term_remember_host(
+            "生产机".to_string(),
+            "43.108.96.51".to_string(),
+            22,
+            "root".to_string(),
+        );
         assert_eq!(app.term.hosts.len(), 1);
-        // 写盘了：文件存在且内容就是这一条（只存三项，不存密码）
+        assert_eq!(app.term.hosts[0].display_name(), "生产机");
+        // 写盘了：文件存在且内容就是这一条（只存名字+三项，不存密码）
         let text = std::fs::read_to_string(term_hosts_path()).expect("hosts.json 应已写盘");
         let saved: Vec<SavedHost> = serde_json::from_str(&text).expect("hosts.json 应是合法 JSON");
         assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "生产机");
         assert_eq!(saved[0].host, "43.108.96.51");
         assert_eq!(saved[0].port, 22);
         assert_eq!(saved[0].user, "root");
+        // 老 hosts.json 没有 name 字段也能读：空名字显示 user@host:port。
+        let old: Vec<SavedHost> =
+            serde_json::from_str(r#"[{"host":"10.0.0.1","port":22,"user":"root"}]"#)
+                .expect("老 hosts.json 应能读");
+        assert_eq!(old[0].name, "");
+        assert_eq!(old[0].display_name(), "root@10.0.0.1:22");
 
         // 新 App（模拟重启）重载：列表里有它
         let mut app2 = App::new();
@@ -5420,20 +5511,29 @@ mod tests {
         assert_eq!(app2.term.hosts[0].user, "root");
 
         // 去重：同一 host+port+user 再记一次，不重复存，文件里也只有一条
-        app2.term_remember_host("43.108.96.51".to_string(), 22, "root".to_string());
+        app2.term_remember_host("".to_string(), "43.108.96.51".to_string(), 22, "root".to_string());
         assert_eq!(app2.term.hosts.len(), 1);
+        // 空名字再记一次不把已有的名字盖掉。
+        assert_eq!(app2.term.hosts[0].name, "生产机");
         let text = std::fs::read_to_string(term_hosts_path()).unwrap();
         let saved: Vec<SavedHost> = serde_json::from_str(&text).unwrap();
         assert_eq!(saved.len(), 1);
 
-        // 点一下已保存主机：填进表单
-        let _ = app2.update(Message::TermSshSavedHost(0));
-        assert_eq!(app2.term.ssh_form.host, "43.108.96.51");
-        assert_eq!(app2.term.ssh_form.port, "22");
-        assert_eq!(app2.term.ssh_form.user, "root");
+        // 搜索框过滤只影响显示：按名字/主机/用户名都能找到，
+        // 不匹配的词一个都找不到，清空后全回来。
+        app2.term.host_search = "生产".to_string();
+        assert_eq!(app2.term_visible_host_indices(), vec![0]);
+        app2.term.host_search = "43.108".to_string();
+        assert_eq!(app2.term_visible_host_indices(), vec![0]);
+        app2.term.host_search = "root".to_string();
+        assert_eq!(app2.term_visible_host_indices(), vec![0]);
+        app2.term.host_search = "不存在的主机".to_string();
+        assert!(app2.term_visible_host_indices().is_empty());
+        app2.term.host_search.clear();
+        assert_eq!(app2.term_visible_host_indices(), vec![0]);
 
         // [删除]：再记一条 127.0.0.1:1，删掉第一条，内存和文件里都只剩第二条。
-        app2.term_remember_host("127.0.0.1".to_string(), 1, "root".to_string());
+        app2.term_remember_host("".to_string(), "127.0.0.1".to_string(), 1, "root".to_string());
         assert_eq!(app2.term.hosts.len(), 2);
         let _ = app2.update(Message::TermSshSavedDelete(0));
         assert_eq!(app2.term.hosts.len(), 1);
@@ -5452,6 +5552,7 @@ mod tests {
         assert_eq!(app2.term.ssh_form.user, "root");
         assert_eq!(app2.term.sessions.len(), 1);
         let id = app2.term.sessions.active_id.unwrap();
+        // 没填名字的主机：会话标签用 user@host:port。
         assert_eq!(
             app2.term.sessions.get(id).unwrap().name,
             "root@127.0.0.1:1"
@@ -5545,6 +5646,7 @@ mod tests {
         // 0.4.0 多 SSH：连续点两次“连接”（同一台 127.0.0.1:1），得两路
         // 独立会话，谁也不顶掉谁；两路都失败后 connecting 集合清空，
         // 本地终端不受影响。数据目录用临时 HOME，不碰真 ~/.hapcd/。
+        let _home_guard = TEST_HOME_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join(format!(
             "hapcd-two-ssh-test-{}-{}",
             std::process::id(),
@@ -5612,10 +5714,14 @@ mod tests {
             SessionStatus::Running
         );
         // 工具条只显示短状态“错误”，不把整句错误信息塞进工具条（否则按钮被挤出右边界）。
-        app.term.sessions.active_id = Some(id1);
-        assert_eq!(app.term_active_state_short(), "错误");
-        app.term.sessions.active_id = Some(local_id);
-        assert_eq!(app.term_active_state_short(), "运行中");
+        assert_eq!(
+            app.term_session_state_short(app.term.sessions.get(id1).unwrap()),
+            "错误"
+        );
+        assert_eq!(
+            app.term_session_state_short(app.term.sessions.get(local_id).unwrap()),
+            "运行中"
+        );
 
         for id in [local_id, id1, id2] {
             let _ = app.update(Message::TermSessionClose(id));
@@ -5624,19 +5730,95 @@ mod tests {
     }
 
     #[test]
-    fn term_area_size_subtracts_session_list_width() {
-        // 0.4.0：画布宽度必须把 200px 会话列表扣掉，否则格子数比画布
+    fn term_area_size_subtracts_host_sidebar_width() {
+        // 0.5.0：画布宽度必须把 220px 主机边栏扣掉，否则格子数比画布
         // 实际能放的多、终端文字被右边界切掉。1024×768 默认窗口：
-        // 宽 1024-230-32-200-8=554 → 554/7.8=71 列；高 768-152=616 → 36 行。
-        // 旧算法（不扣列表）会算出 97 列，正好是被切掉的那部分。
+        // 宽 1024-230-32-220-8=534 → 534/7.8=68 列；
+        // 高 768-36-18-32-10-8=664 → 664/16.9=39 行。
         let app = App::new();
-        assert_eq!(app.term_size(), (71, 36));
+        assert_eq!(app.term_size(), (68, 39));
         let (cols, _) = app.term_size();
-        assert!((cols as f32) * 7.8 <= 554.0, "格子总宽不能超过画布实际宽度");
-        // 更宽的窗口也一样：1600×900 → 宽 1130 → 144 列，748/16.9=44 行。
+        assert!((cols as f32) * 7.8 <= 534.0, "格子总宽不能超过画布实际宽度");
+        // 更宽的窗口也一样：1600×900 → 宽 1110 → 142 列，796/16.9=47 行。
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
-        assert_eq!(wide.term_size(), (144, 44));
+        assert_eq!(wide.term_size(), (142, 47));
+    }
+
+    #[test]
+    fn new_host_dialog_connect_uses_name_as_tab_and_saves_it() {
+        // 0.5.0 新建主机弹窗：填名字 + 主机 + 用户名，点“连接”后
+        // 会话标签用名字，hosts.json 里按 host+port+user 去重存下名字。
+        let _home_guard = TEST_HOME_LOCK.lock().unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-new-host-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        app.term_ensure_hosts();
+        assert!(app.term.hosts.is_empty());
+        // 打开弹窗：表单是默认值（端口 22），再填名字/主机/用户名。
+        let _ = app.update(Message::TermNewHost);
+        assert!(app.term.show_new_host);
+        assert_eq!(app.term.ssh_form.port, "22");
+        app.term.ssh_form.name = "测试机".to_string();
+        app.term.ssh_form.host = "127.0.0.1".to_string();
+        app.term.ssh_form.port = "1".to_string();
+        app.term.ssh_form.user = "root".to_string();
+        let _ = app.update(Message::TermSshConnect);
+        assert!(!app.term.show_new_host, "连接后弹窗应关掉");
+        assert_eq!(app.term.sessions.len(), 1);
+        let id = app.term.sessions.active_id.unwrap();
+        assert_eq!(app.term.sessions.get(id).unwrap().name, "测试机");
+        assert_eq!(app.term.hosts.len(), 1);
+        assert_eq!(app.term.hosts[0].name, "测试机");
+        let text = std::fs::read_to_string(term_hosts_path()).unwrap();
+        let saved: Vec<SavedHost> = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].name, "测试机");
+        // 再连一次同一台：去重，只有一条，不重复存。
+        let _ = app.update(Message::TermSshConnect);
+        assert_eq!(app.term.hosts.len(), 1);
+        let text = std::fs::read_to_string(term_hosts_path()).unwrap();
+        let saved: Vec<SavedHost> = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved.len(), 1);
+        // 取消关弹窗：点遮罩/取消后 show_new_host 为 false。
+        let _ = app.update(Message::TermNewHost);
+        assert!(app.term.show_new_host);
+        let _ = app.update(Message::TermNewHostCancel);
+        assert!(!app.term.show_new_host);
+        // 收尾：关掉两路会话（连 127.0.0.1:1 失败的会话也在列表里）。
+        for sid in app
+            .term
+            .sessions
+            .sessions
+            .iter()
+            .map(|s| s.id)
+            .collect::<Vec<u64>>()
+        {
+            let _ = app.update(Message::TermSessionClose(sid));
+        }
+        assert!(app.term.sessions.is_empty());
+    }
+
+    #[test]
+    fn sftp_toggle_switches_view_without_tab() {
+        // 0.5.0：SFTP 不再是页签，TermSftpToggle 在画布和 SFTP 之间切；
+        // 没连 SSH 时切过去也打不开（也不报错），门控提示原样保留。
+        let mut app = App::new();
+        assert!(!app.term.show_sftp);
+        let _ = app.update(Message::TermSftpToggle);
+        assert!(app.term.show_sftp);
+        assert!(!app.term.sftp.opening);
+        assert!(app.term.sftp.session.is_none());
+        let _ = app.update(Message::TermSftpToggle);
+        assert!(!app.term.show_sftp);
     }
 
     #[test]
@@ -5644,6 +5826,7 @@ mod tests {
         // 0.4.0：嗅探服务已连上后，最后一条日志若还是“正在启动嗅探服务…”
         // 就是过时的，状态行回“就绪”，不再顶着它；没连上时（真在启动）
         // 还是正常显示那句。临时 HOME 保证默认设置（嗅探不自启）。
+        let _home_guard = TEST_HOME_LOCK.lock().unwrap();
         let tmp = std::env::temp_dir().join(format!(
             "hapcd-stale-sniff-test-{}-{}",
             std::process::id(),
@@ -5694,8 +5877,8 @@ mod tests {
         assert!(!app.term.sftp.opening);
         assert!(app.term.sftp.session.is_none());
 
-        // 切到 SFTP 页签：当前没有 SSH 会话，同样打不开。
-        let _ = app.update(Message::TermTab(TermTab::Sftp));
+        // 切到 SFTP 视图：当前没有 SSH 会话，同样打不开。
+        let _ = app.update(Message::TermSftpToggle);
         assert!(!app.term.sftp.opening);
         assert!(app.term.sftp.session.is_none());
 
