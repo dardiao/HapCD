@@ -60,6 +60,11 @@ const THEME_COLORS: [(&str, (u8, u8, u8), (u8, u8, u8)); 8] = [
 /// 扩展安装可选的浏览器（照 egui 版 EXT_BROWSERS）。
 const EXT_BROWSERS: [&str; 4] = ["Chrome", "Edge", "Chromium", "Firefox"];
 
+/// 终端页左侧会话列表的固定宽度。`term_session_list` 的宽度和
+/// `term_area_size` 里算画布尺寸用的必须是同一个数，否则格子数和
+/// 画布实际像素对不上、终端文字会被右边界切掉（0.3.0 的 bug）。
+const TERM_SESSION_LIST_W: f32 = 200.0;
+
 /// 剪贴板里的文本是不是下载链接：单行 http(s) 地址，且是视频页面或带可下载后缀。
 /// 随便一个网页链接不算（不然复制个 GitHub 链接也会弹创建任务）。照 egui 版。
 const DOWNLOAD_EXTS: [&str; 49] = [
@@ -344,7 +349,6 @@ struct SshForm {
     auth_kind: SshAuthKind,
     password: String, // 密码认证 = 登录密码；密钥认证 = 密钥口令（可空）
     key_path: String,
-    connecting: bool, // 已点连接、还在等结果（防连点；失败/断开后复位）
 }
 
 impl Default for SshForm {
@@ -356,7 +360,6 @@ impl Default for SshForm {
             auth_kind: SshAuthKind::Password,
             password: String::new(),
             key_path: String::new(),
-            connecting: false,
         }
     }
 }
@@ -454,7 +457,10 @@ struct TermUi {
     ssh_extras: HashMap<u64, SshExtra>,
     ssh_form: SshForm,
     show_ssh_form: bool, // SSH 页签里强制显示连接表单（连新主机用）
-    connecting_session: Option<u64>, // 正在连接的那路 SSH 会话 id（防连点）
+    // 正在连接的 SSH 会话 id 集合（0.4.0：原来是单个 Option，同时连
+    // 两台时后一个会盖掉前一个，表单的“正在连接”就再也清不掉、也
+    // 没法再连第二台；现在每路连接各记各的，互不干扰）。
+    connecting_sessions: std::collections::HashSet<u64>,
     hosts: Vec<SavedHost>,
     hosts_loaded: bool, // hosts.json 只读一次（没有文件就当空列表）
     prompt: Option<SshPrompt>, // 正在等用户回答的 SSH 提问（弹窗显示）
@@ -473,7 +479,7 @@ impl Default for TermUi {
             ssh_extras: HashMap::new(),
             ssh_form: SshForm::default(),
             show_ssh_form: false,
-            connecting_session: None,
+            connecting_sessions: std::collections::HashSet::new(),
             hosts: Vec::new(),
             hosts_loaded: false,
             prompt: None,
@@ -846,8 +852,18 @@ impl App {
                 self.store.ensure_shared_limiter();
                 self.store.maybe_save_gui_tasks();
                 self.store.save_settings_if_dirty();
+                // 底部状态行 = 最后一条日志。但“正在启动嗅探服务…”这句
+                // 只在启动瞬间是真的：一旦嗅探服务已经连上（serve_ok），
+                // 就别再让它占着状态行，换回“就绪”。
+                let serve_ok = *self.store.serve_ok.lock().unwrap();
                 if let Some(last) = self.store.log.lock().unwrap().last() {
-                    self.status_line = last.clone();
+                    let stale_sniff =
+                        serve_ok && last.starts_with("正在启动嗅探服务");
+                    if !stale_sniff {
+                        self.status_line = last.clone();
+                    } else if self.status_line.starts_with("正在启动嗅探服务") {
+                        self.status_line = "就绪".to_string();
+                    }
                 }
                 // Telegram 桥的事件也在这里 drain（桥只在点开 Telegram 页时才启动，
                 // 没启动时 poll 是空操作；下载跑着时切到别的页也照样更新队列状态）。
@@ -2438,20 +2454,18 @@ impl App {
             self.term.prompt_password.clear();
         }
         self.term.ssh_extras.remove(&id);
-        if self.term.connecting_session == Some(id) {
-            self.term.connecting_session = None;
-            self.term.ssh_form.connecting = false;
-        }
+        self.term.connecting_sessions.remove(&id);
         self.term.sessions.close(id);
     }
 
     /// 终端 canvas 占的主区尺寸（像素）：窗口宽 − 230 侧边栏 −
-    /// 主区 container 左右 padding 16×2；窗口高 − 页签行约 36 −
-    /// 工具条行约 36 − 状态行约 18 − 上下 padding 16×2 − 行间距 10×3。
-    /// 只是个估算：canvas 比格子大出来的地方画背景色，不影响使用；
-    /// 真正的格子尺寸以这个估算为准，窗口 resize 时重算。
+    /// 主区 container 左右 padding 16×2 − 会话列表宽 − 列表与画布间距 8；
+    /// 窗口高 − 页签行约 36 − 工具条行约 36 − 状态行约 18 − 上下 padding 16×2 − 行间距 10×3。
+    /// 宽度必须把会话列表扣掉：0.3.0 只扣了侧边栏和 padding，算出的格子数
+    /// 比画布实际能放的多，终端文字会被右边界切掉。
     fn term_area_size(&self) -> Size {
-        let w = (self.term.window_size.width - 230.0 - 32.0).max(100.0);
+        let w = (self.term.window_size.width - 230.0 - 32.0 - TERM_SESSION_LIST_W - 8.0)
+            .max(100.0);
         let h = (self.term.window_size.height - 36.0 - 36.0 - 18.0 - 32.0 - 30.0).max(60.0);
         Size::new(w, h)
     }
@@ -2535,11 +2549,12 @@ impl App {
                     }
                 }
                 if became_connected {
-                    if self.term.connecting_session == Some(item.id) {
-                        self.term.connecting_session = None;
-                        self.term.ssh_form.connecting = false;
+                    self.term.connecting_sessions.remove(&item.id);
+                    // 刚连上的会话就是当前选中的才收起表单去看画布；用户
+                    // 可能正开着表单连另一台，别在后台把表单藏了。
+                    if self.term.sessions.active_id == Some(item.id) {
+                        self.term.show_ssh_form = false;
                     }
-                    self.term.show_ssh_form = false;
                     self.term.status_line = "SSH 已连接".to_string();
                 }
             }
@@ -2548,10 +2563,7 @@ impl App {
                     self.sftp_shutdown();
                 }
                 let is_ssh = self.term.ssh_extras.remove(&item.id).is_some();
-                if self.term.connecting_session == Some(item.id) {
-                    self.term.connecting_session = None;
-                    self.term.ssh_form.connecting = false;
-                }
+                self.term.connecting_sessions.remove(&item.id);
                 if self.term.prompt_session == Some(item.id) {
                     self.term.prompt = None;
                     self.term.prompt_session = None;
@@ -2570,10 +2582,7 @@ impl App {
                     self.sftp_shutdown();
                 }
                 self.term.ssh_extras.remove(&item.id);
-                if self.term.connecting_session == Some(item.id) {
-                    self.term.connecting_session = None;
-                    self.term.ssh_form.connecting = false;
-                }
+                self.term.connecting_sessions.remove(&item.id);
                 if self.term.prompt_session == Some(item.id) {
                     self.term.prompt = None;
                     self.term.prompt_session = None;
@@ -2611,11 +2620,9 @@ impl App {
     /// 调 ssh::connect（立即返回，连接跑在工作线程上）；I/O 句柄拆出来
     /// 登记进 TermSessions（名字 `user@host:port`），提问通道和连接信息
     /// 留在 ssh_extras 里；主机去重（host+port+user）后存进 hosts.json；
-    /// 状态行写“正在连接…”。
+    /// 状态行写“正在连接…”。每点一次就新增一路会话，不顶掉已有的：
+    /// 正在连别的也不拦（connecting_sessions 每路各记各的）。
     fn term_ssh_connect(&mut self) {
-        if self.term.ssh_form.connecting {
-            return;
-        }
         let host = self.term.ssh_form.host.trim().to_string();
         let user = self.term.ssh_form.user.trim().to_string();
         if host.is_empty() || user.is_empty() {
@@ -2657,8 +2664,8 @@ impl App {
                 status: "正在连接…".to_string(),
             },
         );
-        self.term.connecting_session = Some(id);
-        self.term.ssh_form.connecting = true;
+        // 每路连接各记各的：已有一路在连也不拦着再连一台。
+        self.term.connecting_sessions.insert(id);
         self.term.show_ssh_form = false;
         // 主机去重（host+port+user）后存进 hosts.json，只存三项，不存密码。
         self.term_remember_host(host, port, user);
@@ -3541,10 +3548,16 @@ impl App {
                 },
                 SessionStatus::Error(msg) => format!("错误：{msg}"),
             };
-            let label = format!("{}\n{}", session.name, status);
-            let row_btn = button(text(label).size(12))
-                .on_press(Message::TermSessionSwitch(session.id))
-                .width(Fill);
+            // 每行两行字但收紧：名字 12px、状态 11px，避免行高把列表撑得太 tall。
+            let row_btn = button(
+                column![
+                    text(session.name.clone()).size(12),
+                    text(status).size(11),
+                ]
+                .spacing(0),
+            )
+            .on_press(Message::TermSessionSwitch(session.id))
+            .width(Fill);
             let row_btn = if Some(session.id) == self.term.sessions.active_id {
                 row_btn.style(button::primary)
             } else {
@@ -3561,12 +3574,13 @@ impl App {
             );
         }
         container(scrollable(list).height(Fill))
-            .width(Length::Fixed(200.0))
+            .width(Length::Fixed(TERM_SESSION_LIST_W))
             .into()
     }
 
-    /// 当前选中会话的状态行文字（工具条里显示）。
-    fn term_active_state_text(&self) -> String {
+    /// 当前选中会话的状态短文字（工具条里显示；完整错误信息在列表行和底部状态行里，
+    /// 这里不放，避免长文本把工具条的按钮挤出右边界）。
+    fn term_active_state_short(&self) -> String {
         let Some(session) = self
             .term
             .sessions
@@ -3584,13 +3598,13 @@ impl App {
                 Some(c) => format!("已退出（退出码 {c}）"),
                 None => "已退出".to_string(),
             },
-            SessionStatus::Error(msg) => format!("错误：{msg}"),
+            SessionStatus::Error(_) => "错误".to_string(),
         }
     }
 
     /// 本地终端页签：左侧会话列表 + 右侧当前选中会话的画布。
     fn term_local_view(&self) -> Element<'_, Message> {
-        let toolbar = row![text(self.term_active_state_text()).size(12)]
+        let toolbar = row![text(self.term_active_state_short()).size(12)]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Center);
         let canvas_el = match self
@@ -3627,8 +3641,8 @@ impl App {
             self.term_ssh_form()
         } else if let Some(session) = active {
             let toolbar = row![
-                text(format!("已连接 {}", session.name)).size(14),
-                text(self.term_active_state_text()).size(12),
+                text(session.name.clone()).size(14),
+                text(self.term_active_state_short()).size(12),
                 space::horizontal(),
                 button(text("＋ 新主机")).on_press(Message::TermSshNewForm),
                 button(text("断开")).on_press(Message::TermSshDisconnect),
@@ -3794,12 +3808,12 @@ impl App {
                 );
             }
         }
-        let can_connect = !f.connecting
-            && !f.host.trim().is_empty()
-            && !f.user.trim().is_empty();
+        // 连接按钮只看主机/用户名填没填：正在连别的也不拦着再连一台
+        //（connecting_sessions 每路各记各的，0.4.0 多 SSH）。
+        let can_connect = !f.host.trim().is_empty() && !f.user.trim().is_empty();
         form = form.push(
             row![
-                button(text(if f.connecting { "正在连接…" } else { "连接" }))
+                button(text("连接"))
                     .on_press_maybe(can_connect.then_some(Message::TermSshConnect))
                     .style(button::primary),
                 text("密码和密钥口令只留在内存里，不会写进 hosts.json。").size(12),
@@ -3857,9 +3871,18 @@ impl App {
             (None, _) => text("先在 SSH 终端连上一台主机，再来这里传文件。")
                 .size(14)
                 .into(),
-            (Some(name), false) => text(format!("{name} 还在连接中，等它连上再来这里传文件。"))
-                .size(14)
-                .into(),
+            (Some(name), false) => {
+                let msg = match active.map(|s| &s.status) {
+                    Some(SessionStatus::Error(_)) => {
+                        format!("{name} 连接失败，重新连上再来这里传文件。")
+                    }
+                    Some(SessionStatus::Exited(_)) => {
+                        format!("{name} 已断开，重新连上再来这里传文件。")
+                    }
+                    _ => format!("{name} 还在连接中，等它连上再来这里传文件。"),
+                };
+                text(msg).size(14).into()
+            }
             (Some(_), true) => text("").size(14).into(),
         };
         if !usable {
@@ -4362,7 +4385,6 @@ impl App {
                 )
                 .padding(12)
                 .style(container::rounded_box),
-                text(&self.status_line).size(12),
             ]
             .spacing(12),
         )
@@ -5516,6 +5538,137 @@ mod tests {
             let _ = app.update(Message::TermSessionClose(id));
         }
         assert!(app.term.sessions.is_empty());
+    }
+
+    #[test]
+    fn two_ssh_connects_are_independent_sessions() {
+        // 0.4.0 多 SSH：连续点两次“连接”（同一台 127.0.0.1:1），得两路
+        // 独立会话，谁也不顶掉谁；两路都失败后 connecting 集合清空，
+        // 本地终端不受影响。数据目录用临时 HOME，不碰真 ~/.hapcd/。
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-two-ssh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        if !std::path::Path::new("/bin/bash").exists() {
+            return;
+        }
+        let mut app = App::new();
+        let _ = app.update(Message::TermNewLocal);
+        let local_id = app.term.sessions.active_id.unwrap();
+        assert_eq!(app.term.sessions.len(), 1);
+
+        // 填表单连 127.0.0.1:1（没人听），连点两次。
+        app.term.ssh_form.host = "127.0.0.1".to_string();
+        app.term.ssh_form.port = "1".to_string();
+        app.term.ssh_form.user = "root".to_string();
+        let _ = app.update(Message::TermSshConnect);
+        let id1 = app.term.sessions.active_id.unwrap();
+        let _ = app.update(Message::TermSshConnect);
+        let id2 = app.term.sessions.active_id.unwrap();
+        assert_ne!(id1, id2, "第二路 SSH 应该是新会话，不是顶掉第一路");
+        assert_eq!(app.term.sessions.len(), 3);
+        // 第二路没被第一路的“正在连接”拦住：两路都在 connecting 集合里。
+        assert!(app.term.connecting_sessions.contains(&id1));
+        assert!(app.term.connecting_sessions.contains(&id2));
+        assert_eq!(
+            app.term.sessions.get(id1).unwrap().name,
+            "root@127.0.0.1:1"
+        );
+        assert_eq!(
+            app.term.sessions.get(id2).unwrap().name,
+            "root@127.0.0.1:1"
+        );
+
+        // 等两路都失败：会话留在列表里标错误，connecting 集合清空，
+        // 本地终端还在运行中。
+        let mut drained = false;
+        for _ in 0..50 {
+            app.term_poll_events();
+            if app.term.connecting_sessions.is_empty() {
+                drained = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        assert!(drained, "两路 127.0.0.1:1 连接应该很快都失败");
+        assert!(matches!(
+            app.term.sessions.get(id1).unwrap().status,
+            SessionStatus::Error(_)
+        ));
+        assert!(matches!(
+            app.term.sessions.get(id2).unwrap().status,
+            SessionStatus::Error(_)
+        ));
+        assert!(!app.term.ssh_extras.contains_key(&id1));
+        assert!(!app.term.ssh_extras.contains_key(&id2));
+        assert_eq!(
+            app.term.sessions.get(local_id).unwrap().status,
+            SessionStatus::Running
+        );
+        // 工具条只显示短状态“错误”，不把整句错误信息塞进工具条（否则按钮被挤出右边界）。
+        app.term.sessions.active_id = Some(id1);
+        assert_eq!(app.term_active_state_short(), "错误");
+        app.term.sessions.active_id = Some(local_id);
+        assert_eq!(app.term_active_state_short(), "运行中");
+
+        for id in [local_id, id1, id2] {
+            let _ = app.update(Message::TermSessionClose(id));
+        }
+        assert!(app.term.sessions.is_empty());
+    }
+
+    #[test]
+    fn term_area_size_subtracts_session_list_width() {
+        // 0.4.0：画布宽度必须把 200px 会话列表扣掉，否则格子数比画布
+        // 实际能放的多、终端文字被右边界切掉。1024×768 默认窗口：
+        // 宽 1024-230-32-200-8=554 → 554/7.8=71 列；高 768-152=616 → 36 行。
+        // 旧算法（不扣列表）会算出 97 列，正好是被切掉的那部分。
+        let app = App::new();
+        assert_eq!(app.term_size(), (71, 36));
+        let (cols, _) = app.term_size();
+        assert!((cols as f32) * 7.8 <= 554.0, "格子总宽不能超过画布实际宽度");
+        // 更宽的窗口也一样：1600×900 → 宽 1130 → 144 列，748/16.9=44 行。
+        let mut wide = App::new();
+        wide.term.window_size = Size::new(1600.0, 900.0);
+        assert_eq!(wide.term_size(), (144, 44));
+    }
+
+    #[test]
+    fn tick_replaces_stale_sniff_starting_line_once_connected() {
+        // 0.4.0：嗅探服务已连上后，最后一条日志若还是“正在启动嗅探服务…”
+        // 就是过时的，状态行回“就绪”，不再顶着它；没连上时（真在启动）
+        // 还是正常显示那句。临时 HOME 保证默认设置（嗅探不自启）。
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-stale-sniff-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        app.store.log("正在启动嗅探服务（127.0.0.1:8472）…".to_string());
+        // 还没连上：照常显示。显式把 serve_ok 置 false——TaskStore::new()
+        // 起的后台轮询线程会在 8472 有服务时把它翻成 true（用户 Mac 上
+        // 正好有 serve 在跑），不显式置 false，这个断言就看机器脸色。
+        *app.store.serve_ok.lock().unwrap() = false;
+        let _ = app.update(Message::Tick);
+        assert_eq!(
+            app.status_line,
+            "正在启动嗅探服务（127.0.0.1:8472）…"
+        );
+        // 连上了：同一句变过时，状态行回“就绪”。
+        *app.store.serve_ok.lock().unwrap() = true;
+        let _ = app.update(Message::Tick);
+        assert_eq!(app.status_line, "就绪");
     }
 
     #[test]

@@ -220,8 +220,10 @@ mod tests {
             TermEvent::Error(msg) => panic!("session error: {msg}"),
             TermEvent::Exited(code) => panic!("shell exited immediately: {code:?}"),
         }
-        // Ask the shell to exit, then expect Exited(0).
-        handle.input.send(b"exit\r".to_vec()).unwrap();
+        // Ask the shell to exit, then expect Exited(0). 用 exit 0 而不是
+        // 光秃秃的 exit：zsh 里不带参数的 exit 按上一条命令的状态退出，
+        // 用户 .zshrc 末尾若有失败的命令，exit 就会带 1 出来（Mac 上实测）。
+        handle.input.send(b"exit 0\r".to_vec()).unwrap();
         let mut exited = None;
         for _ in 0..20 {
             match handle.events.recv_timeout(Duration::from_secs(5)) {
