@@ -7,10 +7,16 @@
 //! Thread layout (mirrors the Telegram bridge):
 //! * reader thread — blocks reading the PTY master, forwards chunks as
 //!   `TermEvent::Output`; on EOF it waits for the child and reports
-//!   `TermEvent::Exited` with the exit code.
-//! * writer thread — receives `input` bytes and writes them into the PTY.
+//!   `TermEvent::Exited` with the exit code. It drops its master `Arc`
+//!   clone right after cloning the reader, so it never keeps the
+//!   `MasterPty` alive while blocked in `read()` (on Windows ConPTY the
+//!   pseudoconsole must close for that read to end — see `spawn`).
+//! * writer thread — receives `input` bytes and writes them into the PTY;
+//!   likewise drops its master `Arc` clone after taking the writer.
 //! * control thread — receives `SessionControl`: `Resize` resizes the PTY,
-//!   `Close` kills the child.
+//!   `Close` kills the child and breaks, dropping the last master `Arc`
+//!   so the `MasterPty` (and the Windows pseudoconsole) closes and the
+//!   reader reports `Exited`.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -64,7 +70,15 @@ impl LocalSession {
 
         // `MasterPty` is `Send` but not `Sync`, so the shared handle goes
         // behind a Mutex; each thread locks only to take its own handle
-        // (reader / writer) or to resize.
+        // (reader / writer) or to resize. The reader and writer threads
+        // drop their `Arc` clone right after that setup, leaving the
+        // control thread as the only holder for the session's lifetime:
+        // when it breaks on Close, the last `Arc` drops, the `MasterPty`
+        // drops with it, and on Windows that runs `ClosePseudoConsole`,
+        // which is what gives the reader its EOF (killing cmd.exe alone
+        // does not close the ConPTY output pipe — conhost holds its write
+        // end). On Unix the same drop is harmless: EOF still comes from
+        // the killed child closing the slave side.
         let master = Arc::new(Mutex::new(pair.master));
         let mut killer = child.clone_killer();
 
@@ -88,6 +102,13 @@ impl LocalSession {
                         return;
                     }
                 };
+                // Release the master handle: this thread only needs the
+                // cloned reader. Keeping the Arc would keep the MasterPty
+                // (and on Windows the pseudoconsole) alive for as long as
+                // this thread blocks in read() — and that read only ends
+                // once the pseudoconsole closes. Deadlock; see the Arc
+                // note at `master` above.
+                drop(master);
                 let mut buf = [0u8; 8192];
                 loop {
                     match reader.read(&mut buf) {
@@ -133,6 +154,11 @@ impl LocalSession {
                     Ok(writer) => writer,
                     Err(_) => return,
                 };
+                // Release the master handle: this thread only needs the
+                // taken writer. Keeping the Arc would keep the MasterPty
+                // alive past session close (see the Arc note at `master`
+                // above).
+                drop(master);
                 while let Ok(bytes) = input_rx.recv() {
                     if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
                         break;
@@ -158,9 +184,16 @@ impl LocalSession {
                             });
                         }
                         SessionControl::Close => {
-                            // Kill the child; the reader thread sees EOF and
-                            // reports Exited. Dropping the writer is handled
-                            // by the GUI dropping `input` afterwards.
+                            // Kill the child, then break: dropping this
+                            // thread's master Arc (the last one — reader
+                            // and writer released theirs at setup) drops
+                            // the MasterPty, which on Windows closes the
+                            // pseudoconsole and gives the reader its EOF;
+                            // on Unix the killed child's slave closing
+                            // does the same. Either way the reader then
+                            // reports Exited. Dropping the writer is
+                            // handled by the GUI dropping `input`
+                            // afterwards.
                             let _ = killer.kill();
                             break;
                         }

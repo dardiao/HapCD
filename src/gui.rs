@@ -757,6 +757,43 @@ fn term_hosts_path() -> PathBuf {
     crate::yt::data_dir().join("hosts.json")
 }
 
+/// 关掉一个会话之后状态行该写什么：还有会话就反映关完之后当前选中
+/// 的那个（`active` = 它的种类 + 生命周期 + 是否还在连接中），一个
+/// 不剩就按关掉的种类写一句中性的“已关闭”。纯函数，措辞表可以脱离
+/// 真 PTY 单测；措辞和事件 drain 里写状态行的几处保持一致。
+fn term_status_after_close(
+    closed_was_ssh: bool,
+    active: Option<(TermSessionKind, &SessionStatus, bool)>,
+) -> String {
+    let Some((kind, status, connecting)) = active else {
+        return if closed_was_ssh {
+            "已断开 SSH 连接。".to_string()
+        } else {
+            "已关闭终端".to_string()
+        };
+    };
+    let is_ssh = kind == TermSessionKind::Ssh;
+    match status {
+        SessionStatus::Running => {
+            if is_ssh && connecting {
+                "正在连接…".to_string()
+            } else if is_ssh {
+                "SSH 已连接".to_string()
+            } else {
+                "本地终端运行中".to_string()
+            }
+        }
+        SessionStatus::Exited(code) => match (is_ssh, code) {
+            (true, _) => "SSH 会话已结束".to_string(),
+            (false, Some(c)) => format!("本地终端已退出（退出码 {c}）"),
+            (false, None) => "本地终端已退出".to_string(),
+        },
+        // 当前会话报错时就把它的错误信息写上（和 drain 收到 Error 时
+        // 写的一样），不让状态行停在别的会话留下的“运行中”旧话上。
+        SessionStatus::Error(msg) => msg.clone(),
+    }
+}
+
 /// SshPrompt 各变体都带 request_id，回答时要它。
 fn ssh_prompt_request_id(prompt: &SshPrompt) -> u64 {
     match prompt {
@@ -2817,6 +2854,15 @@ impl App {
     /// 时顺带删掉它的提问通道与连接信息（prompts broker 一丢，工作线程
     /// 自己收尾），正在显示的提问也清掉；SFTP 绑在这路会话上时先断开。
     fn term_close_session(&mut self, id: u64) {
+        // 先记下关掉的是不是 SSH 会话：下面会把它的 extra 和会话本身
+        // 都移掉，事后就查不到了；状态行刷新要用它来决定“一个会话都
+        // 不剩”时写哪句。
+        let closed_was_ssh = self
+            .term
+            .sessions
+            .get(id)
+            .map(|s| s.kind == TermSessionKind::Ssh)
+            .unwrap_or(false);
         if self.term.sftp.for_session == Some(id) {
             self.sftp_shutdown();
         }
@@ -2828,6 +2874,31 @@ impl App {
         self.term.ssh_extras.remove(&id);
         self.term.connecting_sessions.remove(&id);
         self.term.sessions.close(id);
+        // × 关会话时 sessions.close 立刻把会话（连同事件接收端）移出
+        // 列表，工作线程的 Exited 永远不会被 drain 到这个会话，状态行
+        // 就停在旧文字上（比如最后一个终端都关了还写着“本地终端运行中”）。
+        // 这里按关完之后剩下的当前会话重写状态行，让它始终说真话。
+        self.term_refresh_status_after_close(closed_was_ssh);
+    }
+
+    /// 关掉一个会话后重写状态行：还有会话就反映当前选中的那个
+    /// （运行中 / 已退出 / 报错），一个不剩就写一句中性的“已关闭”。
+    fn term_refresh_status_after_close(&mut self, closed_was_ssh: bool) {
+        let active = self.term.sessions.active_id.and_then(|id| {
+            self.term.sessions.get(id).map(|s| {
+                (
+                    s.kind,
+                    s.status.clone(),
+                    self.term.connecting_sessions.contains(&id),
+                )
+            })
+        });
+        self.term.status_line = term_status_after_close(
+            closed_was_ssh,
+            active
+                .as_ref()
+                .map(|(kind, status, connecting)| (*kind, status, *connecting)),
+        );
     }
 
     /// 收起 / 展开主机边栏：翻状态、按当前窗口尺寸重算 PTY、把新
@@ -6238,6 +6309,103 @@ mod tests {
             let _ = app.update(Message::TermSessionClose(id));
         }
         assert!(app.term.sessions.is_empty());
+    }
+
+    #[test]
+    fn term_status_after_close_wording_table() {
+        // 关会话后状态行的措辞表（纯函数，不用真 PTY）：一个不剩按
+        // 关掉的种类写“已关闭”；还有会话就反映当前那个的种类+状态。
+        use TermSessionKind::{Local, Ssh};
+        // 关掉最后一个：本地 → 已关闭终端；SSH → 已断开 SSH 连接。
+        assert_eq!(term_status_after_close(false, None), "已关闭终端");
+        assert_eq!(term_status_after_close(true, None), "已断开 SSH 连接。");
+        // 当前是运行中的本地终端。
+        assert_eq!(
+            term_status_after_close(false, Some((Local, &SessionStatus::Running, false))),
+            "本地终端运行中"
+        );
+        // 当前是已连接的 SSH。
+        assert_eq!(
+            term_status_after_close(false, Some((Ssh, &SessionStatus::Running, false))),
+            "SSH 已连接"
+        );
+        // 当前是还在连接中的 SSH：不许冒充已连接。
+        assert_eq!(
+            term_status_after_close(false, Some((Ssh, &SessionStatus::Running, true))),
+            "正在连接…"
+        );
+        // 当前已退出：SSH / 本地带退出码 / 本地无退出码。
+        assert_eq!(
+            term_status_after_close(false, Some((Ssh, &SessionStatus::Exited(None), false))),
+            "SSH 会话已结束"
+        );
+        assert_eq!(
+            term_status_after_close(false, Some((Local, &SessionStatus::Exited(Some(3)), false))),
+            "本地终端已退出（退出码 3）"
+        );
+        assert_eq!(
+            term_status_after_close(false, Some((Local, &SessionStatus::Exited(None), false))),
+            "本地终端已退出"
+        );
+        // 当前报错：写它自己的错误信息，不停在旧的“运行中”上。
+        assert_eq!(
+            term_status_after_close(
+                false,
+                Some((Ssh, &SessionStatus::Error("连接失败".to_string()), false))
+            ),
+            "连接失败"
+        );
+    }
+
+    #[test]
+    fn closing_terminal_tab_refreshes_status_line() {
+        // 0.8.10：× 关会话后状态行要说真话。关掉唯一一个本地终端，
+        // 状态行从“本地终端运行中”变成“已关闭终端”；两个会话关掉
+        // 当前那个，状态行反映剩下的那个；关掉唯一的 SSH 会话写
+        // “已断开 SSH 连接。”。本地终端是真 PTY（照
+        // term_new_local_spawns_three_switch_and_close_middle 的做法），
+        // SSH 会话用假 handle 登记，不连真主机。
+        if !std::path::Path::new("/bin/bash").exists() {
+            return;
+        }
+        let mut app = App::new();
+
+        // 唯一一个本地终端：关掉后状态行不再声称有终端在运行。
+        let _ = app.update(Message::TermNewLocal);
+        let only = app.term.sessions.active_id.unwrap();
+        app.term.status_line = "本地终端运行中".to_string();
+        let _ = app.update(Message::TermSessionClose(only));
+        assert!(app.term.sessions.is_empty());
+        assert_eq!(app.term.status_line, "已关闭终端");
+
+        // 两个本地终端：关掉当前那个，剩下的在运行，状态行反映它。
+        let _ = app.update(Message::TermNewLocal);
+        let _ = app.update(Message::TermNewLocal);
+        assert_eq!(app.term.sessions.len(), 2);
+        let active = app.term.sessions.active_id.unwrap();
+        app.term.status_line = "已新建本地终端".to_string();
+        let _ = app.update(Message::TermSessionClose(active));
+        assert_eq!(app.term.sessions.len(), 1);
+        assert_eq!(app.term.status_line, "本地终端运行中");
+        // 关掉剩下的那个，又回到“已关闭终端”。
+        let last = app.term.sessions.active_id.unwrap();
+        let _ = app.update(Message::TermSessionClose(last));
+        assert!(app.term.sessions.is_empty());
+        assert_eq!(app.term.status_line, "已关闭终端");
+
+        // 唯一的 SSH 会话（假 handle 登记）：关掉写“已断开 SSH 连接。”。
+        let (_etx, events) = std::sync::mpsc::channel::<TermEvent>();
+        let (input, _irx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (control, _crx) = std::sync::mpsc::channel::<SessionControl>();
+        let handle = crate::term::session::SessionHandle { events, input, control };
+        let ssh_id = app
+            .term
+            .sessions
+            .add_ssh("root@h:22".to_string(), TermState::new(80, 24), handle);
+        app.term.status_line = "SSH 已连接".to_string();
+        let _ = app.update(Message::TermSessionClose(ssh_id));
+        assert!(app.term.sessions.is_empty());
+        assert_eq!(app.term.status_line, "已断开 SSH 连接。");
     }
 
     #[test]

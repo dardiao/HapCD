@@ -1,0 +1,4 @@
+# Windows 构建免装 NASM：aws-lc-sys 在 Windows x86_64 且 PATH 里没有 NASM 时
+# 改用 crate 自带的预编译 NASM 对象；装了 NASM 仍优先用真 NASM。macOS/Linux 不受影响。
+[env]
+AWS_LC_SYS_PREBUILT_NASM = "1"
