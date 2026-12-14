@@ -254,11 +254,7 @@ pub fn connect(cfg: SshConnect) -> SshSession {
         Arc::new(std::sync::Mutex::new(None));
 
     let session = SshSession {
-        handle: SessionHandle {
-            events: event_rx,
-            input: input_tx,
-            control: control_tx,
-        },
+        handle: SessionHandle::new(event_rx, input_tx, control_tx),
         prompts: prompt_rx,
         connection: connection.clone(),
         broker: broker.clone(),

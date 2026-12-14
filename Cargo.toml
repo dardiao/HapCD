@@ -3,7 +3,7 @@ members = [".", "crates/shellrs-ssh"]
 
 [package]
 name = "hapcd"
-version = "0.8.10"
+version = "0.8.15"
 edition = "2021"
 description = "HapCD：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
 license = "MIT"
@@ -36,8 +36,9 @@ async-channel = "2"
 sha2 = "0.10"
 url = "2"
 # 流媒体（V2）：HLS AES-128 解密 + DASH MPD 解析
-# V4：GUI 用 iced 0.14（wgpu 渲染；tokio feature 给 time::every 定时订阅用）
-iced = { version = "0.14", features = ["tokio", "canvas"] }
+# V4：GUI 用 iced 0.14（wgpu 渲染；tokio feature 给 time::every 定时订阅用；
+# image feature 给窗口图标解码 assets/icon-256.png 用，0.8.11）
+iced = { version = "0.14", features = ["tokio", "canvas", "image"] }
 # V3：嗅探本地服务 127.0.0.1:8472
 axum = "0.8"
 # Telegram（0.11.0）：纯 Rust MTProto 客户端，替代 Python 桥
@@ -59,6 +60,16 @@ roxmltree = "0.20"
 shellrs-ssh = { path = "crates/shellrs-ssh" }
 portable-pty = "0.9"
 alacritty_terminal = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+# Windows 终端收尾（0.8.15）：枚举本进程的 conhost 子进程并在
+# ClosePseudoConsole 不完成时强制终止它，避免 conhost 孤儿空转
+# （见 src/term/conhost_win.rs）。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 # Windows 上把 assets/icon.ico 嵌进 exe（build.rs 用）

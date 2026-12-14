@@ -330,6 +330,14 @@ fn window_settings() -> iced::window::Settings {
         size: Size::new(1024.0, 768.0),
         min_size: Some(Size::new(640.0, 480.0)),
         decorations: true,
+        // 窗口图标（0.8.11）：Windows 标题栏左上角和任务栏按钮显示 HapCD
+        // logo，不设的话 Windows 显示默认图标。解码失败回退 None，不挡启动；
+        // macOS 的 Dock 图标走 .app 的 icns，这里设了也不影响。
+        icon: iced::window::icon::from_file_data(
+            include_bytes!("../assets/icon-256.png"),
+            None,
+        )
+        .ok(),
         #[cfg(target_os = "macos")]
         platform_specific: {
             use iced::window::settings::PlatformSpecific;
@@ -1186,9 +1194,12 @@ impl App {
                 self.update_state
                     .maybe_periodic_check(self.store.auth.auto_check_update);
                 // 新版本已就位、替换脚本已启动：让用户看清提示 1.5 秒再退出，
-                // 脚本等本进程退出后替换并重开。
+                // 脚本等本进程退出后替换并重开。process::exit 不跑任何
+                // Drop，退出前先同步收掉所有终端会话，不然 Windows 上
+                // conhost 会变孤儿空转。
                 if let Some(at) = self.update_state.ready_at {
                     if at.elapsed() > Duration::from_millis(1500) {
+                        self.term.sessions.close_all();
                         std::process::exit(0);
                     }
                 }
@@ -6000,6 +6011,13 @@ mod tests {
     // 改 HOME 的锁在 crate::yt::lock_test_home()（共享的，telegram.rs
     // 的测试也要拿同一把；中毒时恢复，不让一个测试的 panic 连累其他测试）。
     #[test]
+    fn window_settings_carries_logo_icon() {
+        // 0.8.11：窗口设置必须带 logo 图标，Windows 标题栏左上角和
+        // 任务栏按钮才显示 HapCD 图标而不是默认图标。
+        assert!(window_settings().icon.is_some());
+    }
+
+    #[test]
     fn clipboard_url_heuristic_matches_egui_rules() {
         // 视频页面（没后缀也认）
         assert!(looks_like_download_url(
@@ -6397,7 +6415,7 @@ mod tests {
         let (_etx, events) = std::sync::mpsc::channel::<TermEvent>();
         let (input, _irx) = std::sync::mpsc::channel::<Vec<u8>>();
         let (control, _crx) = std::sync::mpsc::channel::<SessionControl>();
-        let handle = crate::term::session::SessionHandle { events, input, control };
+        let handle = crate::term::session::SessionHandle::new(events, input, control);
         let ssh_id = app
             .term
             .sessions

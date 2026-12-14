@@ -9,3 +9,8 @@ pub mod sessions;
 pub mod ssh;
 pub mod state;
 pub mod view;
+
+/// Windows ConPTY host (conhost.exe) tracking + forced
+/// termination for decisive local-terminal teardown (0.8.15).
+#[cfg(windows)]
+pub mod conhost_win;

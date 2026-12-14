@@ -189,6 +189,21 @@ impl TermSessions {
         true
     }
 
+    /// Close every session at once: send [`SessionControl::Close`]
+    /// best-effort (SSH hang-up), then clear the list. Dropping each
+    /// handle runs its synchronous teardown, so when this returns no
+    /// local PTY session has a live child, pseudoconsole, or worker
+    /// thread left. Used before hard process exit (the auto-update
+    /// restart path), where `Drop` would otherwise never run and
+    /// Windows conhost processes would be orphaned.
+    pub fn close_all(&mut self) {
+        for session in &self.sessions {
+            let _ = session.handle.control.send(SessionControl::Close);
+        }
+        self.sessions.clear();
+        self.active_id = None;
+    }
+
     /// Select a session by id. Returns `false` when no session with this
     /// id exists (the selection is left untouched then).
     pub fn switch(&mut self, id: u64) -> bool {
@@ -242,7 +257,7 @@ mod tests {
         let (_event_tx, events) = mpsc::channel::<TermEvent>();
         let (input, _input_rx) = mpsc::channel::<Vec<u8>>();
         let (control, _control_rx) = mpsc::channel::<SessionControl>();
-        SessionHandle { events, input, control }
+        SessionHandle::new(events, input, control)
     }
 
     #[test]
@@ -394,5 +409,212 @@ mod tests {
             }
         }
         assert!(exited, "expected Exited after close()");
+    }
+
+    #[test]
+    fn dropping_manager_tears_down_synchronously_without_close() {
+        if !shell_available() {
+            return;
+        }
+        let mut mgr = TermSessions::new();
+        let id = mgr.spawn_local(80, 24).expect("spawn");
+        // Take the events receiver out of the manager so it survives
+        // the drop (same trick as the close() test above), and clone
+        // the teardown report so the failure mode is diagnosable.
+        let events = std::mem::replace(
+            &mut mgr.get_mut(id).unwrap().handle.events,
+            mpsc::channel::<TermEvent>().1,
+        );
+        let report = mgr
+            .get(id)
+            .unwrap()
+            .handle
+            .teardown_report
+            .clone()
+            .expect("local session carries a teardown report");
+        // Drop the whole manager WITHOUT close(): the handle's Drop
+        // must tear the session down synchronously — child killed and
+        // reaped, pseudoconsole closed, reader thread joined — before
+        // this drop returns. This is the app-quit / test-end path that
+        // used to orphan conhost processes on Windows.
+        drop(mgr);
+        // Stage-level diagnosis first (recorded synchronously during
+        // teardown, so no waiting): a close that never completed
+        // (conhost did not exit, reader never EOFed) is a different
+        // failure from a completed close whose reader still did not
+        // finish, and the Windows iterations of this bug conflated
+        // them. The conhost flags distinguish the 0.8.15 fallback
+        // outcomes: tracked=false means spawn never identified the
+        // conhost; terminated=true + exited=false would mean
+        // termination failed to kill it.
+        #[cfg(windows)]
+        assert!(
+            report.conhost_tracked(),
+            "spawn did not identify the session conhost \
+             (forced-termination fallback unavailable)"
+        );
+        assert!(
+            report.close_completed(),
+            "pseudoconsole close did not complete during drop teardown \
+             (conhost did not exit; reader never saw EOF; \
+             conhost_tracked={}, conhost_terminated={})",
+            report.conhost_tracked(),
+            report.conhost_terminated()
+        );
+        assert!(
+            report.conhost_exited(),
+            "console host (conhost) still alive after drop teardown \
+             (orphan!; conhost_tracked={}, conhost_terminated={})",
+            report.conhost_tracked(),
+            report.conhost_terminated()
+        );
+        assert!(
+            report.reader_joined(),
+            "pseudoconsole close completed but the reader thread did \
+             not finish within its join bound"
+        );
+        // Synchronous teardown means the reader has already reaped the
+        // child, sent Exited, and exited: the channel holds Exited and
+        // is then disconnected, with no waiting. An asynchronous
+        // teardown would still be in flight here (Empty, not
+        // Disconnected) — that is the regression this guards.
+        let mut saw_exited = false;
+        loop {
+            match events.try_recv() {
+                Ok(TermEvent::Exited(_)) => saw_exited = true,
+                Ok(_) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    panic!("teardown not synchronous: events channel still open after drop")
+                }
+            }
+        }
+        assert!(saw_exited, "expected Exited buffered before drop returned");
+    }
+
+    #[test]
+    fn close_all_tears_down_every_session_synchronously() {
+        if !shell_available() {
+            return;
+        }
+        let mut mgr = TermSessions::new();
+        let id1 = mgr.spawn_local(80, 24).expect("spawn 1");
+        let id2 = mgr.spawn_local(80, 24).expect("spawn 2");
+        let events1 = std::mem::replace(
+            &mut mgr.get_mut(id1).unwrap().handle.events,
+            mpsc::channel::<TermEvent>().1,
+        );
+        let events2 = std::mem::replace(
+            &mut mgr.get_mut(id2).unwrap().handle.events,
+            mpsc::channel::<TermEvent>().1,
+        );
+        let report1 = mgr
+            .get(id1)
+            .unwrap()
+            .handle
+            .teardown_report
+            .clone()
+            .expect("local session carries a teardown report");
+        let report2 = mgr
+            .get(id2)
+            .unwrap()
+            .handle
+            .teardown_report
+            .clone()
+            .expect("local session carries a teardown report");
+        mgr.close_all();
+        assert!(mgr.is_empty());
+        assert_eq!(mgr.active_id, None);
+        // Stage-level diagnosis first (recorded synchronously during
+        // teardown, so no waiting): distinguish a pseudoconsole
+        // close that never completed (conhost did not exit, reader
+        // stuck in read()) from a completed close whose reader
+        // still did not finish. The 0.8.12/0.8.13 Windows failures
+        // reported only "channel still open", which conflated them.
+        // Since 0.8.15 teardown force-terminates conhost when the
+        // close stalls, so a failure here also reports whether the
+        // conhost was tracked and whether the fallback fired.
+        for (which, report) in [("session 1", &report1), ("session 2", &report2)] {
+            #[cfg(windows)]
+            assert!(
+                report.conhost_tracked(),
+                "{which}: spawn did not identify the session conhost \
+                 (forced-termination fallback unavailable)"
+            );
+            assert!(
+                report.close_completed(),
+                "{which}: pseudoconsole close did not complete during \
+                 close_all (conhost did not exit; reader never saw EOF; \
+                 conhost_tracked={}, conhost_terminated={})",
+                report.conhost_tracked(),
+                report.conhost_terminated()
+            );
+            assert!(
+                report.conhost_exited(),
+                "{which}: console host (conhost) still alive after \
+                 close_all (orphan!; conhost_tracked={}, \
+                 conhost_terminated={})",
+                report.conhost_tracked(),
+                report.conhost_terminated()
+            );
+            assert!(
+                report.reader_joined(),
+                "{which}: pseudoconsole close completed but the reader \
+                 thread did not finish within its join bound"
+            );
+        }
+        // Both readers finished before close_all returned: Exited is
+        // buffered and each channel is disconnected, no waiting.
+        for events in [events1, events2] {
+            let mut saw_exited = false;
+            loop {
+                match events.try_recv() {
+                    Ok(TermEvent::Exited(_)) => saw_exited = true,
+                    Ok(_) => continue,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        panic!("close_all not synchronous: channel still open after return")
+                    }
+                }
+            }
+            assert!(saw_exited, "expected Exited buffered before close_all returned");
+        }
+    }
+
+    #[test]
+    fn closing_sessions_returns_promptly() {
+        if !shell_available() {
+            return;
+        }
+        // Regression guard for the 0.8.11 Windows hang: teardown's
+        // pseudoconsole close deadlocked against conhost when the
+        // reader had stopped draining, and an unbounded join made
+        // close() block forever. Teardown is now fully bounded,
+        // closes first (reader draining, input pipe open), and —
+        // since 0.8.15 — force-terminates conhost if the close
+        // has not completed within 3s, so a session closes in
+        // ~3s worst case even when ClosePseudoConsole stalls
+        // (0.8.14 took 90s for 3 sessions because every close
+        // burned its full 20s+20s bounds). The 60s bar (~20s per
+        // session) sits well above that worst case and trips only
+        // if teardown blocks pathologically; it is deliberately
+        // not raised — the fallback makes closing genuinely
+        // prompt, and synchronicity itself (close completed,
+        // conhost gone, reader finished before return) is guarded
+        // by the close_all / dropping_manager tests above.
+        let mut mgr = TermSessions::new();
+        let id1 = mgr.spawn_local(80, 24).expect("spawn 1");
+        let id2 = mgr.spawn_local(80, 24).expect("spawn 2");
+        let id3 = mgr.spawn_local(80, 24).expect("spawn 3");
+        let started = std::time::Instant::now();
+        assert!(mgr.close(id1));
+        assert!(mgr.close(id2));
+        assert!(mgr.close(id3));
+        let elapsed = started.elapsed();
+        assert!(mgr.is_empty());
+        assert!(
+            elapsed < Duration::from_secs(60),
+            "closing 3 sessions took {elapsed:?}; teardown must not block"
+        );
     }
 }

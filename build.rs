@@ -3,6 +3,9 @@
 //! 只在 Windows 目标上生效；其它平台什么都不做。
 //! 需要 Windows SDK 的 rc.exe（资源编译器）；找不到就只警告，不让编译失败。
 fn main() {
+    // icon.ico 一变就重跑嵌图标（0.8.11）：不写这行的话 Cargo 只按默认
+    // 规则判断重跑，换了图标 exe 里可能还嵌着旧的。
+    println!("cargo:rerun-if-changed=assets/icon.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }

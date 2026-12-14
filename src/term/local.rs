@@ -6,26 +6,96 @@
 //!
 //! Thread layout (mirrors the Telegram bridge):
 //! * reader thread — blocks reading the PTY master, forwards chunks as
-//!   `TermEvent::Output`; on EOF it waits for the child and reports
-//!   `TermEvent::Exited` with the exit code. It drops its master `Arc`
-//!   clone right after cloning the reader, so it never keeps the
-//!   `MasterPty` alive while blocked in `read()` (on Windows ConPTY the
-//!   pseudoconsole must close for that read to end — see `spawn`).
-//! * writer thread — receives `input` bytes and writes them into the PTY;
-//!   likewise drops its master `Arc` clone after taking the writer.
+//!   `TermEvent::Output`; on EOF/error it waits for the child and
+//!   reports `TermEvent::Exited` with the exit code. It deliberately
+//!   does NOT close the pseudoconsole: on Windows `ClosePseudoConsole`
+//!   blocks until conhost exits, and conhost blocks until its output
+//!   pipe is drained — a reader that stops draining to close the
+//!   pseudoconsole deadlocks against conhost (the 0.8.11 hang). The
+//!   teardown closure owns the close and runs it while the reader is
+//!   still draining.
+//! * writer thread — receives `input` bytes and writes them into the PTY.
 //! * control thread — receives `SessionControl`: `Resize` resizes the PTY,
-//!   `Close` kills the child and breaks, dropping the last master `Arc`
-//!   so the `MasterPty` (and the Windows pseudoconsole) closes and the
-//!   reader reports `Exited`.
+//!   `Close` kills the child and breaks (the teardown closure that
+//!   always follows a `Close` performs the pseudoconsole close).
+//!
+//! Teardown is deterministic, synchronous and fully bounded. The
+//! `MasterPty` lives in a takeable slot
+//! (`Arc<Mutex<Option<...>>>`); the teardown closure takes it out
+//! exactly once and drops it, which on Windows runs
+//! `ClosePseudoConsole`, the only thing that terminates conhost
+//! (killing cmd.exe alone does not close the ConPTY output pipe —
+//! conhost holds its write end). The teardown closure runs when the
+//! [`SessionHandle`] is dropped (tab close, manager drop, app quit,
+//! test end all funnel through it): it kills the child, then
+//! triggers the session's closer thread to close the pseudoconsole
+//! **first** — while the reader is still draining the output pipe
+//! and the input pipe is still open — and waits a short bound for
+//! the close to report done. If it does not (Windows: conhost
+//! sometimes never completes its shutdown), teardown terminates
+//! this session's conhost process directly (pinned at spawn, see
+//! `conhost_win`), which EOFs the reader's pipe and lets the
+//! blocked close return. Teardown then confirms conhost is gone,
+//! joins the reader (which EOFs once conhost exits, reaps the
+//! child and reports `Exited`), and only then ends the writer
+//! (closing the input pipe) and the control thread. Every wait
+//! is time-bounded, so teardown completes before the drop
+//! returns and can never hang, yet conhost is terminated and the
+//! child reaped before return, so no cleanup races process exit.
+//!
+//! The close-first ordering mirrors portable-pty's own drop
+//! semantics: its `Inner { con, readable, writable }` drops `con`
+//! (`ClosePseudoConsole`) before the pipe handles, i.e. the
+//! pseudoconsole is closed while the pipes are live and the output
+//! is being drained. HapCD takes the writer out of the master, so
+//! it must preserve that order manually — the teardown closure
+//! holds an input-sender clone until after the close so the writer
+//! thread keeps the input pipe open during it. History: before
+//! 0.8.11 teardown was asynchronous and process exit orphaned
+//! spinning conhost processes; 0.8.11 made it synchronous but left
+//! `ClosePseudoConsole` and the control-thread join unbounded,
+//! which deadlocked on Windows; 0.8.12 bounded every wait but
+//! joined the writer/control threads (closing the input pipe)
+//! before the close, and 0.8.13 only widened the bounds — on
+//! Windows the reader then never finished: with the input pipe
+//! already closed, conhost does not complete its shutdown when
+//! `ClosePseudoConsole` is called, the output pipe never EOFs,
+//! and the reader stays blocked in `read()` until the bounds
+//! fire. 0.8.14 restores the close ordering that worked (the
+//! 0.8.9 explicit close: kill, then `ClosePseudoConsole`
+//! immediately, reader draining, input open) and keeps the bounds
+//! purely as backstops. 0.8.14 still failed on Windows
+//! (`close_completed=false`: `ClosePseudoConsole` did not
+//! complete within 20s even close-first), proving the close
+//! itself cannot be relied on to make conhost exit there. 0.8.15
+//! therefore keeps the close-first ordering as the fast path but
+//! adds a decisive fallback: if the close has not completed
+//! within 3s, teardown terminates this session's conhost process
+//! directly (identified and pinned at spawn — see `conhost_win`),
+//! which closes the output pipe's write end, EOFs the reader,
+//! and lets the blocked `ClosePseudoConsole` return. Teardown
+//! returns only after conhost is confirmed gone and the reader
+//! joined, so no ordering of conhost's internal shutdown can
+//! leave a spinning orphan behind.
 
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
-use crate::term::session::{SessionControl, SessionHandle, TermEvent};
+use crate::term::session::{SessionControl, SessionHandle, TeardownReport, TermEvent};
+
+/// The takeable `MasterPty` slot shared by the session's threads and
+/// its teardown closure. Holding the slot `Arc` does not keep the
+/// pseudoconsole alive — only the `MasterPty` inside the `Option`
+/// does — so any thread may hold the slot without blocking teardown,
+/// and `Option::take` guarantees the pseudoconsole is closed exactly
+/// once no matter which exit path fires first.
+type MasterSlot = Arc<Mutex<Option<Box<dyn MasterPty>>>>;
 
 /// Local shell session backed by a PTY.
 pub struct LocalSession;
@@ -38,7 +108,21 @@ impl LocalSession {
     /// `TERM=xterm-256color`, so prompts and colors work as in a real
     /// terminal. Spawn failures are returned as `io::Error` (Chinese
     /// message); later runtime failures arrive as `TermEvent::Error`.
+    ///
+    /// Dropping the returned handle tears the session down
+    /// synchronously (see the module docs); there is no separate
+    /// close call to remember.
     pub fn spawn(cols: u32, rows: u32) -> std::io::Result<SessionHandle> {
+        // Windows: serialize pseudoconsole creation and snapshot
+        // this process's conhost children before/after, so
+        // teardown can force-terminate this session's conhost if
+        // ClosePseudoConsole never completes (see conhost_win).
+        // The lock is held only across openpty + identification
+        // below, then dropped explicitly.
+        #[cfg(windows)]
+        let conhost_spawn_guard = crate::term::conhost_win::lock_spawn();
+        #[cfg(windows)]
+        let conhosts_before = crate::term::conhost_win::snapshot_our_conhosts();
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -48,6 +132,18 @@ impl LocalSession {
                 pixel_height: 0,
             })
             .map_err(|e| io_error(format!("无法创建伪终端：{e}")))?;
+
+        // Windows: identify + pin this session's conhost now —
+        // it exists as soon as openpty returns — so every error
+        // path below can terminate it instead of dropping the
+        // MasterPty into an unbounded ClosePseudoConsole with
+        // no reader draining (the 0.8.11 deadlock shape). `None`
+        // (identification not confident) leaves teardown with
+        // the bounded close alone.
+        #[cfg(windows)]
+        let conhost = crate::term::conhost_win::identify_new_conhost(&conhosts_before);
+        #[cfg(windows)]
+        drop(conhost_spawn_guard);
 
         let mut cmd = CommandBuilder::new(shell_program());
         #[cfg(unix)]
@@ -61,55 +157,84 @@ impl LocalSession {
             cmd.cwd(cwd);
         }
 
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .map_err(|e| io_error(format!("无法启动 shell（{}）：{e}", shell_program())))?;
-        // The slave end is no longer needed in this process.
+        let mut child = match pair.slave.spawn_command(cmd) {
+            Ok(child) => child,
+            Err(e) => {
+                // No reader exists yet to drain the output pipe,
+                // so dropping the MasterPty into ClosePseudoConsole
+                // could block forever on a stalled conhost.
+                // Terminate conhost first; the pair drop at return
+                // then completes its close immediately.
+                #[cfg(windows)]
+                if let Some(conhost) = &conhost {
+                    conhost.terminate();
+                    let _ = conhost.wait_exited(Duration::from_secs(5));
+                }
+                return Err(io_error(format!(
+                    "无法启动 shell（{}）：{e}",
+                    shell_program()
+                )));
+            }
+        };
+        // The slave end is no longer needed in this process. Dropping it
+        // also releases the slave's share of the pseudoconsole, leaving
+        // the master slot below as its sole owner.
         drop(pair.slave);
 
-        // `MasterPty` is `Send` but not `Sync`, so the shared handle goes
-        // behind a Mutex; each thread locks only to take its own handle
-        // (reader / writer) or to resize. The reader and writer threads
-        // drop their `Arc` clone right after that setup, leaving the
-        // control thread as the only holder for the session's lifetime:
-        // when it breaks on Close, the last `Arc` drops, the `MasterPty`
-        // drops with it, and on Windows that runs `ClosePseudoConsole`,
-        // which is what gives the reader its EOF (killing cmd.exe alone
-        // does not close the ConPTY output pipe — conhost holds its write
-        // end). On Unix the same drop is harmless: EOF still comes from
-        // the killed child closing the slave side.
-        let master = Arc::new(Mutex::new(pair.master));
         let mut killer = child.clone_killer();
+
+        // Clone the reader and take the writer synchronously, before
+        // the MasterPty goes into the takeable slot: teardown may take
+        // the MasterPty at any moment once the handle exists, and the
+        // worker threads must already hold their I/O handles by then
+        // (cloning them inside the threads races teardown taking the
+        // MasterPty first, which would strand the reader with no
+        // reader and no Exited to report).
+        let reader_io = match pair.master.try_clone_reader() {
+            Ok(reader) => reader,
+            Err(e) => {
+                let _ = killer.kill();
+                // Terminate conhost first so the MasterPty drop at
+                // return cannot block in ClosePseudoConsole.
+                #[cfg(windows)]
+                if let Some(conhost) = &conhost {
+                    conhost.terminate();
+                    let _ = conhost.wait_exited(Duration::from_secs(5));
+                }
+                let _ = child.wait();
+                return Err(io_error(format!("无法读取终端输出：{e}")));
+            }
+        };
+        let writer_io = match pair.master.take_writer() {
+            Ok(writer) => writer,
+            Err(e) => {
+                let _ = killer.kill();
+                #[cfg(windows)]
+                if let Some(conhost) = &conhost {
+                    conhost.terminate();
+                    let _ = conhost.wait_exited(Duration::from_secs(5));
+                }
+                let _ = child.wait();
+                return Err(io_error(format!("无法写入终端输入：{e}")));
+            }
+        };
+
+        let master: MasterSlot = Arc::new(Mutex::new(Some(pair.master)));
 
         let (event_tx, events) = mpsc::channel::<TermEvent>();
         let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
         let (control_tx, control_rx) = mpsc::channel::<SessionControl>();
 
         // ---- reader thread: PTY -> Output events, then Exited ----
-        {
-            let master = Arc::clone(&master);
+        // Owns the child: it reaps it (wait) before reporting Exited,
+        // so whoever joins this thread knows the child is gone.
+        let reader = {
             let event_tx = event_tx.clone();
             let mut killer = killer.clone_killer();
+            let mut reader = reader_io;
             std::thread::spawn(move || {
-                let mut reader = match master.lock().unwrap().try_clone_reader() {
-                    Ok(reader) => reader,
-                    Err(e) => {
-                        let _ = event_tx.send(TermEvent::Error(format!(
-                            "无法读取终端输出：{e}"
-                        )));
-                        let _ = killer.kill();
-                        return;
-                    }
-                };
-                // Release the master handle: this thread only needs the
-                // cloned reader. Keeping the Arc would keep the MasterPty
-                // (and on Windows the pseudoconsole) alive for as long as
-                // this thread blocks in read() — and that read only ends
-                // once the pseudoconsole closes. Deadlock; see the Arc
-                // note at `master` above.
-                drop(master);
                 let mut buf = [0u8; 8192];
+                let mut read_error: Option<std::io::Error> = None;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break, // EOF: child closed the PTY
@@ -119,16 +244,51 @@ impl LocalSession {
                             }
                         }
                         Err(e) => {
-                            let _ = event_tx.send(TermEvent::Error(format!(
-                                "读取终端输出失败：{e}"
-                            )));
-                            let _ = killer.kill();
+                            read_error = Some(e);
                             break;
                         }
                     }
                 }
-                // Child should be exiting now (EOF / error / killed); wait
-                // for its exit code and report it.
+                if let Some(e) = read_error {
+                    let _ = event_tx.send(TermEvent::Error(format!(
+                        "读取终端输出失败：{e}"
+                    )));
+                    let _ = killer.kill();
+                }
+                // Do NOT close the pseudoconsole here. On Windows
+                // ClosePseudoConsole blocks until conhost exits, and
+                // conhost blocks until its output pipe is drained;
+                // this thread is the drainer, so closing from here
+                // deadlocks (the 0.8.11 hang). The teardown closure
+                // owns the close and triggers it first — while this
+                // thread is still in the read loop above draining
+                // and the input pipe is still open — so conhost can
+                // flush its final output to this reader and exit.
+                // EOF (Ok(0), which is also how a broken pipe
+                // surfaces) means conhost closed its output write
+                // end: shell exit takes conhost with it, and on the
+                // teardown path the completed close does. A genuine
+                // read error means the pipe itself is broken, so
+                // conhost cannot be blocked writing to it either.
+                // Either way the child is exiting now (EOF / error /
+                // killed); wait for its exit code and report it.
+                // This wait cannot stall the close: it is only
+                // reached after the read loop ended, i.e. after the
+                // pipe EOFed (conhost gone) or broke, and the child
+                // was killed (TerminateProcess cannot be ignored),
+                // so WaitForSingleObject returns promptly. What
+                // gates this thread's finish is the read loop
+                // EOFing, which teardown guarantees one way or the
+                // other: ClosePseudoConsole runs while this thread
+                // drains and normally conhost flushes and exits;
+                // if the close does not complete promptly, teardown
+                // terminates conhost directly, closing the pipe's
+                // write end so this read completes as EOF.
+                // Reaping here (rather than in teardown) keeps
+                // Exited(code) semantics: the code comes from the
+                // same wait that proves the child is gone, and
+                // whoever joins this thread knows both conhost and
+                // child are finished.
                 match child.wait() {
                     Ok(status) => {
                         let code = if status.signal().is_some() {
@@ -143,67 +303,371 @@ impl LocalSession {
                             .send(TermEvent::Error(format!("等待 shell 退出失败：{e}")));
                     }
                 }
-            });
-        }
+            })
+        };
 
         // ---- writer thread: input bytes -> PTY ----
-        {
-            let master = Arc::clone(&master);
+        // Holds the PTY input handle. Teardown keeps this thread
+        // (and therefore the input pipe) alive across the
+        // pseudoconsole close via an input sender clone, and only
+        // lets it end afterwards: conhost's shutdown via
+        // ClosePseudoConsole does not complete if the input pipe
+        // was closed first (the 0.8.12/0.8.13 Windows failure).
+        let writer = {
+            let mut writer = writer_io;
             std::thread::spawn(move || {
-                let mut writer = match master.lock().unwrap().take_writer() {
-                    Ok(writer) => writer,
-                    Err(_) => return,
-                };
-                // Release the master handle: this thread only needs the
-                // taken writer. Keeping the Arc would keep the MasterPty
-                // alive past session close (see the Arc note at `master`
-                // above).
-                drop(master);
                 while let Ok(bytes) = input_rx.recv() {
                     if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
                         break;
                     }
                 }
-                // input channel closed (GUI dropped the handle): dropping the
-                // writer sends EOF to the shell.
-            });
-        }
+                // input channel closed (teardown dropped its
+                // keepalive sender after the pseudoconsole close):
+                // dropping the writer closes the input pipe.
+            })
+        };
 
         // ---- control thread: resize / close ----
-        {
+        // On Close it only kills the child and breaks. It must not
+        // close the pseudoconsole itself: ClosePseudoConsole can
+        // block until conhost exits, and teardown joins this thread
+        // (bounded) — a blocked close here was half of the 0.8.11
+        // hang. Every Close sender (TermSessions::close / close_all)
+        // drops the handle immediately afterwards, so the teardown
+        // closure always follows and performs the bounded close.
+        // It never runs the joining teardown itself (a thread cannot
+        // join itself).
+        let control_thread = {
             let master = Arc::clone(&master);
+            let mut killer = killer.clone_killer();
             std::thread::spawn(move || {
                 while let Ok(control) = control_rx.recv() {
                     match control {
                         SessionControl::Resize { cols, rows } => {
-                            let _ = master.lock().unwrap().resize(PtySize {
-                                rows: rows.max(1) as u16,
-                                cols: cols.max(1) as u16,
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
+                            // try_lock: resize is best-effort. Teardown
+                            // triggers the pseudoconsole close before
+                            // joining this thread (close-first
+                            // ordering), so a resize can race the
+                            // closer taking the MasterPty out of the
+                            // slot. The slot lock serializes the two:
+                            // either this resize holds it briefly
+                            // (the closer's take waits for the fast
+                            // ResizePseudoConsole), or the take
+                            // already happened and the slot is None.
+                            // try_lock additionally skips a contended
+                            // resize instead of queueing behind the
+                            // close, so a resize can never delay it.
+                            let guard = match master.try_lock() {
+                                Ok(guard) => guard,
+                                Err(std::sync::TryLockError::Poisoned(e)) => {
+                                    e.into_inner()
+                                }
+                                Err(std::sync::TryLockError::WouldBlock) => continue,
+                            };
+                            if let Some(master_pty) = guard.as_ref() {
+                                let _ = master_pty.resize(PtySize {
+                                    rows: rows.max(1) as u16,
+                                    cols: cols.max(1) as u16,
+                                    pixel_width: 0,
+                                    pixel_height: 0,
+                                });
+                            }
                         }
                         SessionControl::Close => {
-                            // Kill the child, then break: dropping this
-                            // thread's master Arc (the last one — reader
-                            // and writer released theirs at setup) drops
-                            // the MasterPty, which on Windows closes the
-                            // pseudoconsole and gives the reader its EOF;
-                            // on Unix the killed child's slave closing
-                            // does the same. Either way the reader then
-                            // reports Exited. Dropping the writer is
-                            // handled by the GUI dropping `input`
-                            // afterwards.
                             let _ = killer.kill();
                             break;
                         }
                     }
                 }
-            });
-        }
+            })
+        };
 
-        Ok(SessionHandle { events, input: input_tx, control: control_tx })
+        // ---- closer thread: performs the pseudoconsole close ----
+        // Created now, while thread creation demonstrably works (the
+        // three workers above just spawned), so teardown never has
+        // to spawn a thread — and never needs an unbounded fallback
+        // close — at close time. It waits for the teardown trigger,
+        // then takes+drops the MasterPty (ClosePseudoConsole on
+        // Windows) while the reader keeps draining and the input
+        // pipe is still open (teardown holds an input sender clone
+        // until after the close — see the teardown closure), marks
+        // the close completed in the teardown report, and reports
+        // done. A disconnected trigger channel (teardown closure
+        // dropped without running — not reachable through
+        // SessionHandle::drop, which always runs it) also triggers
+        // the close, fail-safe.
+        let report = Arc::new(TeardownReport::default());
+        #[cfg(windows)]
+        if conhost.is_some() {
+            report.mark_conhost_tracked();
+        }
+        let (close_trigger_tx, close_trigger_rx) = mpsc::channel::<()>();
+        let (close_done_tx, close_done_rx) = mpsc::channel::<()>();
+        let closer = {
+            let closer_master = Arc::clone(&master);
+            let closer_report = Arc::clone(&report);
+            match std::thread::Builder::new().spawn(move || {
+                let _ = close_trigger_rx.recv();
+                close_pseudoconsole(&closer_master);
+                closer_report.mark_close_completed();
+                let _ = close_done_tx.send(());
+            }) {
+                Ok(closer) => closer,
+                Err(e) => {
+                    // Spawn-time failure: no session is returned, so
+                    // clean up directly. Terminate conhost first
+                    // (Windows) so the pseudoconsole close below
+                    // cannot block; the reader then EOFs, reaps
+                    // the killed child and exits, and the
+                    // writer/control threads end when the channel
+                    // senders drop with this return.
+                    let _ = killer.kill();
+                    #[cfg(windows)]
+                    if let Some(conhost) = &conhost {
+                        conhost.terminate();
+                        let _ = conhost.wait_exited(Duration::from_secs(5));
+                    }
+                    close_pseudoconsole(&master);
+                    return Err(io_error(format!("无法创建终端收尾线程：{e}")));
+                }
+            }
+        };
+
+        // ---- synchronous teardown, run once by SessionHandle::drop ----
+        // The handle's Drop drops its input/control senders first;
+        // the closure additionally holds an input sender clone
+        // (`input_keepalive`) so the writer thread stays in its
+        // recv loop — keeping the PTY input pipe open — until after
+        // the pseudoconsole close has completed (see ordering
+        // below). The control thread needs no keepalive: it exits
+        // when its sender drops or on Close, and nothing in the
+        // close depends on it (the slot lock + try_lock serialize
+        // resize vs the closer's take).
+        //
+        // Ordering (0.8.15 — close first, force conhost exit if
+        // the close stalls, every wait bounded):
+        //   1. kill the child;
+        //   2. trigger the closer thread and wait 3s for
+        //      ClosePseudoConsole to complete, while the reader
+        //      thread keeps draining the output pipe and the input
+        //      pipe is still open (fast path — normally completes
+        //      in milliseconds);
+        //   3. Windows fallback: if the close has not completed,
+        //      terminate this session's conhost (pinned at spawn)
+        //      and wait for it to exit; conhost death closes the
+        //      output pipe's write end, EOFing the reader, and
+        //      lets the blocked ClosePseudoConsole return. Then
+        //      wait for the close to report done (17s more; on
+        //      non-Windows this is just the remainder of the
+        //      original 20s close bound);
+        //   4. confirm conhost is gone (wait on its pinned handle;
+        //      terminate if it somehow survived a completed
+        //      close) and record it in the teardown report;
+        //   5. join the reader (bounded 20s): the completed close
+        //      EOFs its pipe (Windows) / the killed shell closed
+        //      the slave (Unix), it reaps the child and reports
+        //      Exited;
+        //   6. drop the input keepalive and join the writer
+        //      (bounded 5s): its PTY input handle drops, closing
+        //      the input pipe now that the close is done;
+        //   7. join the control thread (bounded 5s) and the closer
+        //      thread (bounded 5s).
+        //
+        // Why the fallback: ClosePseudoConsole blocks until
+        // conhost exits, and conhost exits by flushing its
+        // remaining output to the draining reader and shutting
+        // down. That shutdown only completes with the
+        // pseudoconsole's pipes still live — portable-pty's own
+        // `Inner` drop order (con → readable → writable) closes
+        // the pseudoconsole before the pipe handles for the same
+        // reason — so the close still runs first, reader
+        // draining, input open (0.8.14). But 0.8.14 proved that
+        // even in that ordering ClosePseudoConsole does not
+        // complete on the user's Windows 10 (close_completed=
+        // false after 20s, conhost alive, reader stuck in
+        // read()). Whatever conhost is blocked on internally,
+        // terminating its process is decisive: the kernel closes
+        // its pipe ends, the reader's pending ReadFile completes
+        // as a broken pipe (EOF), the reader reaps the killed
+        // child and finishes, and ClosePseudoConsole returns
+        // because conhost is gone. The fallback therefore turns
+        // "conhost may never exit" into "conhost is gone within
+        // ~3s + process-exit latency", and step 4 makes "no
+        // orphan" a checked fact rather than an assumption. If
+        // spawn could not confidently identify the conhost (no
+        // pinned handle), step 3 degrades to the pre-0.8.15
+        // bounded close and the report shows it.
+        //
+        // Synchronicity is real, not "probably done": teardown
+        // returns only after conhost is confirmed gone and the
+        // reader joined (child reaped, Exited sent, its event
+        // sender dropped). The bounds are backstops so a
+        // pathological block cannot hang the caller (the 0.8.11
+        // failure); if one fires, the teardown report records
+        // which stage did not complete and whether the fallback
+        // fired. In the normal path every step completes in
+        // milliseconds-to-seconds and conhost is terminated +
+        // the child reaped before the drop returns.
+        let teardown = {
+            let mut reader = Some(reader);
+            let mut writer = Some(writer);
+            let mut control_thread = Some(control_thread);
+            let mut closer = Some(closer);
+            let input_keepalive = input_tx.clone();
+            let teardown_report = Arc::clone(&report);
+            #[cfg(windows)]
+            let conhost = conhost;
+            Box::new(move || {
+                let _ = killer.kill();
+                let _ = close_trigger_tx.send(());
+                // Fast path: the pseudoconsole close normally
+                // completes in milliseconds with the reader
+                // draining and the input pipe open.
+                let mut close_done =
+                    close_done_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+                if !close_done {
+                    // The close stalled. On Windows, force conhost
+                    // exit: terminating it closes the output
+                    // pipe's write end (EOF for the reader) and
+                    // unblocks ClosePseudoConsole. Terminating
+                    // while the closer thread is inside
+                    // ClosePseudoConsole is safe — the HPCON stays
+                    // valid in this process, and the call returns
+                    // once conhost is gone, exactly as if conhost
+                    // had exited on its own.
+                    #[cfg(windows)]
+                    if let Some(conhost) = &conhost {
+                        teardown_report.mark_conhost_terminated();
+                        conhost.terminate();
+                        let _ = conhost.wait_exited(Duration::from_secs(5));
+                    }
+                    close_done =
+                        close_done_rx.recv_timeout(Duration::from_secs(17)).is_ok();
+                }
+                // Confirm conhost is gone before joining the
+                // reader, so "no orphan" is checked, not assumed.
+                // After a completed close this returns instantly
+                // (ClosePseudoConsole waits for conhost exit); the
+                // terminate branch covers a conhost that somehow
+                // survived. Without a pinned handle, a completed
+                // close is the proof conhost exited.
+                #[cfg(windows)]
+                {
+                    let exited = match &conhost {
+                        Some(conhost) => {
+                            conhost.wait_exited(Duration::from_secs(2)) || {
+                                teardown_report.mark_conhost_terminated();
+                                conhost.terminate();
+                                conhost.wait_exited(Duration::from_secs(5))
+                            }
+                        }
+                        None => close_done,
+                    };
+                    if exited {
+                        teardown_report.mark_conhost_exited();
+                    }
+                }
+                #[cfg(not(windows))]
+                if close_done {
+                    teardown_report.mark_conhost_exited();
+                }
+                if let Some(reader) = reader.take() {
+                    if join_bounded(reader, Duration::from_secs(20)) {
+                        teardown_report.mark_reader_joined();
+                    }
+                }
+                drop(input_keepalive);
+                if let Some(writer) = writer.take() {
+                    join_bounded(writer, Duration::from_secs(5));
+                }
+                if let Some(control_thread) = control_thread.take() {
+                    join_bounded(control_thread, Duration::from_secs(5));
+                }
+                if let Some(closer) = closer.take() {
+                    join_bounded(closer, Duration::from_secs(5));
+                }
+            }) as Box<dyn FnOnce() + Send>
+        };
+
+        Ok(SessionHandle::with_teardown(events, input_tx, control_tx, teardown, report))
     }
+}
+
+/// Close the pseudoconsole: take the `MasterPty` out of the slot
+/// (exactly once — later calls are no-ops) and drop it. On Windows
+/// the drop runs `ClosePseudoConsole`, terminating conhost and EOFing
+/// the reader's pipe; on Unix it closes the master fd. The slot lock
+/// is released before the drop, since `ClosePseudoConsole` may block
+/// while conhost exits and no thread may hold the lock across it.
+///
+/// Sole caller in the session lifecycle: the session's closer
+/// thread (created at spawn). Teardown triggers it first — before
+/// joining any worker — so this runs while the reader thread
+/// keeps draining the output pipe and the input pipe is still
+/// open (the teardown closure holds an input sender clone until
+/// after the close), and teardown waits for it with a bounded
+/// timeout. The close itself may block until conhost exits, so it
+/// must never run on the reader (the drainer) or unboundedly on
+/// the teardown thread. (The one other call site is spawn-failure
+/// cleanup in `spawn`, where no session is returned and the
+/// just-spawned reader is draining concurrently.)
+fn close_pseudoconsole(master: &MasterSlot) {
+    let taken = lock_slot(master).take();
+    drop(taken);
+}
+
+/// Lock the master slot, tolerating poisoning. The slot only holds
+/// an `Option`, so proceeding after a poisoned lock (some thread
+/// panicked while holding it) is safe — and teardown must never
+/// skip closing the pseudoconsole because of an unrelated panic,
+/// since that is exactly how conhost gets orphaned.
+fn lock_slot(master: &MasterSlot) -> std::sync::MutexGuard<'_, Option<Box<dyn MasterPty>>> {
+    master.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Join a worker thread, giving up after `timeout`. Returns
+/// `true` when the thread finished within the bound, `false` when
+/// the join was abandoned (timeout, or the helper thread could not
+/// be spawned).
+///
+/// In every normal path the thread finishes quickly: the
+/// pseudoconsole close runs first (reader draining, input open)
+/// and teardown force-terminates conhost if the close stalls, so
+/// the reader EOFs and reaps; the writer/control channels are
+/// closed by the time they are joined. The timeouts are generous
+/// because a Windows ConPTY close can take seconds — conhost
+/// process teardown under load — and the reader only finishes
+/// once conhost has exited; a tight bound would abandon a
+/// merely-slow reader and let teardown return before the session
+/// is actually torn down. The bound remains a backstop for
+/// pathological cases — e.g. on Unix a detached process that
+/// still holds the PTY slave open (`setsid sleep …` with stdio
+/// left on the PTY) keeps the reader's `read()` from EOFing even
+/// after the shell died. Abandoning the join then leaks that one
+/// thread until its blocking call returns (it then reaps the
+/// shell and exits on its own); the pseudoconsole close has
+/// already been issued and the child killed, so nothing spins,
+/// and teardown — tab close or app quit — never hangs. The
+/// boolean lets teardown record in the teardown report whether
+/// the reader actually finished, so a backstop firing is
+/// diagnosable instead of silent.
+fn join_bounded(handle: JoinHandle<()>, timeout: Duration) -> bool {
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    // Builder::spawn rather than thread::spawn: if the OS refuses a
+    // new thread, abandon the join instead of panicking through
+    // teardown and skipping the remaining joins. Dropping the
+    // handle detaches the worker, which self-cleans once the PTY
+    // closes — the same outcome as the timeout path below.
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = handle.join();
+            let _ = done_tx.send(());
+        })
+        .is_err()
+    {
+        return false;
+    }
+    done_rx.recv_timeout(timeout).is_ok()
 }
 
 #[cfg(target_os = "macos")]
