@@ -15,6 +15,7 @@ use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use iced::Size;
+use std::sync::{Arc, Mutex};
 
 /// Font size (px) used by the terminal canvas and by the cell-size math.
 /// Single source of truth: the GUI and the renderer must use this value.
@@ -53,12 +54,33 @@ const PALETTE_16: [[u8; 3]; 16] = [
     [0xff, 0xff, 0xff],
 ];
 
-/// No-op event sink: `Term::new` needs an `EventListener`; title changes,
-/// bells and clipboard requests are ignored for now.
-struct NullListener;
+/// Event sink for the alacritty `Term`.
+///
+/// `Event::PtyWrite` payloads are the terminal's replies to queries in
+/// the output stream (DSR cursor position `ESC[6n` → `ESC[row;colR`,
+/// device attributes, mode reports, …). A real terminal writes them
+/// back to the PTY input; discarding them breaks query/response
+/// protocols — on Windows, conhost (created with
+/// `PSEUDOCONSOLE_INHERIT_CURSOR`) waits for the DSR cursor reply at
+/// startup while holding a lock the close path needs, so a terminal
+/// that never replies makes `ClosePseudoConsole` wait forever. The
+/// replies are queued here in emission order; [`TermState::take_replies`]
+/// drains them for forwarding to the session input. All other events
+/// are ignored for now, as before — including the reply-shaped
+/// `ColorRequest` / `TextAreaSizeRequest` / `ClipboardLoad`, whose
+/// queries (OSC color, pixel size, OSC 52) stay unanswered; nothing
+/// in the close path depends on those.
+struct ReplyListener {
+    replies: Arc<Mutex<Vec<Vec<u8>>>>,
+}
 
-impl EventListener for NullListener {
-    fn send_event(&self, _event: Event) {}
+impl EventListener for ReplyListener {
+    fn send_event(&self, event: Event) {
+        if let Event::PtyWrite(text) = event {
+            let mut queue = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+            queue.push(text.into_bytes());
+        }
+    }
 }
 
 /// One renderable cell of the visible grid, with colors already resolved to
@@ -93,8 +115,12 @@ pub struct CursorInfo {
 
 /// VT parser + grid + redraw version counter.
 pub struct TermState {
-    term: Term<NullListener>,
+    term: Term<ReplyListener>,
     parser: Processor,
+    /// PtyWrite replies queued by the listener during `feed`, drained
+    /// by [`TermState::take_replies`] for forwarding to the session
+    /// input. Shared with the listener inside `term`.
+    replies: Arc<Mutex<Vec<Vec<u8>>>>,
     version: u64,
     cols: u16,
     rows: u16,
@@ -106,9 +132,15 @@ impl TermState {
         let cols = cols.max(1);
         let rows = rows.max(1);
         let size = TermSize::new(cols as usize, rows as usize);
+        let replies = Arc::new(Mutex::new(Vec::new()));
         Self {
-            term: Term::new(Config::default(), &size, NullListener),
+            term: Term::new(
+                Config::default(),
+                &size,
+                ReplyListener { replies: replies.clone() },
+            ),
             parser: Processor::new(),
+            replies,
             version: 0,
             cols,
             rows,
@@ -122,6 +154,18 @@ impl TermState {
         }
         self.parser.advance(&mut self.term, bytes);
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// Drain the terminal replies (`Event::PtyWrite` payloads) queued
+    /// by the feeds since the last drain, in emission order. The
+    /// caller forwards each payload verbatim to the session input —
+    /// the same path keystrokes take — promptly after feeding, so a
+    /// query in the output stream (e.g. conhost's startup DSR) is
+    /// answered before anything waits on it. Replies are input to
+    /// the PTY, never re-fed as output.
+    pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
+        let mut queue = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
     }
 
     /// Resize the grid to `cols` x `rows` cells.
@@ -435,5 +479,51 @@ mod tests {
         assert!(term.cursor().is_none());
         term.scroll_to_bottom();
         assert!(!term.is_scrolled_back());
+    }
+
+    #[test]
+    fn dsr_cursor_query_produces_position_reply() {
+        let mut term = TermState::new(20, 5);
+        // Fresh terminal: cursor at row 1, col 1 (1-based in the reply).
+        term.feed(b"\x1b[6n");
+        assert_eq!(term.take_replies(), vec![b"\x1b[1;1R".to_vec()]);
+        // Drained: a second take yields nothing.
+        assert!(term.take_replies().is_empty());
+        // After printing two chars the cursor sits at column 3.
+        term.feed(b"ab\x1b[6n");
+        assert_eq!(term.take_replies(), vec![b"\x1b[1;3R".to_vec()]);
+    }
+
+    #[test]
+    fn device_status_and_attributes_replies() {
+        let mut term = TermState::new(20, 5);
+        // DSR 5 (device status) -> "terminal OK".
+        term.feed(b"\x1b[5n");
+        assert_eq!(term.take_replies(), vec![b"\x1b[0n".to_vec()]);
+        // Primary DA -> VT102 with advanced video option (alacritty's
+        // fixed reply).
+        term.feed(b"\x1b[c");
+        assert_eq!(term.take_replies(), vec![b"\x1b[?6c".to_vec()]);
+    }
+
+    #[test]
+    fn replies_keep_emission_order() {
+        let mut term = TermState::new(20, 5);
+        term.feed(b"\x1b[6n\x1b[c\x1b[5n");
+        assert_eq!(
+            term.take_replies(),
+            vec![
+                b"\x1b[1;1R".to_vec(),
+                b"\x1b[?6c".to_vec(),
+                b"\x1b[0n".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_text_produces_no_replies() {
+        let mut term = TermState::new(20, 5);
+        term.feed(b"hello\r\nworld");
+        assert!(term.take_replies().is_empty());
     }
 }

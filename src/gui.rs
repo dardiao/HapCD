@@ -3013,7 +3013,9 @@ impl App {
                 match ev {
                     TermEvent::Output(bytes) => {
                         item.got_output = true;
-                        session.term.feed(&bytes);
+                        // Feed + forward terminal replies (DSR/DA) to
+                        // the session input in the same drain pass.
+                        session.feed_output(&bytes);
                     }
                     TermEvent::Exited(code) => {
                         item.exited = Some(code);
@@ -6268,6 +6270,35 @@ mod tests {
 
         let _ = app2.update(Message::TermSessionClose(id));
         assert!(app2.term.sessions.is_empty());
+    }
+
+    #[test]
+    fn term_poll_events_forwards_terminal_replies_to_input() {
+        // 0.8.16：GUI 排空输出时必须把终端回复（DSR 光标位置等）
+        // 发回会话输入通道——conhost 启动时等这个回复，丢了它关
+        // 伪控制台就永远等不到 conhost 退出。这里用假会话注入一
+        // 个 DSR 查询输出，断言回复到达输入通道。
+        use std::sync::mpsc;
+        let mut app = App::new();
+        let (event_tx, events) = mpsc::channel::<TermEvent>();
+        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (control, _control_rx) =
+            mpsc::channel::<crate::term::session::SessionControl>();
+        app.term.sessions.add_ssh(
+            "test".to_string(),
+            TermState::new(20, 5),
+            crate::term::session::SessionHandle::new(events, input, control),
+        );
+        event_tx
+            .send(TermEvent::Output(b"\x1b[6n".to_vec()))
+            .unwrap();
+        app.term_poll_events();
+        assert_eq!(
+            input_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            b"\x1b[1;1R".to_vec()
+        );
     }
 
     #[test]

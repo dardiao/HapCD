@@ -74,6 +74,51 @@ pub struct TermSession {
     pub status: SessionStatus,
 }
 
+impl TermSession {
+    /// Feed one chunk of session output into the VT grid and forward
+    /// any terminal replies it triggered (DSR / DA / mode reports)
+    /// straight back to the session input — the same channel
+    /// keystrokes take, for local PTY and SSH alike. The GUI calls
+    /// this for every drained `TermEvent::Output`, so a query in the
+    /// output stream is answered within the same drain pass. Sends
+    /// to a session whose worker already ended fail silently.
+    pub fn feed_output(&mut self, bytes: &[u8]) {
+        self.term.feed(bytes);
+        for reply in self.term.take_replies() {
+            let _ = self.handle.input.send(reply);
+        }
+    }
+
+    /// Drain every pending output event and feed it (forwarding any
+    /// terminal replies), discarding `Exited` / `Error` events.
+    /// Called on the close paths before teardown starts: output the
+    /// GUI has not polled yet — e.g. conhost's startup DSR when the
+    /// tab is closed within one Tick of spawning, or while another
+    /// page is showing — still gets its reply out while the writer
+    /// is alive, so the pseudoconsole close can complete on the
+    /// fast path. Discarding lifecycle events is safe here: the
+    /// session is being removed, and the GUI close path refreshes
+    /// status and cleans up extras itself (a ×-closed session's
+    /// `Exited` is never polled either way).
+    pub fn drain_pending_output(&mut self) {
+        while let Ok(ev) = self.handle.events.try_recv() {
+            if let TermEvent::Output(bytes) = ev {
+                self.feed_output(&bytes);
+            }
+        }
+    }
+}
+
+impl Drop for TermSession {
+    /// Last-chance reply drain for drop paths that never go through
+    /// `close` / `close_all` (window close, app teardown): answer
+    /// any pending output queries before the handle drops and
+    /// synchronous teardown begins.
+    fn drop(&mut self) {
+        self.drain_pending_output();
+    }
+}
+
 /// The ordered list of terminal sessions plus the selected one.
 ///
 /// `next_local` numbers local tabs (`本地终端 1`, `本地终端 2`, …) and
@@ -170,7 +215,11 @@ impl TermSessions {
         let Some(pos) = self.sessions.iter().position(|s| s.id == id) else {
             return false;
         };
-        let session = &self.sessions[pos];
+        let session = &mut self.sessions[pos];
+        // Answer any not-yet-polled output queries (e.g. conhost's
+        // startup DSR) before the close starts, so teardown's
+        // pseudoconsole close can complete on the fast path.
+        session.drain_pending_output();
         // Best effort: the worker may already have exited and dropped its
         // control receiver; dropping the handle below finishes the job.
         let _ = session.handle.control.send(SessionControl::Close);
@@ -197,7 +246,9 @@ impl TermSessions {
     /// restart path), where `Drop` would otherwise never run and
     /// Windows conhost processes would be orphaned.
     pub fn close_all(&mut self) {
-        for session in &self.sessions {
+        for session in &mut self.sessions {
+            // Same pre-close reply drain as `close`.
+            session.drain_pending_output();
             let _ = session.handle.control.send(SessionControl::Close);
         }
         self.sessions.clear();
@@ -258,6 +309,95 @@ mod tests {
         let (input, _input_rx) = mpsc::channel::<Vec<u8>>();
         let (control, _control_rx) = mpsc::channel::<SessionControl>();
         SessionHandle::new(events, input, control)
+    }
+
+    #[test]
+    fn feed_output_forwards_terminal_replies_to_session_input() {
+        // Dummy handle whose input receiver we keep: whatever
+        // `feed_output` forwards lands there, exactly as the PTY
+        // writer / SSH channel would receive it.
+        let (_event_tx, events) = mpsc::channel::<TermEvent>();
+        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (control, _control_rx) = mpsc::channel::<SessionControl>();
+        let mut session = TermSession {
+            id: 1,
+            name: "test".to_string(),
+            kind: TermSessionKind::Local,
+            term: TermState::new(20, 5),
+            handle: SessionHandle::new(events, input, control),
+            status: SessionStatus::Running,
+        };
+
+        // conhost's startup DSR cursor query must be answered on the
+        // input path, verbatim.
+        session.feed_output(b"\x1b[6n");
+        assert_eq!(
+            input_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"\x1b[1;1R".to_vec()
+        );
+
+        // Plain output forwards nothing.
+        session.feed_output(b"hello");
+        assert!(input_rx.try_recv().is_err());
+
+        // Multiple queries in one chunk forward in order; the cursor
+        // has advanced past "hello", so the position report says 1;6.
+        session.feed_output(b"\x1b[c\x1b[6n");
+        assert_eq!(
+            input_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"\x1b[?6c".to_vec()
+        );
+        assert_eq!(
+            input_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"\x1b[1;6R".to_vec()
+        );
+    }
+
+    #[test]
+    fn close_drains_pending_output_and_replies_before_teardown() {
+        // Output sitting un-polled in the events channel (tab closed
+        // within one Tick of spawning) must still be answered when
+        // the session closes, not dropped with the session.
+        let (event_tx, events) = mpsc::channel::<TermEvent>();
+        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (control, _control_rx) = mpsc::channel::<SessionControl>();
+        let mut sessions = TermSessions::new();
+        let id = sessions.add_ssh(
+            "test".to_string(),
+            TermState::new(20, 5),
+            SessionHandle::new(events, input, control),
+        );
+        event_tx.send(TermEvent::Output(b"\x1b[6n".to_vec())).unwrap();
+
+        assert!(sessions.close(id));
+        assert_eq!(
+            input_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"\x1b[1;1R".to_vec()
+        );
+    }
+
+    #[test]
+    fn dropping_session_drains_pending_output_and_replies() {
+        // Window-close / app-teardown path: no close() call, the
+        // session just drops. Pending queries are still answered
+        // before the handle (and its teardown) drops.
+        let (event_tx, events) = mpsc::channel::<TermEvent>();
+        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+        let (control, _control_rx) = mpsc::channel::<SessionControl>();
+        let session = TermSession {
+            id: 1,
+            name: "test".to_string(),
+            kind: TermSessionKind::Local,
+            term: TermState::new(20, 5),
+            handle: SessionHandle::new(events, input, control),
+            status: SessionStatus::Running,
+        };
+        event_tx.send(TermEvent::Output(b"\x1b[6n".to_vec())).unwrap();
+        drop(session);
+        assert_eq!(
+            input_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            b"\x1b[1;1R".to_vec()
+        );
     }
 
     #[test]
