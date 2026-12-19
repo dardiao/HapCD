@@ -13,7 +13,7 @@
 //! 第二阶段：Telegram 页接真实 grammers 引擎（登录、群/频道、视频列表、
 //! 下载队列全是真的）；扩展页还留“迁移中”占位。
 
-use crate::icons::{exec_logo, Icon, icon, icon_colored};
+use crate::icons::{disc_logo, Icon, icon, icon_colored};
 use crate::progress::{fmt_speed, human_size};
 use crate::tasks::{eta_text, fmt_eta_secs, task_display_name, GuiTask, TaskStore};
 use crate::telegram::{TelegramBridge, TgDialog, TgQueueItem, TgVideo};
@@ -47,7 +47,10 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// 主题色 8 个（照 Gopeed，egui 版 THEME_COLORS 原样搬）：名字 + 亮色版 + 暗色版。
-const THEME_COLORS: [(&str, (u8, u8, u8), (u8, u8, u8)); 8] = [
+const THEME_COLORS: [(&str, (u8, u8, u8), (u8, u8, u8)); 9] = [
+    // 0.9.0：默认强调色换成设计稿的青蓝（原绿退居普通选项语义不变，
+    // 已保存的 theme_color=0 直接落到新默认色）。
+    ("青蓝", (0x08, 0x91, 0xB2), (0x22, 0xD3, 0xEE)),
     ("绿", (0x79, 0xC4, 0x76), (0xA7, 0xF5, 0xA2)),
     ("红", (0xE5, 0x48, 0x4D), (0xFF, 0x8A, 0x8E)),
     ("玫红", (0xE9, 0x3D, 0x82), (0xFF, 0x8A, 0xB7)),
@@ -65,7 +68,16 @@ const EXT_BROWSERS: [&str; 4] = ["Chrome", "Edge", "Chromium", "Firefox"];
 /// 不变化——可收起的只有终端页的主机边栏。`sidebar()` 的宽度和
 /// `term_area_size` 里算画布尺寸用的必须是同一个数，否则格子数和
 /// 画布实际像素对不上、终端文字会被右边界切掉（0.3.0 的 bug）。
-const MAIN_SIDEBAR_W: f32 = 60.0;
+const MAIN_SIDEBAR_W: f32 = 52.0;
+/// 0.9.0 新 UI：每工具侧栏宽（下载/活动/Telegram 用；终端与文件工具
+/// 用各自内嵌侧栏，不占这个）。
+const TOOL_SIDEBAR_W: f32 = 232.0;
+/// 0.9.0 新 UI：底部状态栏高。
+const STATUS_BAR_H: f32 = 27.0;
+/// 0.9.0 新 UI：底部活动面板展开高。
+const PANEL_H: f32 = 208.0;
+/// 0.9.0 新 UI：右侧检查器宽。
+const INSPECTOR_W: f32 = 280.0;
 /// 终端页左侧主机边栏的固定宽度。`term_host_sidebar` 的宽度和
 /// `term_area_size` 里算画布尺寸用的必须是同一个数，否则格子数和
 /// 画布实际像素对不上、终端文字会被右边界切掉（0.3.0 的 bug）。
@@ -73,7 +85,7 @@ const MAIN_SIDEBAR_W: f32 = 60.0;
 const TERM_HOST_SIDEBAR_W: f32 = 220.0;
 /// 窗口级标题栏的固定高度（0.8.0：36px 全宽一行，横跨 dock + 内容区；
 /// 终端页的会话标签栏搬进这里；`term_area_size` 高度公式用它扣顶）。
-const TITLE_BAR_H: f32 = 36.0;
+const TITLE_BAR_H: f32 = 42.0;
 /// 终端页底部状态行的固定高度（`term_area_size` 高度公式用它）。
 const TERM_STATUS_H: f32 = 18.0;
 
@@ -170,6 +182,33 @@ fn is_host_sidebar_toggle_shortcut(
     )
 }
 
+/// 0.9.0 外壳快捷键的物理键判定：物理键优先，物理键没认出来时用逻辑字符兜底
+///（与主机边栏 Cmd+B 同一套规矩）。返回命中的 Code（只认 K/J/I/N/1-4）。
+fn shell_shortcut_code(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+) -> Option<keyboard::key::Code> {
+    use keyboard::key::{Code, Physical};
+    if let Physical::Code(c) = physical_key {
+        return match c {
+            Code::KeyK | Code::KeyJ | Code::KeyI | Code::KeyN | Code::Digit1 | Code::Digit2
+            | Code::Digit3 | Code::Digit4 => Some(c),
+            _ => None,
+        };
+    }
+    match key.as_ref() {
+        keyboard::Key::Character("k") | keyboard::Key::Character("K") => Some(Code::KeyK),
+        keyboard::Key::Character("j") | keyboard::Key::Character("J") => Some(Code::KeyJ),
+        keyboard::Key::Character("i") | keyboard::Key::Character("I") => Some(Code::KeyI),
+        keyboard::Key::Character("n") | keyboard::Key::Character("N") => Some(Code::KeyN),
+        keyboard::Key::Character("1") => Some(Code::Digit1),
+        keyboard::Key::Character("2") => Some(Code::Digit2),
+        keyboard::Key::Character("3") => Some(Code::Digit3),
+        keyboard::Key::Character("4") => Some(Code::Digit4),
+        _ => None,
+    }
+}
+
 /// 收起按钮的 tooltip：按当前状态换文案；快捷键名按平台写
 ///（macOS 是 ⌘B，其它平台是 Ctrl+B）。
 fn host_sidebar_toggle_tooltip(collapsed: bool) -> String {
@@ -206,8 +245,8 @@ fn tooltip_style(_theme: &Theme) -> container::Style {
 
 /// 0.8.7：dock（左侧边栏）底色去除，继承主窗口底色。不要 rounded_box——
 /// 它会画 background.weak 的底色块（浅色下就是那块浅灰方框，和主窗口
-/// 割裂开）；透明容器不画底，dock 区域直接透出窗口底色。logo 自身的黑
-/// 底（exec_logo）和当前页按钮的蓝底不受影响，它们是各自画的。
+/// 割裂开）；透明容器不画底，dock 区域直接透出窗口底色。logo 自身的
+/// 海军蓝底（disc_logo）和当前页按钮的蓝底不受影响，它们是各自画的。
 fn sidebar_style(_theme: &Theme) -> container::Style {
     container::transparent(_theme)
 }
@@ -358,6 +397,8 @@ enum Page {
     Telegram,
     Extensions,
     Terminal,
+    /// 0.9.0：统一活动（下载/TG/SFTP 传输总览）。
+    Activity,
 }
 
 impl Page {
@@ -375,6 +416,7 @@ impl Page {
             Self::Telegram => Icon::Telegram,
             Self::Extensions => Icon::Extension,
             Self::Terminal => Icon::Terminal,
+            Self::Activity => Icon::Activity,
         }
     }
 }
@@ -836,15 +878,258 @@ struct App {
     last_clipboard: String,  // 上次看到的剪贴板内容（变了才处理）
     last_clip_check: Instant, // 上次查剪贴板的时间（1 秒查一次）
     clipboard_pending: bool, // 正在等一次剪贴板读的结果（没回来前不重复发）
-    detail_task: Option<usize>, // 详情弹窗里的任务 id
+    detail_task: Option<usize>, // 详情弹窗里的任务 id（0.9.0 起改作检查器当前任务）
     batch_mode: bool,        // 批量选择模式（行首出现复选框）
     selected: HashSet<usize>, // 批量选择的任务 id
     cat_filter: Option<String>, // 分类筛选（已完成页“全部”/下载记录页“所有资源”共用）
+    // ---- 0.9.0 新 UI 外壳状态 ----
+    show_inspector: bool,     // 右侧检查器开关（⌘I）
+    show_panel: bool,         // 底部活动面板开关（⌘J）
+    panel_tab: PanelTab,      // 底部面板当前页签
+    palette_open: bool,       // ⌘K 命令面板
+    palette_query: String,    // 命令面板输入
+    dl_filter: DlFilter,      // 下载侧栏状态筛选
+    dl_source: DlSource,      // 下载侧栏来源筛选
+    task_speed_hist: HashMap<usize, std::collections::VecDeque<f64>>, // 每任务速度历史（火花线）
+    total_speed_hist: std::collections::VecDeque<f64>, // 总速度历史（状态栏火花线）
+}
+
+/// 0.9.0 下载侧栏状态筛选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DlFilter {
+    #[default]
+    All,
+    Active,
+    Queued,
+    Done,
+    Error,
+    Trash,
+}
+
+/// 0.9.0 下载侧栏来源筛选。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DlSource {
+    #[default]
+    All,
+    Http,
+    Yt,
+    Tg,
+}
+
+/// 0.9.0 底部活动面板页签。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PanelTab {
+    #[default]
+    Activity,
+    Log,
+}
+
+/// 0.9.0 活动轨工具。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Downloads,
+    Terminal,
+    Files,
+    Activity,
+}
+
+struct PaletteItem {
+    label: String,
+    hint: String,
+    action: PaletteAction,
+}
+
+enum PaletteAction {
+    NewDownload,
+    GoPage(Page),
+    GoFiles,
+    PauseAll,
+    ResumeAll,
+    Settings,
+    Download(String),
+    Ssh(String),
+    Sftp(String),
+    Tg(String),
+}
+
+/// 下载侧栏状态筛选是否命中任务。
+fn dl_filter_matches(f: DlFilter, t: &GuiTask) -> bool {
+    match f {
+        DlFilter::All => !t.deleted,
+        DlFilter::Active => !t.deleted && t.status == "下载中",
+        DlFilter::Queued => !t.deleted && (t.status == "排队" || t.status == "已暂停"),
+        DlFilter::Done => !t.deleted && t.status == "完成",
+        DlFilter::Error => !t.deleted && t.status == "失败",
+        DlFilter::Trash => t.deleted,
+    }
+}
+
+/// 来源筛选是否命中任务（TG 来源走 Telegram 页，不进 HTTP 表）。
+fn dl_source_matches(s: DlSource, t: &GuiTask) -> bool {
+    match s {
+        DlSource::All => true,
+        DlSource::Http => !t.yt_page,
+        DlSource::Yt => t.yt_page,
+        DlSource::Tg => false,
+    }
+}
+
+/// 导航按钮样式：选中 = 强底色 + 强调字；未选 = 透明。比 button::primary 的整块强调色更克制。
+fn nav_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme: &Theme, status: button::Status| {
+        let p = theme.palette();
+        let ext = theme.extended_palette();
+        let bg = if active {
+            ext.background.strong.color
+        } else {
+            match status {
+                button::Status::Hovered | button::Status::Pressed => ext.background.weak.color,
+                _ => iced::Color::TRANSPARENT,
+            }
+        };
+        button::Style {
+            background: Some(iced::Background::Color(bg)),
+            text_color: if active { p.primary } else { p.text },
+            border: iced::Border {
+                radius: 8.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// 次级按钮样式：弱底色 + 边框 + 主文字（行内操作/工具栏用）。
+fn ghost_style(theme: &Theme, status: button::Status) -> button::Style {
+    let p = theme.palette();
+    let ext = theme.extended_palette();
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => ext.background.strong.color,
+        _ => ext.background.weak.color,
+    };
+    button::Style {
+        background: Some(iced::Background::Color(bg)),
+        text_color: p.text,
+        border: iced::Border {
+            radius: 6.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// 紧凑大小对："1.88 / 5.00 GB"（同单位合并）。
+fn compact_size_pair(done: u64, total: u64) -> String {
+    let t = human_size(total);
+    let d = human_size(done);
+    let t_unit = t.rsplit(' ').next().unwrap_or("");
+    let d_unit = d.rsplit(' ').next().unwrap_or("");
+    if t_unit == d_unit && !t_unit.is_empty() {
+        let d_num = d.rsplit_once(' ').map(|(n, _)| n).unwrap_or(&d);
+        format!("{d_num} / {t}")
+    } else {
+        format!("{d} / {t}")
+    }
+}
+
+/// 分段条：按线程数画段格，已完成段数按总进度近似（引擎不报逐段进度）。
+fn segment_strip(t: &GuiTask, pct: f32) -> Element<'static, Message> {
+    let segs = t.threads.clamp(1, 32);
+    let filled = (pct * segs as f32).round() as usize;
+    let mut r = row![].spacing(2);
+    for i in 0..segs {
+        let on = i < filled;
+        r = r.push(
+            container(text(""))
+                .width(Length::FillPortion(1))
+                .height(5)
+                .style(move |theme: &Theme| {
+                    let p = theme.palette();
+                    container::Style {
+                        background: Some(iced::Background::Color(if on {
+                            p.primary
+                        } else {
+                            theme.extended_palette().background.strong.color
+                        })),
+                        border: iced::Border {
+                            radius: 2.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                }),
+        );
+    }
+    r.into()
+}
+
+/// 速度火花线（canvas 折线）。
+fn sparkline(hist: Vec<f64>, height: f32) -> Element<'static, Message> {
+    iced::widget::Canvas::new(SparkProgram { hist })
+        .width(Fill)
+        .height(Length::Fixed(height))
+        .into()
+}
+
+struct SparkProgram {
+    hist: Vec<f64>,
+}
+
+impl iced::widget::canvas::Program<Message> for SparkProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &iced::Renderer,
+        theme: &Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas::{Frame, Path, Stroke};
+        let mut frame = Frame::new(renderer, bounds.size());
+        if self.hist.len() >= 2 {
+            let max = self.hist.iter().copied().fold(1.0f64, f64::max);
+            let w = bounds.width;
+            let h = bounds.height;
+            let step = w / (self.hist.len() - 1) as f32;
+            let path = Path::new(|b| {
+                for (i, v) in self.hist.iter().enumerate() {
+                    let x = i as f32 * step;
+                    let y = h - (*v / max) as f32 * (h - 2.0) - 1.0;
+                    if i == 0 {
+                        b.move_to(iced::Point::new(x, y));
+                    } else {
+                        b.line_to(iced::Point::new(x, y));
+                    }
+                }
+            });
+            frame.stroke(
+                &path,
+                Stroke::default()
+                    .with_width(1.6)
+                    .with_color(theme.palette().primary),
+            );
+        }
+        vec![frame.into_geometry()]
+    }
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
+    // ---- 0.9.0 新 UI 外壳 ----
+    ShellToggleInspector,
+    ShellTogglePanel,
+    PanelTabSet(PanelTab),
+    PaletteOpen,
+    PaletteClose,
+    PaletteInput(String),
+    PaletteSubmit,
+    PalettePick(usize),
+    DlFilterSet(DlFilter),
+    DlSourceSet(DlSource),
+    SelectTask(usize),
     Nav(Page),
     Tab(MainTab),
     Search(String),
@@ -1042,6 +1327,15 @@ impl App {
             batch_mode: false,
             selected: HashSet::new(),
             cat_filter: None,
+            show_inspector: true,
+            show_panel: true,
+            panel_tab: PanelTab::Activity,
+            palette_open: false,
+            palette_query: String::new(),
+            dl_filter: DlFilter::All,
+            dl_source: DlSource::All,
+            task_speed_hist: HashMap::new(),
+            total_speed_hist: std::collections::VecDeque::new(),
         };
         // 主机边栏收起状态从设置恢复（0.6.0，settings.json 里
         // term_host_sidebar_collapsed；老文件没有该字段时默认展开）。
@@ -1080,15 +1374,32 @@ impl App {
     }
 
     fn theme(&self) -> Theme {
-        // 主题色（settings.json 里 theme_color，默认 0 绿）只换 primary，
-        // 背景/文字沿用内置明/暗那套，保证深浅两套都协调。
+        // 0.9.0「深海工作台」令牌：深色 = 深海军蓝画布 + 青蓝强调；
+        // 浅色 = 冷白派生。theme_color 设置继续决定 primary（强调色）。
         let dark = self.is_dark();
-        let base = if dark { Theme::Dark } else { Theme::Light };
-        let mut palette = base.palette();
         let (name, light, dark_c) =
             THEME_COLORS[self.store.auth.theme_color.min(THEME_COLORS.len() - 1)];
         let (r, g, b) = if dark { dark_c } else { light };
-        palette.primary = iced::Color::from_rgb8(r, g, b);
+        let primary = iced::Color::from_rgb8(r, g, b);
+        let palette = if dark {
+            iced::theme::Palette {
+                background: iced::Color::from_rgb8(0x0B, 0x0F, 0x1A),
+                primary,
+                success: iced::Color::from_rgb8(0x34, 0xD3, 0x99),
+                warning: iced::Color::from_rgb8(0xFB, 0xBF, 0x24),
+                danger: iced::Color::from_rgb8(0xF8, 0x71, 0x71),
+                text: iced::Color::from_rgb8(0xED, 0xF2, 0xFB),
+            }
+        } else {
+            iced::theme::Palette {
+                background: iced::Color::from_rgb8(0xF4, 0xF7, 0xFC),
+                primary,
+                success: iced::Color::from_rgb8(0x05, 0x96, 0x69),
+                warning: iced::Color::from_rgb8(0xD9, 0x77, 0x06),
+                danger: iced::Color::from_rgb8(0xDC, 0x26, 0x26),
+                text: iced::Color::from_rgb8(0x0E, 0x17, 0x2B),
+            }
+        };
         Theme::custom(format!("HapCD-{name}"), palette)
     }
 
@@ -1203,6 +1514,23 @@ impl App {
                         std::process::exit(0);
                     }
                 }
+                // 0.9.0：速度历史采样（任务行与状态栏火花线；300ms 一点，留 24 点）。
+                {
+                    let tasks = self.store.tasks.lock().unwrap();
+                    let mut total = 0f64;
+                    for t in tasks.iter() {
+                        total += t.speed_bps;
+                        let hist = self.task_speed_hist.entry(t.id).or_default();
+                        hist.push_back(t.speed_bps);
+                        while hist.len() > 24 {
+                            hist.pop_front();
+                        }
+                    }
+                    self.total_speed_hist.push_back(total);
+                    while self.total_speed_hist.len() > 24 {
+                        self.total_speed_hist.pop_front();
+                    }
+                }
                 // 剪贴板监听：开着时每秒读一次剪贴板（iced 自带 clipboard::read，
                 // 不用再加 arboard；上一次读还没回来时不重复发）。
                 if self.store.auth.clipboard_watch
@@ -1213,6 +1541,62 @@ impl App {
                     self.clipboard_pending = true;
                     return iced::clipboard::read().map(Message::ClipboardText);
                 }
+                Task::none()
+            }
+            Message::ShellToggleInspector => {
+                self.show_inspector = !self.show_inspector;
+                self.term_apply_size();
+                Task::none()
+            }
+            Message::ShellTogglePanel => {
+                self.show_panel = !self.show_panel;
+                self.term_apply_size();
+                Task::none()
+            }
+            Message::PanelTabSet(tab) => {
+                self.panel_tab = tab;
+                self.show_panel = true;
+                self.term_apply_size();
+                Task::none()
+            }
+            Message::PaletteOpen => {
+                self.palette_open = true;
+                self.palette_query.clear();
+                iced::widget::operation::focus(iced::widget::Id::new("palette-input"))
+            }
+            Message::PaletteClose => {
+                self.palette_open = false;
+                Task::none()
+            }
+            Message::PaletteInput(q) => {
+                self.palette_query = q;
+                Task::none()
+            }
+            Message::PaletteSubmit => {
+                self.palette_run_first();
+                Task::none()
+            }
+            Message::PalettePick(i) => {
+                self.palette_run(i);
+                Task::none()
+            }
+            Message::DlFilterSet(f) => {
+                self.dl_filter = f;
+                Task::none()
+            }
+            Message::DlSourceSet(s) => {
+                self.dl_source = s;
+                if s == DlSource::Tg {
+                    self.page = Page::Telegram;
+                    self.tg_ensure_bridge();
+                } else if self.page == Page::Telegram {
+                    self.page = Page::Tasks;
+                }
+                Task::none()
+            }
+            Message::SelectTask(id) => {
+                self.detail_task = Some(id);
+                self.show_inspector = true;
                 Task::none()
             }
             Message::Nav(page) => {
@@ -2088,10 +2472,75 @@ impl App {
                 let modal_open = self.show_create
                     || self.show_settings
                     || self.show_version_info
-                    || self.detail_task.is_some()
                     || self.term.prompt.is_some()
                     || self.term.show_new_host
                     || self.term.sftp.question.is_some();
+                // 0.9.0 外壳快捷键：命令面板开着时 Esc 先关它（面板输入框
+                // 有焦点时字符键被输入框吃掉，Esc 会漏到这里）。
+                if self.palette_open {
+                    if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                        self.palette_open = false;
+                    }
+                    return Task::none();
+                }
+                // ⌘K/⌘J/⌘I/⌘1-4/⌘N：阻塞弹窗（SSH 提问/SFTP 提问）开着时不响应。
+                let blocking = self.term.prompt.is_some() || self.term.sftp.question.is_some();
+                if !blocking && modifiers.command() && !modifiers.alt() {
+                    use keyboard::key::Code;
+                    let code = shell_shortcut_code(&key, physical_key);
+                    match code {
+                        Some(Code::KeyK) => {
+                            self.palette_open = true;
+                            self.palette_query.clear();
+                            return iced::widget::operation::focus(
+                                iced::widget::Id::new("palette-input"),
+                            );
+                        }
+                        Some(Code::KeyJ) => {
+                            self.show_panel = !self.show_panel;
+                            self.term_apply_size();
+                            return Task::none();
+                        }
+                        Some(Code::KeyI) => {
+                            self.show_inspector = !self.show_inspector;
+                            self.term_apply_size();
+                            return Task::none();
+                        }
+                        Some(Code::KeyN) => {
+                            self.create_form = CreateForm::fresh(&self.store.auth);
+                            self.show_create = true;
+                            return Task::none();
+                        }
+                        Some(Code::Digit1) => {
+                            self.page = Page::Tasks;
+                            return Task::none();
+                        }
+                        Some(Code::Digit2) => {
+                            self.page = Page::Terminal;
+                            self.term.show_sftp = false;
+                            self.term_ensure_hosts();
+                            self.term_ensure_local();
+                            self.term_apply_size();
+                            return Task::none();
+                        }
+                        Some(Code::Digit3) => {
+                            self.page = Page::Terminal;
+                            self.term_ensure_hosts();
+                            self.term_ensure_local();
+                            if !self.term.show_sftp {
+                                self.term.show_sftp = true;
+                                self.sftp_maybe_open();
+                            }
+                            self.term_apply_size();
+                            return Task::none();
+                        }
+                        Some(Code::Digit4) => {
+                            self.page = Page::Activity;
+                            return Task::none();
+                        }
+                        _ => {}
+                    }
+                }
                 if self.page == Page::Terminal
                     && !modal_open
                     && is_host_sidebar_toggle_shortcut(&key, modifiers, physical_key)
@@ -2251,23 +2700,25 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        // 0.8.0：窗口级标题栏行（36px 全宽，横跨 dock + 内容区，
-        // 在 sidebar 上方；红绿灯在窗口左上角，标题栏必须横跨整个
-        // 窗口宽度）+ 下面原来的 row![sidebar, main]。终端页的标签栏
-        // 不再在 terminal_page() 里另起一行，搬进了标题栏。
-        let base = column![
+        // 0.9.0「深海工作台」外壳：标题栏 + 活动轨/工具侧栏/工作区 + 状态栏。
+        let base: Element<'_, Message> = column![
             self.title_bar_row(),
-            row![self.sidebar(), self.main()].height(Fill),
+            row![self.rail(), self.tool_sidebar(), self.workspace()]
+                .height(Fill)
+                .spacing(0),
+            self.status_bar(),
         ]
         .spacing(0)
         .height(Fill)
         .into();
         // SSH 提问弹窗排最前面：它盖在任何别的弹窗之上，答完才能继续。
-        // SFTP 传输提问（目标已存在等）其次：传输在等回答，界面先让它答。
+        // SFTP 传输提问其次。命令面板排在阻塞弹窗之下、普通弹窗之上。
         if self.term.prompt.is_some() {
             modal(base, self.term_prompt_dialog(), Message::TermPromptCancel)
         } else if self.term.sftp.question.is_some() {
             modal(base, self.sftp_question_dialog(), Message::SftpAnswerCancel)
+        } else if self.palette_open {
+            modal(base, self.palette_dialog(), Message::PaletteClose)
         } else if self.term.show_new_host {
             modal(base, self.term_new_host_dialog(), Message::TermNewHostCancel)
         } else if self.show_version_info {
@@ -2276,99 +2727,868 @@ impl App {
             modal(base, self.create_dialog(), Message::HideCreate)
         } else if self.show_settings {
             modal(base, self.settings_dialog(), Message::HideSettings)
-        } else if let Some(id) = self.detail_task {
-            modal(base, self.detail_dialog(id), Message::HideDetail)
         } else {
             base
         }
     }
 
-    /// 左侧 60px 图标轨（0.6.0，固定不收起，Navop dock 栏式）：
-    /// 顶部 exec 标志（0.7.1，用户指定：黑底 + 绿 `>` + 绿下箭头）；
-    /// 导航是图标按钮，悬停出名字，当前页高亮；底部只有一个图标按钮：
-    /// 主题切换（太阳/月亮/跟随系统三态循环）。设置（齿轮）0.8.5
-    /// 搬到下载页，不再放轨里（设置本来就是针对下载的）。速度仪表
-    /// 0.6.2 已拿掉，总速度改在下载页底部状态行用文字显示。
-    /// 0.7.1：轨里的图标放成一列竖列、垂直居中（exec 标志 + 4 个导航
-    /// 图标 + 主题按钮是一组），不再是原来那种“上面一坨、
-    /// 下面两个、中间一大片空”的排布。
-    /// 可收起的只有终端页的主机边栏，这条轨永远在那儿、不变化。
-    fn sidebar(&self) -> Element<'_, Message> {
-        // 0.7.2：exec 标志置顶（用户要求 logo 置顶），固定在 dock 最顶部，
-        // 上边距约 10px（外层 padding 8 + 这里补 2）；不放在下面的居中列里。
-        // 画法：40px，接近黑的圆角方块底（源图实测 #1A191E）+ 亮青 `>` + 亮绿下箭头，无文字。
-        let logo = container(exec_logo(40.0))
-            .width(Fill)
-            .align_x(iced::alignment::Horizontal::Center)
-            .padding(2.0);
-        // 下面 5 个图标一列竖列。Button 会把内容放左上角，所以每个图标
-        // 先包进一个满宽 + 水平居中的 container，图标才能在按钮里居中；
-        // 再让整列占满 dock 内容区宽度，图标列就水平居中了。
-        // （0.7.1 的问题：按钮左对齐，图标贴着 dock 左边，右边空约 20px。）
-        let mut icons = column![].spacing(8).width(Fill);
-        for (page, label) in Page::ALL {
-            let active = *page == self.page;
-            let btn = button(
-                container(icon(page.icon(), 20.0))
+    /// 当前工具（活动轨四项）：下载（含 Telegram/扩展）/ 终端 / 文件 / 活动。
+    fn tool(&self) -> Tool {
+        match self.page {
+            Page::Tasks | Page::Telegram | Page::Extensions => Tool::Downloads,
+            Page::Terminal => {
+                if self.term.show_sftp {
+                    Tool::Files
+                } else {
+                    Tool::Terminal
+                }
+            }
+            Page::Activity => Tool::Activity,
+        }
+    }
+
+    /// 活动轨（52px）：logo + 四工具（带徽标）+ 设置/主题。
+    fn rail(&self) -> Element<'_, Message> {
+        let tasks = self.store.tasks.lock().unwrap();
+        let dl_active = tasks.iter().filter(|t| t.status == "下载中").count();
+        let dl_error = tasks
+            .iter()
+            .filter(|t| !t.deleted && t.status == "失败")
+            .count();
+        drop(tasks);
+        let tg_error = self
+            .tg
+            .queue
+            .iter()
+            .filter(|q| q.status.contains("失败"))
+            .count();
+        let ssh_n = self.term.sessions.sessions.len();
+        let tool = self.tool();
+        let rail_btn = |ic: Icon,
+                        label: &str,
+                        active: bool,
+                        badge: Option<(String, bool)>,
+                        msg: Message|
+         -> Element<'_, Message> {
+            let mut inner = column![
+                container(icon(ic, 20.0))
                     .width(Fill)
                     .align_x(iced::alignment::Horizontal::Center),
-            )
-            .width(Fill)
-            .padding([10, 0])
-            .on_press(Message::Nav(*page));
-            let btn = if active {
-                btn.style(button::primary)
-            } else {
-                btn.style(button::text)
-            };
-            // 悬停出名字（tooltip 在轨右侧弹出；0.8.1：白底黑字统一样式）。
-            let btn = tooltip(
-                btn,
-                text(*label).size(12),
-                tooltip::Position::Right,
-            )
-            .style(tooltip_style);
-            icons = icons.push(btn);
-        }
-        // 主题按钮：图标按当前 theme 字符串显示（light=太阳，dark=月亮，
-        // 其他=跟随系统），点一下按 light → dark → follow 循环。
+                text(label.to_string())
+                    .size(9)
+                    .align_x(iced::alignment::Horizontal::Center),
+            ]
+            .spacing(2)
+            .width(Fill);
+            if let Some((b, is_err)) = badge {
+                inner = inner.push(
+                    container(text(b).size(9))
+                        .width(Fill)
+                        .align_x(iced::alignment::Horizontal::Center)
+                        .style(move |theme: &Theme| {
+                            let p = theme.palette();
+                            container::Style {
+                                text_color: Some(if is_err { p.danger } else { p.primary }),
+                                ..Default::default()
+                            }
+                        }),
+                );
+            }
+            let btn = button(inner)
+                .width(Fill)
+                .padding([8, 0])
+                .on_press(msg);
+            let btn = btn.style(nav_style(active));
+            btn.into()
+        };
+        let dl_badge = if dl_error + tg_error > 0 {
+            Some((format!("{}", dl_error + tg_error), true))
+        } else if dl_active > 0 {
+            Some((format!("{dl_active}"), false))
+        } else {
+            None
+        };
         let (theme_icon, theme_tip) = match self.store.auth.theme.as_str() {
             "light" => (Icon::Sun, "浅色（点击切换到深色）"),
             "dark" => (Icon::Moon, "深色（点击切换到跟随系统）"),
             _ => (Icon::System, "跟随系统（点击切换到浅色）"),
         };
-        let theme_btn = tooltip(
-            button(
-                container(icon(theme_icon, 20.0))
-                    .width(Fill)
-                    .align_x(iced::alignment::Horizontal::Center),
-            )
-            .width(Fill)
-            .padding([10, 0])
-            .style(button::text)
-            .on_press(Message::ToggleTheme),
-            text(theme_tip).size(12),
-            tooltip::Position::Right,
-        )
-        .style(tooltip_style);
-        icons = icons.push(theme_btn);
-        // logo 在顶；5 个图标一列，垂直居中在 logo 下方的剩余空间里。
         container(
             column![
-                logo,
-                container(icons)
+                container(disc_logo(34.0))
                     .width(Fill)
-                    .height(Fill)
-                    .align_y(iced::alignment::Vertical::Center),
+                    .align_x(iced::alignment::Horizontal::Center)
+                    .padding([6, 0]),
+                rail_btn(
+                    Icon::Download,
+                    "下载",
+                    tool == Tool::Downloads,
+                    dl_badge,
+                    Message::Nav(Page::Tasks),
+                ),
+                rail_btn(
+                    Icon::Terminal,
+                    "终端",
+                    tool == Tool::Terminal,
+                    (ssh_n > 0).then(|| (format!("{ssh_n}"), false)),
+                    Message::Nav(Page::Terminal),
+                ),
+                rail_btn(
+                    Icon::FileTransfer,
+                    "文件",
+                    tool == Tool::Files,
+                    None,
+                    Message::TermSftpToggle,
+                ),
+                rail_btn(
+                    Icon::Activity,
+                    "活动",
+                    tool == Tool::Activity,
+                    None,
+                    Message::Nav(Page::Activity),
+                ),
+                space::vertical(),
+                tip_text(
+                    button(
+                        container(icon(Icon::Settings, 18.0))
+                            .width(Fill)
+                            .align_x(iced::alignment::Horizontal::Center),
+                    )
+                    .width(Fill)
+                    .padding([8, 0])
+                    .style(button::text)
+                    .on_press(Message::ShowSettings),
+                    "设置",
+                ),
+                tip_text(
+                    button(
+                        container(icon(theme_icon, 18.0))
+                            .width(Fill)
+                            .align_x(iced::alignment::Horizontal::Center),
+                    )
+                    .width(Fill)
+                    .padding([8, 0])
+                    .style(button::text)
+                    .on_press(Message::ToggleTheme),
+                    theme_tip,
+                ),
             ]
-            .spacing(8)
+            .spacing(4)
             .height(Fill),
         )
         .width(Length::Fixed(MAIN_SIDEBAR_W))
         .height(Fill)
-        .padding(8)
-        .style(sidebar_style)
+        .padding([6, 4])
+        .style(|theme: &Theme| {
+            let p = theme.palette();
+            container::Style {
+                background: Some(iced::Background::Color(p.background)),
+                border: iced::Border {
+                    color: theme.extended_palette().background.strong.color,
+                    width: 0.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            }
+        })
         .into()
+    }
+
+    /// 每工具侧栏：下载/活动/Telegram 用下载侧栏；终端与文件用内嵌侧栏（这里留空）。
+    fn tool_sidebar(&self) -> Element<'_, Message> {
+        match self.tool() {
+            Tool::Downloads | Tool::Activity => self.downloads_sidebar(),
+            Tool::Terminal | Tool::Files => container(text(""))
+                .width(Length::Fixed(0.0))
+                .height(Fill)
+                .into(),
+        }
+    }
+
+    fn downloads_sidebar(&self) -> Element<'_, Message> {
+        let (c_all, c_active, c_queued, c_done, c_error, c_trash, yt_n, http_n) = {
+            let tasks = self.store.tasks.lock().unwrap();
+            let c = |f: DlFilter| tasks.iter().filter(|t| dl_filter_matches(f, t)).count();
+            (
+                c(DlFilter::All),
+                c(DlFilter::Active),
+                c(DlFilter::Queued),
+                c(DlFilter::Done),
+                c(DlFilter::Error),
+                c(DlFilter::Trash),
+                tasks.iter().filter(|t| !t.deleted && t.yt_page).count(),
+                tasks.iter().filter(|t| !t.deleted && !t.yt_page).count(),
+            )
+        };
+        let tg_n = self.tg.queue.len();
+        let item = |label: &str, n: usize, active: bool, msg: Message| -> Element<'_, Message> {
+            let btn = button(
+                row![
+                    text(label.to_string()).size(12.5),
+                    space::horizontal(),
+                    text(format!("{n}")).size(11),
+                ]
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Fill)
+            .padding([5, 10])
+            .on_press(msg);
+            btn.style(nav_style(active)).into()
+        };
+        let section = |title: &str| -> Element<'_, Message> {
+            container(text(title.to_string()).size(10.5))
+                .padding([10, 10])
+                .into()
+        };
+        let on_tasks = self.page == Page::Tasks;
+        container(
+            column![
+                container(
+                    button(text("＋ 新建下载").size(13))
+                        .width(Fill)
+                        .padding([8, 10])
+                        .style(button::primary)
+                        .on_press(Message::ShowCreate),
+                )
+                .padding([12, 12]),
+                section("状态"),
+                item("全部任务", c_all, on_tasks && self.dl_filter == DlFilter::All, Message::DlFilterSet(DlFilter::All)),
+                item("进行中", c_active, on_tasks && self.dl_filter == DlFilter::Active, Message::DlFilterSet(DlFilter::Active)),
+                item("排队 / 暂停", c_queued, on_tasks && self.dl_filter == DlFilter::Queued, Message::DlFilterSet(DlFilter::Queued)),
+                item("已完成", c_done, on_tasks && self.dl_filter == DlFilter::Done, Message::DlFilterSet(DlFilter::Done)),
+                item("失败", c_error, on_tasks && self.dl_filter == DlFilter::Error, Message::DlFilterSet(DlFilter::Error)),
+                item("回收站", c_trash, on_tasks && self.dl_filter == DlFilter::Trash, Message::DlFilterSet(DlFilter::Trash)),
+                section("来源"),
+                item("全部来源", http_n + yt_n + tg_n, self.dl_source == DlSource::All, Message::DlSourceSet(DlSource::All)),
+                item("HTTP 直链", http_n, self.dl_source == DlSource::Http, Message::DlSourceSet(DlSource::Http)),
+                item("Telegram", tg_n, self.page == Page::Telegram, Message::DlSourceSet(DlSource::Tg)),
+                item("视频提取", yt_n, self.dl_source == DlSource::Yt, Message::DlSourceSet(DlSource::Yt)),
+                space::vertical(),
+                container(
+                    column![
+                        text(format!(
+                            "全局限速 {}",
+                            if self.store.auth.global_limit.parse::<f64>().unwrap_or(0.0) > 0.0 {
+                                fmt_speed(self.store.auth.global_limit.parse::<f64>().unwrap_or(0.0) * 1024.0)
+                            } else {
+                                "不限速".to_string()
+                            }
+                        ))
+                        .size(11.5),
+                        text("浏览器扩展：嗅探网页视频与链接").size(11),
+                        button(text("打开扩展页").size(11.5))
+                            .padding([4, 8])
+                            .style(button::text)
+                            .on_press(Message::Nav(Page::Extensions)),
+                    ]
+                    .spacing(4),
+                )
+                .padding([12, 12]),
+            ]
+            .spacing(2)
+            .height(Fill),
+        )
+        .width(Length::Fixed(TOOL_SIDEBAR_W))
+        .height(Fill)
+        .style(|theme: &Theme| {
+            let p = theme.palette();
+            container::Style {
+                background: Some(iced::Background::Color(theme.extended_palette().background.weak.color)),
+                ..Default::default()
+            }
+        })
+        .into()
+    }
+
+    /// 工作区：标签栏 + 工具栏 +（中心 + 检查器）+ 底部面板。
+    fn workspace(&self) -> Element<'_, Message> {
+        let tool = self.tool();
+        let mut col = column![].spacing(0).height(Fill);
+        // 终端/文件工具的会话标签在标题栏里，工作区不再重复标签栏。
+        if !matches!(tool, Tool::Terminal | Tool::Files) {
+            col = col.push(self.workspace_tabbar());
+            col = col.push(self.workspace_toolbar());
+        }
+        let mut center_row = row![self.main()].spacing(0).height(Fill);
+        // 检查器只在任务/活动页出现（TG 页的检查器在下一批做成 TG 专属）。
+        if self.show_inspector && matches!(self.page, Page::Tasks | Page::Activity) {
+            center_row = center_row.push(self.inspector());
+        }
+        col = col.push(center_row);
+        if self.show_panel {
+            col = col.push(self.bottom_panel());
+        }
+        container(col).width(Fill).height(Fill).into()
+    }
+
+    fn workspace_tabbar(&self) -> Element<'_, Message> {
+        let (label, sub) = match self.page {
+            Page::Tasks => ("全部任务", "下载"),
+            Page::Telegram => ("Telegram", "频道与视频"),
+            Page::Extensions => ("浏览器扩展", "嗅探"),
+            Page::Activity => ("统一队列", "活动"),
+            Page::Terminal => ("终端", ""),
+        };
+        container(
+            row![
+                container(text(format!("{label} · {sub}")).size(12))
+                    .padding([6, 12])
+                    .style(|theme: &Theme| {
+                        let p = theme.palette();
+                        container::Style {
+                            background: Some(iced::Background::Color(theme.extended_palette().background.weak.color)),
+                            border: iced::Border {
+                                radius: 6.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                space::horizontal(),
+                tip_text(
+                    button(text("⌘K 命令面板").size(11.5))
+                        .padding([4, 8])
+                        .style(button::text)
+                        .on_press(Message::PaletteOpen),
+                    "命令面板",
+                ),
+                tip_text(
+                    button(text(if self.show_inspector { "检查器 ✓" } else { "检查器" }).size(11.5))
+                        .padding([4, 8])
+                        .style(button::text)
+                        .on_press(Message::ShellToggleInspector),
+                    "右侧检查器（⌘I）",
+                ),
+                tip_text(
+                    button(text(if self.show_panel { "活动面板 ✓" } else { "活动面板" }).size(11.5))
+                        .padding([4, 8])
+                        .style(button::text)
+                        .on_press(Message::ShellTogglePanel),
+                    "底部活动面板（⌘J）",
+                ),
+            ]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .padding([4, 10])
+        .into()
+    }
+
+    fn workspace_toolbar(&self) -> Element<'_, Message> {
+        match self.page {
+            Page::Tasks => {
+                let sort_label = if self.sort_desc { "创建时间 ↓" } else { "创建时间 ↑" };
+                container(
+                    row![
+                        text_input("搜索任务…", &self.search)
+                            .on_input(Message::Search)
+                            .width(Length::Fixed(240.0))
+                            .padding(6),
+                        tip_text(button(text("全部暂停").size(12)).style(ghost_style).on_press(Message::PauseAll), "全部暂停"),
+                        tip_text(button(text("全部继续").size(12)).style(ghost_style).on_press(Message::ResumeAll), "全部继续"),
+                        tip_text(
+                            button(text(if self.batch_mode { "完成选择" } else { "批量选择" }).size(12))
+                                .style(ghost_style)
+                                .on_press(Message::ToggleBatchMode),
+                            "批量选择",
+                        ),
+                        space::horizontal(),
+                        tip_text(button(text(sort_label).size(12)).style(ghost_style).on_press(Message::ToggleSort), "按创建时间排序"),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .width(Fill)
+                .padding([4, 12])
+                .into()
+            }
+            Page::Activity => container(
+                row![
+                    text("统一传输队列：HTTP / Telegram / SFTP 同列").size(12),
+                    space::horizontal(),
+                    tip_text(button(text("全部暂停").size(12)).on_press(Message::PauseAll), "暂停 HTTP 任务"),
+                    tip_text(button(text("全部继续").size(12)).on_press(Message::ResumeAll), "继续 HTTP 任务"),
+                ]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .width(Fill)
+            .padding([4, 12])
+            .into(),
+            _ => container(text("")).width(Fill).into(),
+        }
+    }
+
+    /// 右侧检查器：当前选中任务的详情（原详情弹窗内容改常驻面板）。
+    fn inspector(&self) -> Element<'_, Message> {
+        let body: Element<'_, Message> = match self.detail_task {
+            Some(id) => {
+                let tasks = self.store.tasks.lock().unwrap();
+                match tasks.iter().find(|t| t.id == id) {
+                    Some(t) => self.inspector_task(t),
+                    None => text("任务已不存在。").size(12).into(),
+                }
+            }
+            None => column![
+                text("检查器").size(13),
+                text("在任务表里点一行，这里显示它的分段、速度曲线、来源与操作。")
+                    .size(11.5),
+            ]
+            .spacing(6)
+            .into(),
+        };
+        container(scrollable(body).height(Fill))
+            .width(Length::Fixed(INSPECTOR_W))
+            .height(Fill)
+            .padding(12)
+            .style(|theme: &Theme| {
+                let p = theme.palette();
+                container::Style {
+                    background: Some(iced::Background::Color(theme.extended_palette().background.weak.color)),
+                    ..Default::default()
+                }
+            })
+            .into()
+    }
+
+    fn inspector_task(&self, t: &GuiTask) -> Element<'_, Message> {
+        let pct = if t.total > 0 {
+            (t.downloaded as f32 / t.total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let hist: Vec<f64> = self
+            .task_speed_hist
+            .get(&t.id)
+            .map(|h| h.iter().copied().collect())
+            .unwrap_or_default();
+        let kv = |k: &str, v: String| -> Element<'_, Message> {
+            row![
+                text(k.to_string()).size(11),
+                space::horizontal(),
+                text(v).size(11.5),
+            ]
+            .spacing(8)
+            .into()
+        };
+        let mut actions = row![].spacing(6);
+        match t.status.as_str() {
+            "下载中" => {
+                actions = actions.push(button(text("暂停").size(11.5)).style(ghost_style).on_press(Message::PauseTask(t.id)));
+                actions = actions.push(button(text("取消").size(11.5)).style(ghost_style).on_press(Message::CancelTask(t.id)));
+            }
+            "已暂停" | "排队" => {
+                actions = actions.push(button(text("继续").size(11.5)).style(ghost_style).on_press(Message::ResumeTask(t.id)));
+            }
+            "失败" => {
+                actions = actions.push(button(text("重试").size(11.5)).style(ghost_style).on_press(Message::RetryTask(t.id)));
+            }
+            "完成" => {
+                actions = actions.push(button(text("打开文件夹").size(11.5)).style(ghost_style).on_press(Message::RevealFile(t.out.clone())));
+            }
+            _ => {}
+        }
+        if !t.deleted {
+            actions = actions.push(button(text("删除").size(11.5)).style(ghost_style).on_press(Message::DeleteTask(t.id)));
+        } else {
+            actions = actions.push(button(text("恢复").size(11.5)).style(ghost_style).on_press(Message::RestoreTask(t.id)));
+            actions = actions.push(button(text("彻底删除").size(11.5)).style(ghost_style).on_press(Message::PurgeTask(t.id)));
+        }
+        column![
+            text(truncate_name(&task_display_name(t))).size(13),
+            text(format!("{} · {}", t.status, eta_text(t))).size(11.5),
+            progress_bar(0.0..=1.0, pct).girth(Length::Fixed(6.0)),
+            segment_strip(t, pct),
+            sparkline(hist, 64.0),
+            kv("已下载", format!("{} / {}", human_size(t.downloaded), human_size(t.total))),
+            kv("当前速度", fmt_speed(t.speed_bps)),
+            kv("平均速度", fmt_speed(t.avg_bps)),
+            kv("分段线程", format!("{}", t.threads.max(1))),
+            kv("来源", if t.yt_page { "视频提取".to_string() } else { "HTTP 直链".to_string() }),
+            kv("保存位置", t.out.clone()),
+            kv("链接", truncate_name(&t.url)),
+            if !t.error.is_empty() {
+                text(format!("错误：{}", t.error)).size(11)
+            } else {
+                text("").size(11)
+            },
+            actions,
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    /// 底部活动面板：统一活动 / 日志 两页签。
+    fn bottom_panel(&self) -> Element<'_, Message> {
+        let tab_btn = |label: &str, tab: PanelTab| -> Element<'_, Message> {
+            let btn = button(text(label.to_string()).size(11.5))
+                .padding([4, 10])
+                .on_press(Message::PanelTabSet(tab));
+            if self.panel_tab == tab {
+                btn.style(button::primary).into()
+            } else {
+                btn.style(button::text).into()
+            }
+        };
+        let body: Element<'_, Message> = match self.panel_tab {
+            PanelTab::Activity => self.activity_rows(true),
+            PanelTab::Log => {
+                let log = self.store.log.lock().unwrap();
+                let mut col = column![].spacing(2);
+                for line in log.iter().rev().take(60) {
+                    col = col.push(text(line.clone()).size(11));
+                }
+                scrollable(col).height(Fill).into()
+            }
+        };
+        container(
+            column![
+                row![
+                    tab_btn("活动", PanelTab::Activity),
+                    tab_btn("日志", PanelTab::Log),
+                    space::horizontal(),
+                    tip_text(
+                        button(text("收起 ⌘J").size(11))
+                            .padding([4, 8])
+                            .style(button::text)
+                            .on_press(Message::ShellTogglePanel),
+                        "收起活动面板",
+                    ),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+                body,
+            ]
+            .spacing(4),
+        )
+        .width(Fill)
+        .height(Length::Fixed(PANEL_H))
+        .padding([6, 10])
+        .style(|theme: &Theme| {
+            let p = theme.palette();
+            container::Style {
+                background: Some(iced::Background::Color(theme.extended_palette().background.weak.color)),
+                ..Default::default()
+            }
+        })
+        .into()
+    }
+
+    /// 统一活动行：HTTP 任务 + TG 队列 + SFTP 进度同列（compact=面板用，false=活动页用）。
+    fn activity_rows(&self, compact: bool) -> Element<'_, Message> {
+        let tasks = self.store.tasks.lock().unwrap();
+        let mut col = column![].spacing(4);
+        let mut any = false;
+        for t in tasks.iter().filter(|t| !t.deleted && t.status != "完成") {
+            any = true;
+            let pct = if t.total > 0 {
+                (t.downloaded as f32 / t.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            col = col.push(
+                row![
+                    text("HTTP").size(10),
+                    text(truncate_name(&task_display_name(t))).size(12),
+                    container(progress_bar(0.0..=1.0, pct).girth(Length::Fixed(5.0))).width(Length::Fixed(140.0)),
+                    text(format!("{:.0}% · {}", pct * 100.0, fmt_speed(t.speed_bps))).size(11),
+                    text(t.status.clone()).size(11),
+                ]
+                .spacing(10)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+        }
+        drop(tasks);
+        for q in self.tg.queue.iter() {
+            any = true;
+            let pct = if q.total > 0 {
+                (q.downloaded as f32 / q.total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            col = col.push(
+                row![
+                    text("TG").size(10),
+                    text(truncate_name(&q.text)).size(12),
+                    container(progress_bar(0.0..=1.0, pct).girth(Length::Fixed(5.0))).width(Length::Fixed(140.0)),
+                    text(format!("{:.0}%", pct * 100.0)).size(11),
+                    text(q.status.clone()).size(11),
+                ]
+                .spacing(10)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+        }
+        if let Some(p) = &self.term.sftp.progress {
+            any = true;
+            let pct = p.fraction();
+            let shown = crate::term::sftp::remote_file_name(p.current_source())
+                .unwrap_or_else(|_| p.current_source().to_string());
+            col = col.push(
+                row![
+                    text("SFTP").size(10),
+                    text(truncate_name(&shown)).size(12),
+                    container(progress_bar(0.0..=1.0, pct).girth(Length::Fixed(5.0))).width(Length::Fixed(140.0)),
+                    text(format!("{:.0}%", pct * 100.0)).size(11),
+                    text(if self.term.sftp.busy { "传输中" } else { "已完成" }.to_string()).size(11),
+                ]
+                .spacing(10)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+        }
+        if !any {
+            col = col.push(text("暂无进行中的传输。新建下载、TG 入队或 SFTP 传输后会出现在这里。").size(12));
+        }
+        let _ = compact;
+        scrollable(col).height(Fill).into()
+    }
+
+    fn activity_page(&self) -> Element<'_, Message> {
+        container(
+            column![
+                text("统一传输队列").size(16),
+                text("HTTP、Telegram 与 SFTP 的进行中传输同列一表；已完成任务在下载页查看。").size(12),
+                self.activity_rows(false),
+            ]
+            .spacing(10),
+        )
+        .padding(PAGE_PADDING)
+        .width(Fill)
+        .height(Fill)
+        .into()
+    }
+
+    /// 底部状态栏：引擎状态、总速度火花线、计数、快捷键提示、版本。
+    fn status_bar(&self) -> Element<'_, Message> {
+        let tasks = self.store.tasks.lock().unwrap();
+        let (total_speed, downloading_n) = downloading_speed(&tasks);
+        let failed_n = tasks.iter().filter(|t| !t.deleted && t.status == "失败").count();
+        drop(tasks);
+        let serve_ok = *self.store.serve_ok.lock().unwrap();
+        let ssh_n = self.term.sessions.sessions.len();
+        let hist: Vec<f64> = self.total_speed_hist.iter().copied().collect();
+        container(
+            row![
+                text(if serve_ok { "● 嗅探服务运行中" } else { "○ 嗅探服务未启动" }).size(11),
+                text(format!("↓ {}", fmt_speed(total_speed))).size(11),
+                sparkline(hist, 18.0),
+                text(format!("下载中 {downloading_n}")).size(11),
+                button(text(format!("失败 {failed_n}")).size(11))
+                    .padding([2, 6])
+                    .style(button::text)
+                    .on_press(Message::DlFilterSet(DlFilter::Error)),
+                text(format!("SSH 会话 {ssh_n}")).size(11),
+                space::horizontal(),
+                text(&self.status_line).size(11),
+                space::horizontal(),
+                text("⌘K 命令 · ⌘J 面板 · ⌘I 检查器 · ⌘1–4 切换工具").size(11),
+                text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11),
+            ]
+            .spacing(12)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .height(Length::Fixed(STATUS_BAR_H))
+        .padding([0, 12])
+        .style(|theme: &Theme| {
+            let p = theme.palette();
+            container::Style {
+                background: Some(iced::Background::Color(theme.extended_palette().background.weak.color)),
+                ..Default::default()
+            }
+        })
+        .into()
+    }
+
+    /// ⌘K 命令面板：动词（dl/ssh/sftp/tg）+ 动作搜索。
+    fn palette_dialog(&self) -> Element<'_, Message> {
+        let items = self.palette_items();
+        let mut col = column![
+            text_input("输入命令或搜索动作… 试试 dl <链接> / ssh <主机名> / sftp <主机名> / tg <链接>", &self.palette_query)
+                .id(iced::widget::Id::new("palette-input"))
+                .on_input(Message::PaletteInput)
+                .on_submit(Message::PaletteSubmit)
+                .padding(10),
+        ]
+        .spacing(6);
+        if items.is_empty() {
+            col = col.push(text("没有匹配的动作。动词：dl <链接> 新建下载；ssh <主机名> 连接；sftp <主机名> 打开文件传输；tg <链接> 加入 TG 队列。").size(11.5));
+        } else {
+            for (i, it) in items.iter().enumerate() {
+                col = col.push(
+                    button(
+                        row![
+                            text(it.label.clone()).size(12.5),
+                            space::horizontal(),
+                            text(it.hint.clone()).size(11),
+                        ]
+                        .align_y(iced::alignment::Vertical::Center),
+                    )
+                    .width(Fill)
+                    .padding([7, 10])
+                    .style(button::text)
+                    .on_press(Message::PalettePick(i)),
+                );
+            }
+        }
+        container(col)
+            .width(Length::Fixed(620.0))
+            .padding(12)
+            .style(container::rounded_box)
+            .into()
+    }
+
+    fn palette_items(&self) -> Vec<PaletteItem> {
+        let q = self.palette_query.trim().to_lowercase();
+        let mut items: Vec<PaletteItem> = Vec::new();
+        // 动词命令（输入以动词开头时排最前）。
+        let mut push_verb = |verb: &str, label: String, hint: &str, action: PaletteAction| {
+            if q.is_empty() || q.starts_with(verb) || label.to_lowercase().contains(&q) {
+                items.push(PaletteItem { label, hint: hint.to_string(), action });
+            }
+        };
+        if let Some(rest) = self.palette_query.trim().strip_prefix("dl ") {
+            push_verb("dl", format!("新建下载：{}", rest.trim()), "dl <链接>", PaletteAction::Download(rest.trim().to_string()));
+        }
+        if let Some(rest) = self.palette_query.trim().strip_prefix("ssh ") {
+            push_verb("ssh", format!("SSH 连接：{}", rest.trim()), "ssh <主机名>", PaletteAction::Ssh(rest.trim().to_string()));
+        }
+        if let Some(rest) = self.palette_query.trim().strip_prefix("sftp ") {
+            push_verb("sftp", format!("SFTP 打开：{}", rest.trim()), "sftp <主机名>", PaletteAction::Sftp(rest.trim().to_string()));
+        }
+        if let Some(rest) = self.palette_query.trim().strip_prefix("tg ") {
+            push_verb("tg", format!("TG 下载：{}", rest.trim()), "tg <链接>", PaletteAction::Tg(rest.trim().to_string()));
+        }
+        let mut push_act = |label: &str, hint: &str, action: PaletteAction| {
+            if q.is_empty() || label.to_lowercase().contains(&q) || hint.to_lowercase().contains(&q) {
+                items.push(PaletteItem { label: label.to_string(), hint: hint.to_string(), action });
+            }
+        };
+        push_act("新建下载", "⌘N", PaletteAction::NewDownload);
+        push_act("去下载", "⌘1", PaletteAction::GoPage(Page::Tasks));
+        push_act("去终端", "⌘2", PaletteAction::GoPage(Page::Terminal));
+        push_act("去文件（SFTP）", "⌘3", PaletteAction::GoFiles);
+        push_act("去活动", "⌘4", PaletteAction::GoPage(Page::Activity));
+        push_act("去 Telegram", "tg", PaletteAction::GoPage(Page::Telegram));
+        push_act("全部暂停", "下载", PaletteAction::PauseAll);
+        push_act("全部继续", "下载", PaletteAction::ResumeAll);
+        push_act("打开设置", "设置", PaletteAction::Settings);
+        push_act("浏览器扩展", "嗅探", PaletteAction::GoPage(Page::Extensions));
+        items.truncate(9);
+        items
+    }
+
+    fn palette_run_first(&mut self) {
+        self.palette_run(0);
+    }
+
+    fn palette_run(&mut self, i: usize) {
+        let items = self.palette_items();
+        let Some(it) = items.get(i) else {
+            return;
+        };
+        self.palette_open = false;
+        match &it.action {
+            PaletteAction::NewDownload => {
+                self.create_form = CreateForm::fresh(&self.store.auth);
+                self.show_create = true;
+            }
+            PaletteAction::GoPage(p) => {
+                self.page = *p;
+                if *p == Page::Telegram {
+                    self.tg_ensure_bridge();
+                }
+                if *p == Page::Terminal {
+                    self.term_ensure_hosts();
+                    self.term_ensure_local();
+                    self.term_apply_size();
+                }
+            }
+            PaletteAction::GoFiles => {
+                self.page = Page::Terminal;
+                self.term_ensure_hosts();
+                self.term_ensure_local();
+                if !self.term.show_sftp {
+                    self.term.show_sftp = true;
+                    self.sftp_maybe_open();
+                }
+                self.term_apply_size();
+            }
+            PaletteAction::PauseAll => self.store.pause_all(),
+            PaletteAction::ResumeAll => {
+                self.store.resume_all();
+                self.store.pump_queued();
+            }
+            PaletteAction::Settings => {
+                self.settings_draft = self.store.auth.clone();
+                self.show_settings = true;
+            }
+            PaletteAction::Download(url) => {
+                let form = CreateForm::fresh(&self.store.auth);
+                self.store.create_gui_task(
+                    url.clone(),
+                    form.rename.clone(),
+                    form.threads.parse().unwrap_or(8),
+                    form.limit.clone(),
+                    form.dir.clone(),
+                    form.yt_page,
+                    String::new(),
+                    form.direct,
+                );
+                self.store.pump_queued();
+                self.page = Page::Tasks;
+            }
+            PaletteAction::Ssh(name) => {
+                self.page = Page::Terminal;
+                self.term.show_sftp = false;
+                self.term_ensure_hosts();
+                self.term_ensure_local();
+                if let Some(idx) = self
+                    .term
+                    .hosts
+                    .iter()
+                    .position(|h| h.name.to_lowercase().contains(&name.to_lowercase()))
+                {
+                    if let Some(h) = self.term.hosts.get(idx).cloned() {
+                        self.term.ssh_form.name = h.name;
+                        self.term.ssh_form.host = h.host;
+                        self.term.ssh_form.port = h.port.to_string();
+                        self.term.ssh_form.user = h.user;
+                        self.term_ssh_connect();
+                    }
+                }
+                self.term_apply_size();
+            }
+            PaletteAction::Sftp(name) => {
+                self.page = Page::Terminal;
+                self.term_ensure_hosts();
+                self.term_ensure_local();
+                if let Some(idx) = self
+                    .term
+                    .hosts
+                    .iter()
+                    .position(|h| h.name.to_lowercase().contains(&name.to_lowercase()))
+                {
+                    if let Some(h) = self.term.hosts.get(idx).cloned() {
+                        self.term.ssh_form.name = h.name;
+                        self.term.ssh_form.host = h.host;
+                        self.term.ssh_form.port = h.port.to_string();
+                        self.term.ssh_form.user = h.user;
+                        self.term_ssh_connect();
+                    }
+                }
+                if !self.term.show_sftp {
+                    self.term.show_sftp = true;
+                    self.sftp_maybe_open();
+                }
+                self.term_apply_size();
+            }
+            PaletteAction::Tg(url) => {
+                self.tg_ensure_bridge();
+                self.tg_send(serde_json::json!({"cmd": "queue_add_link", "url": url}));
+                self.page = Page::Telegram;
+            }
+        }
     }
 
     fn main(&self) -> Element<'_, Message> {
@@ -2377,26 +3597,17 @@ impl App {
             Page::Telegram => self.telegram_page(),
             Page::Extensions => self.extensions_page(),
             Page::Terminal => self.terminal_page(),
+            Page::Activity => self.activity_page(),
         }
     }
 
     fn download_page(&self) -> Element<'_, Message> {
         let tasks: Vec<GuiTask> = self.store.tasks.lock().unwrap().clone();
-        let mut tabs_row = row![].spacing(8);
-        for (tab, label) in MainTab::ALL {
-            let n = tasks.iter().filter(|t| tab_matches(*tab, t)).count();
-            let btn = button(text(format!("{} ({})", label, n))).on_press(Message::Tab(*tab));
-            let btn = if *tab == self.tab {
-                btn.style(button::primary)
-            } else {
-                btn.style(button::text)
-            };
-            // 0.8.1：提示就是页签名本身（不带计数）。
-            tabs_row = tabs_row.push(tip_text(btn, label));
-        }
-        // 过滤 + 排序（默认按创建时间倒序）
-        let mut shown: Vec<&GuiTask> = tasks.iter().filter(|t| tab_matches(self.tab, t)).collect();
-        // 分类筛选（已完成页“全部”/下载记录页“所有资源”共用，照 egui 版）
+        // 过滤：侧栏状态 + 来源 + 分类 + 搜索；排序按创建时间。
+        let mut shown: Vec<&GuiTask> = tasks
+            .iter()
+            .filter(|t| dl_filter_matches(self.dl_filter, t) && dl_source_matches(self.dl_source, t))
+            .collect();
         if let Some(cat) = &self.cat_filter {
             let cats = if self.store.auth.categories.is_empty() {
                 yt::default_categories()
@@ -2417,237 +3628,164 @@ impl App {
             shown.reverse();
         }
         let shown_count = shown.len();
-        let mut toolbar = row![
-            tip_text(button(text("全部暂停")).on_press(Message::PauseAll), "全部暂停"),
-            tip_text(button(text("全部继续")).on_press(Message::ResumeAll), "全部继续"),
-            tip_text(button(text(if self.batch_mode { "完成选择" } else { "批量选择" }))
-                .on_press(Message::ToggleBatchMode), "批量选择"),
-        ]
-        .spacing(8);
-        if self.tab == MainTab::Trash {
-            toolbar = toolbar.push(tip_text(button(text("清空回收站")).on_press(Message::ClearTrash), "清空回收站"));
-        }
-        if self.tab == MainTab::History {
-            toolbar = toolbar.push(tip_text(button(text("刷新")).on_press(Message::ReloadTasks), "刷新"));
-        }
-        // 分类筛选下拉（只在已完成/下载记录页出现，照 egui 版）
-        if matches!(self.tab, MainTab::Done | MainTab::History) {
-            toolbar = toolbar.push(self.category_filter());
-        }
-        let sort_label = if self.sort_desc {
-            "创建时间 ↓"
-        } else {
-            "创建时间 ↑"
-        };
-        let mut list = column![].spacing(8);
+        let header = container(
+            row![
+                text("名称").size(11).width(Length::FillPortion(5)),
+                text("进度").size(11).width(Length::FillPortion(4)),
+                text("大小").size(11).width(Length::FillPortion(2)),
+                text("剩余").size(11).width(Length::FillPortion(2)),
+                text("操作").size(11).width(Length::FillPortion(4)),
+            ]
+            .spacing(10)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .padding([6, 12]);
+        let mut list = column![].spacing(4);
         if shown.is_empty() {
-            list = list.push(text(self.tab.empty_text()).size(14));
+            list = list.push(
+                container(
+                    column![
+                        text("这里还没有任务").size(14),
+                        text("点左上角「＋ 新建下载」粘贴链接，或按 ⌘K 输入 dl <链接>。")
+                            .size(12),
+                        button(text("＋ 新建下载").size(12.5))
+                            .padding([6, 12])
+                            .style(button::primary)
+                            .on_press(Message::ShowCreate),
+                    ]
+                    .spacing(8),
+                )
+                .padding(24),
+            );
         } else {
             for t in shown {
-                list = list.push(self.task_row(t));
+                list = list.push(self.task_row_new(t));
             }
         }
-        // 底部状态行：有下载进行时在状态文本右边加总速度读数（0.6.2：
-        // dock 的速度仪表拿掉后搬过来的文字版；没下载时只显示原来的状态文本）。
-        let (total_speed, downloading_n) = downloading_speed(&tasks);
-        let status_row = if downloading_n > 0 {
-            row![
-                text(&self.status_line).size(12),
-                space::horizontal(),
-                text(format!(
-                    "↓ {} · 下载中 {} 个",
-                    fmt_speed(total_speed),
-                    downloading_n
-                ))
-                .size(12),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center)
-        } else {
-            row![text(&self.status_line).size(12)]
-        };
-        // 主下载页不再显示更新提示条（设置 → 高级里仍可手动检查更新，
-        // 后台定期检查也不停）；update_panel 只留给设置页用。
-        let mut main_col = column![];
-        main_col = main_col.push(
-            column![
-            row![
-                    tabs_row,
-                    space::horizontal(),
-                    text_input("搜索任务…", &self.search)
-                        .on_input(Message::Search)
-                        .width(Length::Fixed(200.0))
-                        .padding(6),
-                    tip_text(button(text("+ 新建任务"))
-                        .on_press(Message::ShowCreate)
-                        .style(button::primary), "新建下载任务"),
-                    // 0.8.5：设置入口从 dock 搬到下载页（设置本来就是针对
-                    // 下载的），放在“新建任务”右边；齿轮图标按钮，点开
-                    // 同一个设置弹窗，提示样式和别的按钮一样。
-                    tip_text(
-                        button(
-                            container(icon(Icon::Settings, 18.0))
-                                .width(Length::Fixed(30.0))
-                                .align_x(iced::alignment::Horizontal::Center),
-                        )
-                        .padding([6, 8])
-                        .style(button::text)
-                        .on_press(Message::ShowSettings),
-                        "设置",
-                    ),
-                ]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
-                row![
-                    toolbar,
-                    space::horizontal(),
-                    tip_text(button(text(sort_label)).on_press(Message::ToggleSort), "按创建时间排序"),
-                    text(format!("共 {} 个任务", shown_count)).size(12),
-                ]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
-                scrollable(list).height(Fill).width(Fill),
-                status_row,
-            ]
-            .spacing(PAGE_SPACING),
-        );
+        let mut main_col = column![header, scrollable(list).height(Fill).width(Fill)]
+            .spacing(4)
+            .height(Fill);
         // 批量操作条：批量模式下才出现
         if self.batch_mode {
             let n_sel = self.selected.len();
             main_col = main_col.push(
-                row![
-                    tip_text(button(text("全选")).on_press(Message::BatchSelectAll), "全选"),
-                    tip_text(button(text(format!("删除所选（{n_sel}）")))
-                        .on_press_maybe((n_sel > 0).then_some(Message::BatchDeleteSelected)), "删除所选"),
-                    tip_text(button(text("清空选择")).on_press(Message::BatchClearSelection), "清空选择"),
-                    text(format!("已选 {n_sel} 个")).size(12),
-                ]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
+                container(
+                    row![
+                        tip_text(button(text("全选").size(12)).on_press(Message::BatchSelectAll), "全选"),
+                        tip_text(
+                            button(text(format!("删除所选（{n_sel}）")).size(12))
+                                .on_press_maybe((n_sel > 0).then_some(Message::BatchDeleteSelected)),
+                            "删除所选",
+                        ),
+                        tip_text(button(text("清空选择").size(12)).on_press(Message::BatchClearSelection), "清空选择"),
+                        text(format!("已选 {n_sel} 个 · 共 {shown_count} 个任务")).size(12),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([6, 12]),
             );
         }
-        container(main_col)
-        .padding(PAGE_PADDING)
-        .width(Fill)
-        .height(Fill)
-        .into()
+        container(main_col).width(Fill).height(Fill).into()
     }
 
-    /// 一行任务：名字 + 状态/速度/剩余时间、进度条、已下/总量、操作按钮。
-    fn task_row(&self, t: &GuiTask) -> Element<'_, Message> {
+    /// 0.9.0 任务行：名称+来源、进度条+分段条、大小、速度+火花线、剩余、状态、行内操作。
+    /// 点行进检查器（SelectTask）；批量模式行首出现复选框。
+    fn task_row_new(&self, t: &GuiTask) -> Element<'_, Message> {
         let name = task_display_name(t);
         let pct = if t.total > 0 {
             (t.downloaded as f32 / t.total as f32).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let sizes = if t.total > 0 {
-            format!("{} / {}", human_size(t.downloaded), human_size(t.total))
-        } else if t.downloaded > 0 {
-            human_size(t.downloaded)
-        } else {
-            "未知大小".to_string()
-        };
-        let mut actions = row![].spacing(6);
-        match self.tab {
-            MainTab::Downloading => match t.status.as_str() {
-                "下载中" | "排队" => {
-                    actions =
-                        actions.push(tip_text(button(text("暂停")).on_press(Message::PauseTask(t.id)), "暂停"));
-                }
-                "已暂停" => {
-                    actions =
-                        actions.push(tip_text(button(text("继续")).on_press(Message::ResumeTask(t.id)), "继续"));
-                    actions =
-                        actions.push(tip_text(button(text("取消")).on_press(Message::CancelTask(t.id)), "取消"));
-                }
-                "失败" | "已取消" => {
-                    actions =
-                        actions.push(tip_text(button(text("重试")).on_press(Message::RetryTask(t.id)), "重试"));
-                }
-                _ => {}
-            },
-            MainTab::Done => {
-                actions = actions
-                    .push(tip_text(button(text("定位文件")).on_press(Message::RevealFile(t.out.clone())), "定位文件"));
-            }
-            MainTab::Trash => {
-                actions =
-                    actions.push(tip_text(button(text("恢复")).on_press(Message::RestoreTask(t.id)), "恢复"));
-                actions =
-                    actions.push(tip_text(button(text("彻底删除")).on_press(Message::PurgeTask(t.id)), "彻底删除"));
-            }
-            MainTab::History => {
-                if t.deleted {
-                    actions =
-                        actions.push(tip_text(button(text("恢复")).on_press(Message::RestoreTask(t.id)), "恢复"));
-                    actions = actions
-                        .push(tip_text(button(text("彻底删除")).on_press(Message::PurgeTask(t.id)), "彻底删除"));
-                } else if t.status == "完成" {
-                    actions = actions.push(
-                        tip_text(button(text("定位文件")).on_press(Message::RevealFile(t.out.clone())), "定位文件"),
-                    );
-                }
-            }
-        }
-        // 删除按钮（回收站页除外，那里已经有彻底删除；已删任务也不需要）
-        if self.tab != MainTab::Trash && !t.deleted {
-            actions = actions.push(tip_text(button(text("删除")).on_press(Message::DeleteTask(t.id)), "删除"));
-        }
-        // 详情按钮（点开任务详情弹窗）
-        actions = actions.push(tip_text(button(text("详情")).on_press(Message::ShowDetail(t.id)), "查看任务详情"));
-        // 状态和 ETA 二选一：完成/已暂停/已取消/失败时 eta_text 已包含状态，
-        // 再并排显示会读成“完成 完成 12:43”。
-        let mut row1 = row![text(truncate_name(&name)).width(Fill)]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center);
-        // 批量选择模式：行首复选框（照 egui 版 batch_mode）；0.8.1：补悬浮提示。
+        let selected_row = self.detail_task == Some(t.id);
+        let hist: Vec<f64> = self
+            .task_speed_hist
+            .get(&t.id)
+            .map(|h| h.iter().copied().collect())
+            .unwrap_or_default();
+        let source_label = if t.yt_page { "视频" } else { "HTTP" };
+        let mut name_cell = row![].spacing(6).align_y(iced::alignment::Vertical::Center);
         if self.batch_mode {
-            let checked = self.selected.contains(&t.id);
-            let id = t.id;
-            row1 = row![tip_text(
-                checkbox(checked)
-                    .label("")
-                    .on_toggle(move |_| Message::BatchToggle(id)),
-                "选择此任务"
-            )]
-            .push(row1)
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center);
+            let tid = t.id;
+            name_cell = name_cell.push(
+                checkbox(self.selected.contains(&tid))
+                    .on_toggle(move |_| Message::BatchToggle(tid)),
+            );
         }
-        if !matches!(t.status.as_str(), "完成" | "已暂停" | "已取消" | "失败") {
-            row1 = row1.push(text(t.status.clone()).size(12));
+        name_cell = name_cell.push(text(source_label).size(10));
+        name_cell = name_cell.push(text(truncate_name(&name.chars().take(20).collect::<String>())).size(12.5));
+        let mut actions = row![].spacing(4);
+        match t.status.as_str() {
+            "下载中" => {
+                actions = actions.push(button(text("暂停").size(11)).padding([3, 7]).style(ghost_style).on_press(Message::PauseTask(t.id)));
+                actions = actions.push(button(text("取消").size(11)).padding([3, 7]).style(ghost_style).on_press(Message::CancelTask(t.id)));
+            }
+            "已暂停" | "排队" => {
+                actions = actions.push(button(text("继续").size(11)).padding([3, 7]).style(ghost_style).on_press(Message::ResumeTask(t.id)));
+            }
+            "失败" => {
+                actions = actions.push(button(text("重试").size(11)).padding([3, 7]).style(ghost_style).on_press(Message::RetryTask(t.id)));
+            }
+            "完成" => {
+                actions = actions.push(button(text("定位").size(11)).padding([3, 7]).style(ghost_style).on_press(Message::RevealFile(t.out.clone())));
+            }
+            _ => {}
         }
-        row1 = row1
-            .push(text(t.speed.clone()).size(12))
-            .push(text(eta_text(t)).size(12));
-        container(
-            column![
-                row1,
-                row![
-                    progress_bar(0.0..=1.0, pct)
-                        .girth(Length::Fixed(8.0))
-                        .length(Fill),
-                    text(format!("{:.0}%", pct * 100.0)).size(12),
+        if !t.deleted {
+            actions = actions.push(button(text("删除").size(11)).padding([3, 7]).style(ghost_style).on_press(Message::DeleteTask(t.id)));
+        } else {
+            actions = actions.push(button(text("恢复").size(11)).padding([3, 7]).style(ghost_style).on_press(Message::RestoreTask(t.id)));
+            actions = actions.push(button(text("彻底删除").size(11)).padding([3, 7]).style(ghost_style).on_press(Message::PurgeTask(t.id)));
+        }
+        let row_el = container(
+            row![
+                name_cell.width(Length::FillPortion(5)),
+                column![
+                    progress_bar(0.0..=1.0, pct).girth(Length::Fixed(5.0)),
+                    segment_strip(t, pct),
+                    row![
+                        text(format!("{} {:.0}%", t.status, pct * 100.0)).size(10.5),
+                        text(fmt_speed(t.speed_bps)).size(10.5),
+                    ]
+                    .spacing(8),
                 ]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
-                row![text(sizes).size(12), space::horizontal(), actions,]
-                    .spacing(8)
-                    .align_y(iced::alignment::Vertical::Center),
+                .spacing(3)
+                .width(Length::FillPortion(4)),
+                column![
+                    text(human_size(t.downloaded)).size(11),
+                    text(format!("/ {}", human_size(t.total))).size(10.5),
+                ]
+                .spacing(1)
+                .width(Length::FillPortion(2)),
+                column![text(eta_text(t)).size(11), sparkline(hist, 14.0)]
+                    .spacing(2)
+                    .width(Length::FillPortion(2)),
+                actions.width(Length::FillPortion(4)),
             ]
-            .spacing(6),
+            .spacing(10)
+            .align_y(iced::alignment::Vertical::Center),
         )
-        .padding(10)
-        .style(container::rounded_box)
-        .into()
+        .padding([7, 12])
+        .style(move |theme: &Theme| {
+            let p = theme.palette();
+            container::Style {
+                background: Some(iced::Background::Color(if selected_row {
+                    theme.extended_palette().background.strong.color
+                } else {
+                    theme.extended_palette().background.weak.color
+                })),
+                border: iced::Border {
+                    radius: 8.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        });
+        mouse_area(row_el)
+            .on_press(Message::SelectTask(t.id))
+            .into()
     }
-
-    // ================= Telegram（第二阶段）：登录 / 群+视频 / 下载队列 =================
-    // 桥只在第一次点开 Telegram 页时启动（懒启动），事件在 Tick 里 drain。
-    // 引擎是 telegram.rs 的 TelegramBridge（grammers 纯 Rust），界面只发 JSON 命令、
-    // 收 TgEvent 更新状态；并行下载 4 路、dl_ranges 断点续传、Python 队列导入都在引擎里。
-
     /// 视频列表右三列的宽度（表头和每行共用，对齐用）
     const TG_DATE_W: f32 = 110.0;
     const TG_SIZE_W: f32 = 80.0;
@@ -2958,6 +4096,8 @@ impl App {
             .max(100.0);
         let h = (self.term.window_size.height
             - TITLE_BAR_H
+            - STATUS_BAR_H
+            - if self.show_panel { PANEL_H } else { 0.0 }
             - TERM_STATUS_H
             - 32.0
             - 10.0)
@@ -3573,183 +4713,239 @@ impl App {
 
     /// Telegram 页：顶栏（标题 + 登录状态 + 刷新/退出）+ 状态行 + 登录表单 / 群+视频+队列。
     fn telegram_page(&self) -> Element<'_, Message> {
-        let auth_txt = match self.tg.authorized {
-            Some(true) => "已登录",
-            Some(false) => "未登录",
-            None => "…",
-        };
-        let mut header = row![
-            text("Telegram").size(PAGE_TITLE_SIZE),
-            text(auth_txt).size(14),
-            space::horizontal(),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center);
+        // 0.9.0：登录融入工作区——顶部登录带/账号条，下方频道列表 + 视频/队列。
+        let mut col = column![].spacing(8).height(Fill);
         if self.tg.authorized == Some(true) {
-            header = header.push(tip_text(button(text("刷新群列表")).on_press(Message::TgRefreshDialogs), "刷新群列表"));
-            header = header.push(tip_text(button(text("退出登录")).on_press(Message::TgLogout), "退出登录 Telegram"));
+            col = col.push(self.tg_account_bar());
+        } else {
+            col = col.push(self.tg_login_band());
         }
-        let mut col = column![header].spacing(PAGE_SPACING);
         if !self.tg.status_line.is_empty() {
             col = col.push(text(&self.tg.status_line).size(12));
         }
-        if self.tg.authorized != Some(true) {
-            col = col.push(self.tg_login_form());
-        } else {
-            col = col.push(self.tg_save_dir_row());
-            col = col.push(self.tg_group_row());
-            col = col.push(self.tg_video_card());
-            col = col.push(self.tg_queue_toolbar());
-            col = col.push(self.tg_queue_list());
-        }
+        let right = column![
+            container(self.tg_video_card()).height(Length::FillPortion(3)),
+            self.tg_queue_toolbar(),
+            container(self.tg_queue_list()).height(Length::FillPortion(2)),
+        ]
+        .spacing(8)
+        .width(Fill)
+        .height(Fill);
+        col = col.push(
+            row![self.tg_dialogs_pane(), right]
+                .spacing(10)
+                .height(Fill),
+        );
         container(col)
-            .padding(PAGE_PADDING)
+            .padding([10, 12])
             .width(Fill)
             .height(Fill)
             .into()
     }
 
-    /// 未登录：登录表单（api_id / api_hash 只填一次，存在 ~/.hapcd/tg_config.json）。
-    fn tg_login_form(&self) -> Element<'_, Message> {
-        let busy = self.tg.login_busy;
-        let mut form = column![
-            text("登录 Telegram").size(SECTION_TITLE_SIZE),
-            text("api_id / api_hash 去 https://my.telegram.org 申请：登录 → API development tools → Create application。只填一次，下次打开不用再填。")
-                .size(12),
-        ]
-        .spacing(8);
-        // 登录行：标签（80px）+ 输入框（占满）。不用闭包包一层——
-        // text(label) 和 input 的生命周期不一样，闭包推不出来。
-        form = form.push(
+    /// 已登录：顶部账号条（原保存目录行并入）。
+    fn tg_account_bar(&self) -> Element<'_, Message> {
+        let dir_txt = if self.tg.save_dir.is_empty() {
+            "（默认下载目录）".to_string()
+        } else {
+            self.tg.save_dir.clone()
+        };
+        container(
             row![
-                text("api_id：").size(14).width(Length::Fixed(80.0)),
-                text_input("", &self.tg.api_id)
+                text("● 已登录").size(12.5),
+                text(format!("{} · 保存到 {}", self.tg.phone, dir_txt)).size(11.5),
+                space::horizontal(),
+                tip_text(button(text("保存目录…").size(11.5)).on_press(Message::TgPickSaveDir), "选择 TG 视频保存目录"),
+                tip_text(button(text("打开目录").size(11.5)).on_press(Message::TgOpenSaveDir), "打开保存目录"),
+                tip_text(button(text("刷新群列表").size(11.5)).on_press(Message::TgRefreshDialogs), "刷新群列表"),
+                tip_text(button(text("退出登录").size(11.5)).on_press(Message::TgLogout), "退出登录 Telegram"),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .padding([8, 12])
+        .style(container::rounded_box)
+        .width(Fill)
+        .into()
+    }
+
+    /// 未登录：紧凑登录带（两行短字段 + 就地说明），融入工作区顶部。
+    fn tg_login_band(&self) -> Element<'_, Message> {
+        let busy = self.tg.login_busy;
+        fn field<'a>(
+            label: &'static str,
+            hint: &'static str,
+            input: Element<'a, Message>,
+        ) -> Element<'a, Message> {
+            column![text(label).size(10.5), input, text(hint).size(10)]
+                .spacing(2)
+                .into()
+        }
+        let row1 = row![
+            field(
+                "api_id",
+                "在 my.telegram.org 申请",
+                text_input("12345678", &self.tg.api_id)
                     .on_input(Message::TgApiId)
                     .padding(6)
-                    .width(Fill),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        );
-        form = form.push(
-            row![
-                text("api_hash：").size(14).width(Length::Fixed(80.0)),
-                text_input("", &self.tg.api_hash)
+                    .width(Length::Fixed(110.0))
+                    .into(),
+            ),
+            field(
+                "api_hash",
+                "与 api_id 同页获取",
+                text_input("32 位哈希", &self.tg.api_hash)
                     .on_input(Message::TgApiHash)
                     .padding(6)
-                    .width(Fill),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        );
-        form = form.push(
-            row![
-                text("手机号：").size(14).width(Length::Fixed(80.0)),
-                text_input("", &self.tg.phone)
+                    .width(Length::Fixed(200.0))
+                    .into(),
+            ),
+            field(
+                "手机号",
+                "带国家码，如 +86…",
+                text_input("+86 138…", &self.tg.phone)
                     .on_input(Message::TgPhone)
                     .padding(6)
-                    .width(Fill),
+                    .width(Length::Fixed(150.0))
+                    .into(),
+            ),
+            column![
+                text("").size(10.5),
+                tip_text(
+                    button(text("发送验证码").size(12))
+                        .style(ghost_style)
+                        .on_press_maybe((!busy).then_some(Message::TgSendCode)),
+                    "发送验证码",
+                ),
+                text("").size(10),
             ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        );
-        form = form.push(
-            row![
-                text("验证码：").size(14).width(Length::Fixed(80.0)),
-                text_input("", &self.tg.code)
+            .spacing(2),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Top);
+        let row2 = row![
+            field(
+                "保存目录",
+                "视频下载落点",
+                text_input("", &self.tg.save_dir)
+                    .padding(6)
+                    .width(Length::Fixed(180.0))
+                    .into(),
+            ),
+            column![
+                text("").size(10.5),
+                tip_text(
+                    button(text("选择…").size(11.5))
+                        .style(ghost_style)
+                        .on_press(Message::TgPickSaveDir),
+                    "选择保存目录",
+                ),
+                text("").size(10),
+            ]
+            .spacing(2),
+            field(
+                "验证码",
+                "Telegram 官方账号发来",
+                text_input("5 位数字", &self.tg.code)
                     .on_input(Message::TgCode)
                     .padding(6)
-                    .width(Fill),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        );
-        if self.tg.need_password {
-            form = form.push(
-                row![
-                    text("两步密码：").size(14).width(Length::Fixed(80.0)),
-                    text_input("", &self.tg.password)
-                        .on_input(Message::TgPassword)
-                        .secure(true)
-                        .padding(6)
-                        .width(Fill),
-                ]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
-            );
-        }
-        form = form.push(
-            row![
-                tip_text(button(text("发送验证码"))
-                    .on_press_maybe((!busy).then_some(Message::TgSendCode)), "发送验证码"),
-                tip_text(button(text("登录"))
-                    .on_press_maybe(
-                        (!busy && !self.tg.code.trim().is_empty()).then_some(Message::TgSignIn)
-                    )
-                    .style(button::primary), "登录 Telegram"),
+                    .width(Length::Fixed(110.0))
+                    .into(),
+            ),
+            field(
+                "二步验证密码",
+                if self.tg.need_password {
+                    "账号开了二步验证，必填"
+                } else {
+                    "没开可留空"
+                },
+                text_input("", &self.tg.password)
+                    .on_input(Message::TgPassword)
+                    .secure(true)
+                    .padding(6)
+                    .width(Length::Fixed(150.0))
+                    .into(),
+            ),
+            column![
+                text("").size(10.5),
                 checkbox(self.tg.remember_session)
-                    .label("保存登录（下次打开直接已登录）")
+                    .label("记住会话")
                     .on_toggle(Message::TgRemember),
+                text("").size(10),
             ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        );
+            .spacing(2),
+            column![
+                text("").size(10.5),
+                tip_text(
+                    button(text("登录").size(12))
+                        .on_press_maybe(
+                            (!busy && !self.tg.code.trim().is_empty())
+                                .then_some(Message::TgSignIn),
+                        )
+                        .style(button::primary),
+                    "登录 Telegram",
+                ),
+                text("").size(10),
+            ]
+            .spacing(2),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Top);
+        let mut col = column![
+            row1,
+            row2,
+            text("会话只存本机 ~/.hapcd，首次登录后免重复登录；桌面版配置会自动搬入，不用重填。")
+                .size(11),
+        ]
+        .spacing(8);
         if busy {
-            form = form.push(text("正在联系 Telegram…").size(12));
+            col = col.push(text("正在联系 Telegram…").size(12));
         }
-        container(form)
-            .padding(CARD_PADDING)
+        container(col)
+            .padding([10, 12])
             .style(container::rounded_box)
             .width(Fill)
             .into()
     }
 
-    /// 已登录：保存位置行。
-    fn tg_save_dir_row(&self) -> Element<'_, Message> {
-        let dir_txt = if self.tg.save_dir.is_empty() {
-            "桌面".to_string()
+    /// 左侧频道/群列表（点选加载视频）。
+    fn tg_dialogs_pane(&self) -> Element<'_, Message> {
+        let mut list = column![].spacing(2);
+        if self.tg.authorized != Some(true) {
+            list = list.push(text("登录后这里显示你的频道与群。").size(12));
+        } else if self.tg.dialogs.is_empty() {
+            list = list.push(text("还没有群列表，点右上角「刷新群列表」。").size(12));
         } else {
-            self.tg.save_dir.clone()
-        };
-        row![
-            text(format!("保存位置：{dir_txt}")).size(14),
-            tip_text(button(text("浏览…")).on_press(Message::TgPickSaveDir), "浏览文件夹"),
-            tip_text(button(text("打开文件夹")).on_press(Message::TgOpenSaveDir), "打开文件夹"),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center)
+            for d in self.tg.dialogs.iter() {
+                let selected = self.tg.selected_group == Some(d.id);
+                let btn = button(text(truncate_name(&d.name)).size(12.5))
+                    .width(Fill)
+                    .padding([6, 10])
+                    .on_press(Message::TgGroupSelected(TgGroupOpt {
+                        id: d.id,
+                        name: d.name.clone(),
+                    }));
+                list = list.push(btn.style(nav_style(selected)));
+            }
+        }
+        container(
+            column![
+                row![
+                    text("频道 / 群").size(12.5),
+                    space::horizontal(),
+                    text(format!("{} 个", self.tg.dialogs.len())).size(11),
+                ]
+                .align_y(iced::alignment::Vertical::Center),
+                scrollable(list).height(Fill),
+            ]
+            .spacing(6),
+        )
+        .width(Length::Fixed(280.0))
+        .height(Fill)
+        .padding(10)
+        .style(container::rounded_box)
         .into()
     }
-
-    /// 已登录：群 / 频道下拉框（放视频框上面、框外面；30 个群用 pick_list 下拉，不横排）。
-    fn tg_group_row(&self) -> Element<'_, Message> {
-        let options: Vec<TgGroupOpt> = self
-            .tg
-            .dialogs
-            .iter()
-            .map(|d| TgGroupOpt {
-                id: d.id,
-                name: d.name.clone(),
-            })
-            .collect();
-        let selected: Option<TgGroupOpt> = options
-            .iter()
-            .find(|o| Some(o.id) == self.tg.selected_group)
-            .cloned();
-        let mut r = row![
-            text("群 / 频道：").size(14),
-            pick_list(options, selected, Message::TgGroupSelected)
-                .placeholder("请选择群 / 频道")
-                .width(Length::Fixed(360.0)),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Center);
-        if self.tg.dialogs.is_empty() {
-            r = r.push(text("还没有群列表，点右上角“刷新群列表”。").size(12));
-        }
-        r.into()
-    }
-
     /// 排序表头按钮：当前键带 ▼/▲，点当前键反向，点别的键切过去（默认方向照 egui 版）。
     fn tg_sort_button(&self, label: &str, key: TgVideoSort, width: f32) -> Element<'_, Message> {
         let mark = if self.tg.video_sort == key {
@@ -3779,7 +4975,10 @@ impl App {
     /// 多扣 8px 安全余量：宁可多截一个字，也不让标题溢出换行。
     fn tg_title_text_width(&self) -> f32 {
         let w = self.term.window_size.width;
+        // 0.9.0：TG 页在新外壳里，宽度还要扣工具侧栏与检查器。
         let fixed = MAIN_SIDEBAR_W
+            + TOOL_SIDEBAR_W
+            + 280.0
             + 32.0
             + 20.0
             + 2.0
@@ -3885,12 +5084,12 @@ impl App {
         let n_sel = self.tg.video_selected.len();
         let has_sel = n_sel > 0;
         let buttons = row![
-            tip_text(button(text(format!("下载选中（{n_sel}）")))
+            tip_text(button(text(format!("下载选中（{n_sel}）")).size(11.5)).padding([4, 8]).style(ghost_style)
                 .on_press_maybe(has_sel.then_some(Message::TgDownloadSelected)), "下载选中"),
-            tip_text(button(text("加入队列"))
+            tip_text(button(text("加入队列").size(11.5)).padding([4, 8]).style(ghost_style)
                 .on_press_maybe(has_sel.then_some(Message::TgQueueAddSelected)), "加入队列"),
-            tip_text(button(text("全选")).on_press(Message::TgSelectAll), "全选"),
-            tip_text(button(text("清空选择")).on_press(Message::TgClearSelection), "清空选择"),
+            tip_text(button(text("全选").size(11.5)).padding([4, 8]).style(ghost_style).on_press(Message::TgSelectAll), "全选"),
+            tip_text(button(text("清空选择").size(11.5)).padding([4, 8]).style(ghost_style).on_press(Message::TgClearSelection), "清空选择"),
         ]
         .spacing(8);
         container(
@@ -4019,15 +5218,15 @@ impl App {
         row![
             text("下载队列").size(14),
             space::horizontal(),
-            tip_text(button(text("开始下载"))
+            tip_text(button(text("开始下载").size(11.5)).padding([4, 8]).style(ghost_style)
                 .on_press_maybe(any_waiting.then_some(Message::TgQueueStart)), "开始下载"),
-            tip_text(button(text("全部暂停"))
+            tip_text(button(text("全部暂停").size(11.5)).padding([4, 8]).style(ghost_style)
                 .on_press_maybe(any_active.then_some(Message::TgQueuePauseAll)), "全部暂停"),
-            tip_text(button(text("全部继续"))
+            tip_text(button(text("全部继续").size(11.5)).padding([4, 8]).style(ghost_style)
                 .on_press_maybe(any_paused.then_some(Message::TgQueueResumeAll)), "全部继续"),
-            tip_text(button(text("重试失败"))
+            tip_text(button(text("重试失败").size(11.5)).padding([4, 8]).style(ghost_style)
                 .on_press_maybe(any_paused.then_some(Message::TgQueueRetryFailed)), "重试失败"),
-            tip_text(button(text("清空已完成"))
+            tip_text(button(text("清空已完成").size(11.5)).padding([4, 8]).style(ghost_style)
                 .on_press_maybe(any_done.then_some(Message::TgQueueClearCompleted)), "清空已完成"),
         ]
         .spacing(8)
@@ -4132,6 +5331,7 @@ impl App {
             Page::Tasks => Some("下载"),
             Page::Telegram => Some("Telegram"),
             Page::Extensions => Some("扩展"),
+            Page::Activity => Some("活动"),
             Page::Terminal => None,
         }
     }
@@ -4242,7 +5442,7 @@ impl App {
                 bar = bar.push(right);
             }
             Some(name) => {
-                bar = bar.push(text(name).size(14));
+                bar = bar.push(container(text(name).size(14)).padding([0, 12]));
             }
         }
         bar = bar.push(drag_spacer);
@@ -4340,19 +5540,11 @@ impl App {
             )
             .on_press(Message::TermSessionSwitch(session.id))
             .padding([4, 8]);
-            let label = if active {
-                label.style(button::primary)
-            } else {
-                label.style(button::secondary)
-            };
+            let label = label.style(nav_style(active));
             let close = button(icon(Icon::Close, 12.0))
                 .on_press(Message::TermSessionClose(session.id))
                 .padding([4, 6]);
-            let close = if active {
-                close.style(button::primary)
-            } else {
-                close.style(button::secondary)
-            };
+            let close = close.style(nav_style(active));
             tabs = tabs.push(
                 // 0.8.1：标签按钮补“切换到这个会话”、× 补“关闭这个会话”。
                 container(
@@ -6020,6 +7212,42 @@ mod tests {
     }
 
     #[test]
+    fn versions_agree_everywhere() {
+        // 版本号五处必须一致：Cargo.toml（CARGO_PKG_VERSION）、
+        // engine 的 DEFAULT_UA、extension/manifest.json、Cargo.lock
+        // 与 README 更新日志。0.8.17 首版补丁漏了 manifest.json
+        // （还停在 0.8.16），这条测试钉住五处，漏改任何一处都红。
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            crate::engine::DEFAULT_UA,
+            format!("HapCD/{version}"),
+            "engine DEFAULT_UA 版本与 Cargo.toml 不一致"
+        );
+        let manifest = include_str!("../extension/manifest.json");
+        let manifest_version = manifest
+            .split("\"version\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').nth(1))
+            .expect("manifest.json 应有 version 字段");
+        assert_eq!(
+            manifest_version, version,
+            "extension/manifest.json 版本与 Cargo.toml 不一致"
+        );
+        let lock = include_str!("../Cargo.lock");
+        let lock_version = lock
+            .split("name = \"hapcd\"")
+            .nth(1)
+            .and_then(|rest| rest.split("\"").nth(1))
+            .expect("Cargo.lock 应有 hapcd 包版本");
+        assert_eq!(lock_version, version, "Cargo.lock 版本与 Cargo.toml 不一致");
+        let readme = include_str!("../README.md");
+        assert!(
+            readme.contains(&format!("**{version}**")),
+            "README 更新日志应有 {version} 条目"
+        );
+    }
+
+    #[test]
     fn clipboard_url_heuristic_matches_egui_rules() {
         // 视频页面（没后缀也认）
         assert!(looks_like_download_url(
@@ -6099,9 +7327,9 @@ mod tests {
         std::env::set_var("HOME", &tmp);
         let mut app = App::new();
         app.term.window_size = Size::new(1024.0, 768.0);
-        assert_eq!(app.tg_title_text_width(), 551.0);
+        assert_eq!(app.tg_title_text_width(), 120.0);
         app.term.window_size = Size::new(1600.0, 900.0);
-        assert_eq!(app.tg_title_text_width(), 1127.0);
+        assert_eq!(app.tg_title_text_width(), 623.0);
     }
 
     #[test]
@@ -6568,15 +7796,15 @@ mod tests {
         std::env::set_var("HOME", &tmp);
         let app = App::new();
         assert!(!app.term.host_sidebar_collapsed);
-        assert_eq!(app.term_area_size(), Size::new(704.0, 672.0));
-        assert_eq!(app.term_size(), (90, 39));
+        assert_eq!(app.term_area_size(), Size::new(712.0, 431.0));
+        assert_eq!(app.term_size(), (91, 25));
         let (cols, _) = app.term_size();
-        assert!((cols as f32) * 7.8 <= 704.0, "格子总宽不能超过画布实际宽度");
+        assert!((cols as f32) * 7.8 <= 712.0, "格子总宽不能超过画布实际宽度");
         // 更宽的窗口也一样：1600×900 → 宽 1280 → 164 列，804/16.9=47 行。
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
-        assert_eq!(wide.term_area_size(), Size::new(1280.0, 804.0));
-        assert_eq!(wide.term_size(), (164, 47));
+        assert_eq!(wide.term_area_size(), Size::new(1288.0, 563.0));
+        assert_eq!(wide.term_size(), (165, 33));
     }
 
     #[test]
@@ -6587,15 +7815,15 @@ mod tests {
         // 0.8.0：高度公式同展开态（窗口高 − 96）：672 / 804px，行数不变。
         let mut app = App::new();
         app.term.host_sidebar_collapsed = true;
-        assert_eq!(app.term_area_size(), Size::new(924.0, 672.0));
-        assert_eq!(app.term_size(), (118, 39));
+        assert_eq!(app.term_area_size(), Size::new(932.0, 431.0));
+        assert_eq!(app.term_size(), (119, 25));
         let (cols, _) = app.term_size();
-        assert!((cols as f32) * 7.8 <= 924.0, "格子总宽不能超过画布实际宽度");
+        assert!((cols as f32) * 7.8 <= 932.0, "格子总宽不能超过画布实际宽度");
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
         wide.term.host_sidebar_collapsed = true;
-        assert_eq!(wide.term_area_size(), Size::new(1500.0, 804.0));
-        assert_eq!(wide.term_size(), (192, 47));
+        assert_eq!(wide.term_area_size(), Size::new(1508.0, 563.0));
+        assert_eq!(wide.term_size(), (193, 33));
     }
 
     #[test]
@@ -6737,15 +7965,15 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::env::set_var("HOME", &tmp);
         let mut app = App::new();
-        assert_eq!(app.term_size(), (90, 39));
+        assert_eq!(app.term_size(), (91, 25));
         let _ = app.update(Message::TermToggleHostSidebar);
         assert!(app.term.host_sidebar_collapsed);
         assert!(app.store.auth.term_host_sidebar_collapsed);
-        assert_eq!(app.term_size(), (118, 39));
+        assert_eq!(app.term_size(), (119, 25));
         let _ = app.update(Message::TermToggleHostSidebar);
         assert!(!app.term.host_sidebar_collapsed);
         assert!(!app.store.auth.term_host_sidebar_collapsed);
-        assert_eq!(app.term_size(), (90, 39));
+        assert_eq!(app.term_size(), (91, 25));
     }
 
     #[test]
@@ -6950,6 +8178,106 @@ mod tests {
     }
 
     #[test]
+    fn shell_shortcuts_open_palette_and_switch_tools() {
+        // 0.9.0 外壳快捷键走 TermKey 通路：⌘K 开命令面板、Esc 关、
+        // ⌘J/⌘I 收放面板与检查器、⌘1/⌘4 切工具、⌘N 开新建下载。
+        // 物理键没认出来时逻辑字符兜底（与 Cmd+B 同一套规矩）。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-shell-shortcut-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        use keyboard::key::{Code, NativeCode, Physical};
+        let cmd = keyboard::Modifiers::COMMAND;
+        let mut app = App::new();
+        // ⌘K 开面板。
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("k".into()),
+            cmd,
+            Physical::Code(Code::KeyK),
+        ));
+        assert!(app.palette_open);
+        // 面板开着时再按 ⌘K 不关（只 Esc 关）。
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("k".into()),
+            cmd,
+            Physical::Code(Code::KeyK),
+        ));
+        assert!(app.palette_open);
+        // Esc 关面板。
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Named(keyboard::key::Named::Escape),
+            keyboard::Modifiers::empty(),
+            Physical::Code(Code::Escape),
+        ));
+        assert!(!app.palette_open);
+        // ⌘J 收放活动面板、⌘I 收放检查器。
+        let panel_before = app.show_panel;
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("j".into()),
+            cmd,
+            Physical::Code(Code::KeyJ),
+        ));
+        assert_eq!(app.show_panel, !panel_before);
+        let inspector_before = app.show_inspector;
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("i".into()),
+            cmd,
+            Physical::Code(Code::KeyI),
+        ));
+        assert_eq!(app.show_inspector, !inspector_before);
+        // ⌘4 去活动、⌘1 回下载。
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("4".into()),
+            cmd,
+            Physical::Code(Code::Digit4),
+        ));
+        assert_eq!(app.page, Page::Activity);
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("1".into()),
+            cmd,
+            Physical::Code(Code::Digit1),
+        ));
+        assert_eq!(app.page, Page::Tasks);
+        // ⌘N 开新建下载弹窗。
+        let _ = app.update(Message::TermKey(
+            keyboard::Key::Character("n".into()),
+            cmd,
+            Physical::Code(Code::KeyN),
+        ));
+        assert!(app.show_create);
+        // 物理键没认出来时逻辑字符兜底；物理键已认成别的键时不翻案。
+        assert_eq!(
+            shell_shortcut_code(
+                &keyboard::Key::Character("k".into()),
+                Physical::Unidentified(NativeCode::Unidentified)
+            ),
+            Some(Code::KeyK)
+        );
+        assert_eq!(
+            shell_shortcut_code(
+                &keyboard::Key::Character("k".into()),
+                Physical::Code(Code::KeyA)
+            ),
+            None
+        );
+        // 没按 command 时 ⌘K 不触发。
+        let mut app2 = App::new();
+        let _ = app2.update(Message::TermKey(
+            keyboard::Key::Character("k".into()),
+            keyboard::Modifiers::empty(),
+            Physical::Code(Code::KeyK),
+        ));
+        assert!(!app2.palette_open);
+    }
+
+    #[test]
     fn host_sidebar_collapsed_persists_in_settings() {
         // 持久化：收起状态写进 settings.json（Tick 存盘），新 App
         // 启动时读回来还保持；老设置文件没有该字段时默认展开。
@@ -6985,7 +8313,7 @@ mod tests {
         assert_eq!(saved["term_host_sidebar_collapsed"], true);
         let app2 = App::new();
         assert!(app2.term.host_sidebar_collapsed);
-        assert_eq!(app2.term_size(), (118, 39));
+        assert_eq!(app2.term_size(), (119, 25));
     }
 
     #[test]

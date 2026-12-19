@@ -84,6 +84,8 @@ pub enum Icon {
     System,
     /// 设置：齿轮，中心小圆 + 外圈 8 个径向短齿（新画）。
     Settings,
+    /// 活动：脉搏折线（0.9.0 新 UI 活动轨用）。
+    Activity,
 }
 
 impl Icon {
@@ -91,7 +93,7 @@ impl Icon {
     /// 只在测试里用：正常构建会报 dead_code，只给这个函数单独 allow，
     /// 不把整个模块 allow 回去。
     #[allow(dead_code)]
-    pub fn all() -> [Icon; 14] {
+    pub fn all() -> [Icon; 15] {
         [
             Icon::Download,
             Icon::Telegram,
@@ -107,6 +109,7 @@ impl Icon {
             Icon::Moon,
             Icon::System,
             Icon::Settings,
+            Icon::Activity,
         ]
     }
 }
@@ -164,6 +167,20 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
     // 24 网格坐标简写：p(x, y)。
     let p = Point::new;
     match icon {
+        Icon::Activity => vec![
+            // 新画：脉搏折线（活动/统一队列）。
+            Segment::Polyline {
+                points: vec![
+                    p(2.5, 12.0),
+                    p(7.0, 12.0),
+                    p(9.5, 5.5),
+                    p(13.5, 18.5),
+                    p(16.0, 12.0),
+                    p(21.5, 12.0),
+                ],
+                closed: false,
+            },
+        ],
         Icon::Download => vec![
             // HapDNS ArrowDownIcon 原路径：M12 5v14 / m5.5 12.5 6.5 6.5 6.5-6.5。
             Segment::Line(p(12.0, 5.0), p(12.0, 19.0)),
@@ -550,129 +567,129 @@ impl<Message> canvas::Program<Message> for IconProgram {
 }
 
 // ===========================================================================
-// exec 标志（0.8.4，用户选定 v3g chevron-cyan 版，替换 0.8.2 的白箭头 S 曲线）。
+// 光盘标志（0.8.17，用户选定 V2「大光盘+箭头入盘心」，学 HapFQ 图标的
+// 粗几何语言：深海军蓝圆角底 + 蓝→青渐变粗字形）。
 //
-// 源图 `workspace/hapcd-logo-options/
-// media-generation-logo-v3g-chevron-cyan-0-47df566d-*.webp`：一根细亮青
-// `>` 描边（两条直臂、右端顶点），里面居中嵌一个粗实心亮绿下箭头
-// （矩形杆 + 三角头），画在接近黑的圆角方块上，无文字。
-// 0.8.6（用户选 v3h 4 号）：右下角再加一根短白横线（终端光标 `_`），
-// 源图 `media-generation-v3h-line-opt4-white-bottomrigh-0-9c219b68-*.webp`
-// 实测 x 970~1141、y 1273~1287（1600px），即右下角、箭头右下方。
-// 这里是 dock 顶部用的 canvas 手绘版（约 40px）：先画接近黑的圆角方块底
-// （0.8.3 漏画了底，用户指出“底色黑色去哪了”，0.8.4 补回），再画青 `>`、
-// 绿箭头和白横线，不画文字和版本号。
-// 青 `>` 是一条两段折线描边（见 [`exec_logo_chevron`]），
-// 绿箭头是一个闭合填充七边形（杆 + 头一体，见 [`exec_logo_arrow`]），
-// 坐标按源图 1600px 实测换算到 24 网格（×0.015）。
-//
-// 颜色是写死的固定色，不跟主题文字色走：底取源图实测背景 (26,25,30)，
-// 青取源图实测主色 (0,220,235)，绿取 (0,254,82)。浅色/深色主题下都一样。
-// 底方块圆角与 .icns 的圆角方块遮罩一致：源图 1600px 下实测半径 302px
-//（见 `workspace/hapcd-083-swap/build-chevron-icns.py`），即边长的
-// 302/1600 ≈ 0.18875，40px 下约 7.6px。
+// 源图 `assets/icon.png`（1600px，V2 稿）：深海军蓝圆角方块上居中一张
+// CD 光盘（蓝→青渐变粗圆环 + 盘心小孔），绿色下载箭头自上而下落入盘心，
+// 左下角白色终端 `>_`。这里是 dock 顶部用的 canvas 手绘版（约 40px），
+// 坐标按源图 1600px 实测换算到 24 网格（×0.015）：圆环外接框
+// x 285~1315、y 239~1265（圆心 (800,752)、外半径 515px），内半径约
+// 317px（y=800 行实测蓝段 287~484 与 1117~1314）；箭头杆 x 733~866、
+// 顶 y 234、头最宽 x 637~962、下尖 y 811；盘心孔小环外接框
+// x 685~915、y 691~865；白色终端外接框 x 206~512、y 1220~1457。
+// 颜色是写死的源图实测值，不跟主题走：底 (12,25,58) 深海军蓝、
+// 环左 (46,146,255) 蓝 → 环右 (38,190,251) 青、箭头 (34,197,94) 绿。
+// 底方块圆角与源图 alpha 实测一致：半径约 315px（顶边 y=2 时
+// alpha 起点 x=314），即边长的 315/1600，40px 下约 7.9px。
 // ===========================================================================
 
-/// exec 标志绿（源图实测 (0,254,82)，终端绿）。
-const EXEC_GREEN: Color = Color::from_rgb8(0x00, 0xFE, 0x52);
-/// exec 标志 `>` 青（源图实测主色 (0,220,235)，亮青；webp 有损压缩使
-/// 个别像素在 (0,218,234)~(0,221,233) 间浮动）。
-const EXEC_CYAN: Color = Color::from_rgb8(0x00, 0xDC, 0xEB);
-/// exec 标志底方块色（源图实测背景 (26,25,30)，接近黑；.icns 里同一色）。
-const EXEC_BG: Color = Color::from_rgb8(0x1A, 0x19, 0x1E);
-/// exec 标志底方块圆角（边长的 302/1600：源图 1600px 下实测半径 302px，
-/// 与 .icns 圆角方块遮罩一致；40px 下约 7.6px）。
-const EXEC_BG_RADIUS_FRAC: f32 = 302.0 / 1600.0;
-/// exec 标志青 `>` 线宽（24 网格单位；源图线宽约 35px / 1600px ≈ 0.53 格，
-/// 这里取 0.9 格，40px 下约 1.5px，好认一点，仍比绿箭头杆细）。
-const EXEC_CHEVRON_WIDTH: f32 = 0.9;
-/// exec 标志白横线（0.8.6，终端光标 `_`；纯白 #FFFFFF）。
-const EXEC_LINE_WHITE: Color = Color::WHITE;
-/// exec 标志白横线线宽（24 网格单位；源图实测粗 15px / 1600px ≈ 0.225 格，
-/// 40px 下只有 0.375px、亚像素看不清，这里取 0.6 格、40px 下 1.0px——
-/// 能看清的最细一档，仍比青 `>` 细，读起来还是同一根短横）。
-const EXEC_LINE_WIDTH: f32 = 0.6;
+/// 光盘标志底色（源图实测 (12,25,58)，深海军蓝）。
+const DISC_BG: Color = Color::from_rgb8(0x0C, 0x19, 0x3A);
+/// 光盘标志底方块圆角（边长的 315/1600：源图 alpha 实测半径约 315px，
+/// 与 .icns 遮罩一致；40px 下约 7.9px）。
+const DISC_BG_RADIUS_FRAC: f32 = 315.0 / 1600.0;
+/// 光盘圆环渐变左端色（源图实测 (46,146,255)，蓝）。
+const DISC_RING_BLUE: Color = Color::from_rgb8(0x2E, 0x92, 0xFF);
+/// 光盘圆环渐变右端色（源图实测 (38,190,251)，青）。
+const DISC_RING_CYAN: Color = Color::from_rgb8(0x26, 0xBE, 0xFB);
+/// 下载箭头绿（源图实测 (34,197,94)）。
+const DISC_GREEN: Color = Color::from_rgb8(0x22, 0xC5, 0x5E);
+/// 盘心孔小环色（源图实测浅蓝白，取 (168,216,240)）。
+const DISC_HOLE: Color = Color::from_rgb8(0xA8, 0xD8, 0xF0);
+/// 盘心孔小环线宽（24 网格单位；源图约 22px / 1600px ≈ 0.33 格，
+/// 40px 下约 0.55px——太细会发灰，取 0.5 格（40px 下 0.83px）保可见）。
+const DISC_HOLE_WIDTH: f32 = 0.5;
+/// 终端 `>_` 白色（纯白 #FFFFFF）。
+const DISC_TERM_WHITE: Color = Color::WHITE;
+/// 终端 `>` 线宽（24 网格单位；源图约 55px / 1600px ≈ 0.83 格，
+/// 40px 下约 1.4px，好认）。
+const DISC_TERM_WIDTH: f32 = 0.85;
 
-/// exec 标志白横线（24 网格坐标，源图 1600px 实测换算）。
-///
-/// 右下角一根短横：x 970~1141px → 14.55~17.12 格；y 中心源图 1280px
-/// → 19.2 格，但 19.2 格在 40px 下正好是 32.0px、落在两个像素行之间，
-/// 1px 白描边被劈成两半、渲成灰色（实测约 140，见 0.8.6 验证）；
-/// 所以画在 19.5 格（40px 下 32.5px，正好是第 32 行的正中心），
-/// 1px 描边整行落在一个像素行里，渲出来就是白色。肉眼位置不变
-/// （只挪了 0.5px），仍在绿箭头右下方（箭头最右 14.3 格、下尖 y 15.7 格），
-/// 不与箭头、`>` 相交。
+/// 光盘圆环（24 网格坐标，源图 1600px 实测换算）。
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExecLine {
-    /// 横线左端（源图约 (970, 1280)，画时 y 取 19.5 格以对准像素中心）。
-    pub start: Point,
-    /// 横线右端（源图约 (1141, 1280)，画时 y 取 19.5 格以对准像素中心）。
-    pub end: Point,
+pub struct DiscRing {
+    /// 圆心（源图 (800,752)）。
+    pub center: Point,
+    /// 外半径（源图 515px）。
+    pub outer_radius: f32,
+    /// 内半径（源图约 317px）。
+    pub inner_radius: f32,
 }
 
-/// exec 标志白横线（24 网格坐标，源图 1600px 实测换算）。
-pub fn exec_logo_line() -> ExecLine {
-    let p = Point::new;
-    ExecLine {
-        start: p(14.55, 19.5),
-        end: p(17.12, 19.5),
+/// 光盘圆环（24 网格坐标，源图 1600px 实测换算）。
+pub fn disc_logo_ring() -> DiscRing {
+    DiscRing {
+        center: Point::new(12.0, 11.28),
+        outer_radius: 7.725,
+        inner_radius: 4.75,
     }
 }
 
-/// exec 标志青 `>` 的折线（24 网格坐标，源图 1600px 实测换算）。
-///
-/// 两条直臂：上臂端 → 顶点（直线），顶点 → 下臂端（直线）。
-/// 上臂端约 (465, 250)、顶点约 (1243, 805)、下臂端约 (468, 1350)。
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExecChevron {
-    /// 上臂端（源图约 (465, 250)）。
-    pub start: Point,
-    /// `>` 顶点（源图约 (1243, 805)）。
-    pub vertex: Point,
-    /// 下臂端（源图约 (468, 1350)）。
-    pub end: Point,
+/// 盘心孔小环（24 网格坐标）：圆心与半径。
+/// 源图外接框 x 685~915、y 691~865（上半被箭头盖住，圆心 y 取
+/// 可见段中心约 778px）。
+pub fn disc_logo_hole() -> (Point, f32) {
+    (Point::new(12.0, 11.67), 1.72)
 }
 
-/// exec 标志青 `>` 的折线（24 网格坐标，源图 1600px 实测换算）。
-pub fn exec_logo_chevron() -> ExecChevron {
-    let p = Point::new;
-    ExecChevron {
-        start: p(7.0, 3.8),
-        vertex: p(18.6, 12.0),
-        end: p(7.0, 20.2),
-    }
-}
-
-/// exec 标志的粗实心绿下箭头（24 网格坐标，源图 1600px 实测换算）。
+/// 下载箭头（24 网格坐标，源图 1600px 实测换算）。
 ///
-/// 闭合七边形，杆 + 头一体：杆 x 10.7~12.3（源图 711~823px）、
-/// 顶 y 8.6（源图 573px）；头底边 y 12.4（源图约 824px），
-/// x 8.8~14.3（源图 588~948px）；下尖 (11.5, 15.7)（源图 (768, 1048)）。
-/// 箭头整体嵌在青 `>` 里面（见测试）。`ExecProgram` 把它实心填充成绿色。
-pub fn exec_logo_arrow() -> Segment {
+/// 闭合七边形，杆 + 头一体：杆 x 11.0~13.0（源图 733~866px）、
+/// 顶 y 3.5（源图 234px，贴圆环上沿）；头最宽 x 9.56~14.44
+/// （源图 637~962px），头顶 y 9.6；下尖 (12.0, 12.17)
+/// （源图 (800,811)），落进盘心孔里。
+pub fn disc_logo_arrow() -> Segment {
     let p = Point::new;
     Segment::Polyline {
         points: vec![
-            p(10.7, 8.6),
-            p(12.3, 8.6),
-            p(12.3, 12.4),
-            p(14.3, 12.4),
-            p(11.5, 15.7),
-            p(8.8, 12.4),
-            p(10.7, 12.4),
+            p(11.0, 3.5),
+            p(13.0, 3.5),
+            p(13.0, 9.6),
+            p(14.44, 9.6),
+            p(12.0, 12.17),
+            p(9.56, 9.6),
+            p(11.0, 9.6),
         ],
         closed: true,
     }
 }
 
-/// 渲染一个 exec 标志，`size` 为边长（像素，dock 顶部约 40）。
-/// 先画接近黑的圆角方块底，再画青 `>` + 绿箭头 + 右下角白横线，无文字；
-/// 颜色是写死的底色 + 亮青 + 终端绿 + 纯白，不跟主题走。
-pub fn exec_logo<Message>(size: f32) -> Element<'static, Message>
+/// 终端 `>_`（24 网格坐标，源图 1600px 实测换算，左下角）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiscTerminal {
+    /// `>` 上臂端。
+    pub chevron_start: Point,
+    /// `>` 顶点（最右点）。
+    pub chevron_vertex: Point,
+    /// `>` 下臂端。
+    pub chevron_end: Point,
+    /// `_` 左端。
+    pub underscore_start: Point,
+    /// `_` 右端。
+    pub underscore_end: Point,
+}
+
+/// 终端 `>_`（24 网格坐标，源图 1600px 实测换算，左下角）。
+pub fn disc_logo_terminal() -> DiscTerminal {
+    let p = Point::new;
+    DiscTerminal {
+        chevron_start: p(3.7, 18.35),
+        chevron_vertex: p(5.55, 20.15),
+        chevron_end: p(3.7, 21.95),
+        underscore_start: p(6.0, 21.6),
+        underscore_end: p(7.75, 21.6),
+    }
+}
+
+/// 渲染一个光盘标志，`size` 为边长（像素，dock 顶部约 40）。
+/// 先画深海军蓝圆角方块底，再画蓝→青渐变圆环 + 盘心孔 + 绿箭头 +
+/// 左下白色终端 `>_`，无文字；颜色是写死的源图实测值，不跟主题走。
+pub fn disc_logo<Message>(size: f32) -> Element<'static, Message>
 where
     Message: 'static,
 {
-    let program = ExecProgram {
+    let program = DiscProgram {
         cache: Cache::default(),
     };
     Canvas::new(program)
@@ -681,14 +698,23 @@ where
         .into()
 }
 
-/// canvas 上的 exec 标志绘制程序：先填接近黑的圆角方块底，再画青 `>` 折线
-/// 描边（圆头圆角）+ 绿箭头实心填充。不画文字（24 网格 → 像素换算复用
-/// `IconProgram::map_point` / `IconProgram::to_path`）。
-struct ExecProgram {
+/// canvas 上的光盘标志绘制程序（24 网格 → 像素换算复用
+/// `IconProgram::map_point` / `IconProgram::to_path` / `arc_points`）。
+struct DiscProgram {
     cache: Cache,
 }
 
-impl<Message> canvas::Program<Message> for ExecProgram {
+/// 两个颜色按 t（0..=1）线性插值（圆环渐变分段上色用）。
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color::from_rgb(
+        a.r + (b.r - a.r) * t,
+        a.g + (b.g - a.g) * t,
+        a.b + (b.b - a.b) * t,
+    )
+}
+
+impl<Message> canvas::Program<Message> for DiscProgram {
     type State = ();
 
     fn draw(
@@ -702,48 +728,99 @@ impl<Message> canvas::Program<Message> for ExecProgram {
         let size = bounds.width.min(bounds.height);
         let scale = size / GRID_SIZE;
         let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
-            // 底：接近黑的圆角方块，铺满整个 canvas（0.8.4 补回，0.8.3 漏画了）；
-            // 圆角与 .icns 遮罩一致（边长的 302/1600）。局部坐标，原点 0,0。
+            // 底：深海军蓝圆角方块，铺满整个 canvas；圆角与源图
+            // alpha 实测一致（边长的 315/1600）。局部坐标，原点 0,0。
             let bg = Path::rounded_rectangle(
                 Point::new(0.0, 0.0),
                 bounds.size(),
-                border::Radius::from(EXEC_BG_RADIUS_FRAC * size),
+                border::Radius::from(DISC_BG_RADIUS_FRAC * size),
             );
-            frame.fill(&bg, EXEC_BG);
-            // 青 `>`：上臂端 → 顶点 → 下臂端，两段直线，圆头圆角描边。
-            let chevron = exec_logo_chevron();
+            frame.fill(&bg, DISC_BG);
             let map = |pt: Point| IconProgram::map_point(pt, bounds);
-            let path = Path::new(|builder| {
-                builder.move_to(map(chevron.start));
-                builder.line_to(map(chevron.vertex));
-                builder.line_to(map(chevron.end));
+            // 光盘圆环：48 段弧拼成，颜色按段中点的水平位置在
+            // 蓝→青之间插值（左蓝右青，和源图渐变方向一致）；
+            // 线宽 = 外半径 − 内半径，圆头接缝不露白。
+            let ring = disc_logo_ring();
+            let mid_radius = (ring.outer_radius + ring.inner_radius) / 2.0;
+            let ring_width = (ring.outer_radius - ring.inner_radius) * scale;
+            let segments = 48;
+            for i in 0..segments {
+                let start_deg = i as f32 * 360.0 / segments as f32;
+                let end_deg = (i + 1) as f32 * 360.0 / segments as f32;
+                let pts = IconProgram::arc_points(
+                    ring.center,
+                    mid_radius,
+                    start_deg,
+                    end_deg,
+                    bounds,
+                );
+                let mid_deg = (start_deg + end_deg) / 2.0;
+                let mid_x = ring.center.x + mid_radius * mid_deg.to_radians().cos();
+                let t = (mid_x - (ring.center.x - ring.outer_radius))
+                    / (2.0 * ring.outer_radius);
+                let path = Path::new(|builder| {
+                    if let Some((first, rest)) = pts.split_first() {
+                        builder.move_to(*first);
+                        for pt in rest {
+                            builder.line_to(*pt);
+                        }
+                    }
+                });
+                frame.stroke(
+                    &path,
+                    Stroke {
+                        width: ring_width,
+                        style: canvas::stroke::Style::Solid(lerp_color(
+                            DISC_RING_BLUE,
+                            DISC_RING_CYAN,
+                            t,
+                        )),
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
+                );
+            }
+            // 盘心孔小环：先画，箭头下尖盖在它上面落进孔里。
+            let (hole_center, hole_radius) = disc_logo_hole();
+            frame.stroke(
+                &Path::circle(map(hole_center), hole_radius * scale),
+                Stroke {
+                    width: DISC_HOLE_WIDTH * scale,
+                    style: canvas::stroke::Style::Solid(DISC_HOLE),
+                    ..Stroke::default()
+                },
+            );
+            // 绿下载箭头：实心填充七边形，自圆环上沿落入盘心。
+            let arrow = IconProgram::to_path(&disc_logo_arrow(), bounds);
+            frame.fill(&arrow, DISC_GREEN);
+            // 白色终端 `>_`：左下角，`>` 两段折线 + `_` 短横，
+            // 圆头描边，和源图同风格。
+            let term = disc_logo_terminal();
+            let chevron_path = Path::new(|builder| {
+                builder.move_to(map(term.chevron_start));
+                builder.line_to(map(term.chevron_vertex));
+                builder.line_to(map(term.chevron_end));
             });
             frame.stroke(
-                &path,
+                &chevron_path,
                 Stroke {
-                    width: EXEC_CHEVRON_WIDTH * scale,
-                    style: canvas::stroke::Style::Solid(EXEC_CYAN),
+                    width: DISC_TERM_WIDTH * scale,
+                    style: canvas::stroke::Style::Solid(DISC_TERM_WHITE),
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
                 },
             );
-            // 绿下箭头：实心填充七边形，嵌在青 `>` 里面，不与 `>` 相交。
-            let arrow = IconProgram::to_path(&exec_logo_arrow(), bounds);
-            frame.fill(&arrow, EXEC_GREEN);
-            // 白横线（0.8.6，终端光标 `_`）：右下角一根短横，圆头描边，
-            // 与青 `>` 同风格；源图粗 0.225 格在 40px 下看不清，画成
-            // 0.6 格（1.0px）才可见，位置和长度不变。
-            let line = exec_logo_line();
-            let line_path = Path::new(|builder| {
-                builder.move_to(map(line.start));
-                builder.line_to(map(line.end));
+            let underscore_path = Path::new(|builder| {
+                builder.move_to(map(term.underscore_start));
+                builder.line_to(map(term.underscore_end));
             });
             frame.stroke(
-                &line_path,
+                &underscore_path,
                 Stroke {
-                    width: EXEC_LINE_WIDTH * scale,
-                    style: canvas::stroke::Style::Solid(EXEC_LINE_WHITE),
+                    width: DISC_TERM_WIDTH * scale,
+                    style: canvas::stroke::Style::Solid(DISC_TERM_WHITE),
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
@@ -1099,179 +1176,191 @@ mod tests {
         assert_eq!(circle, filled);
     }
 
-    // ---- exec 标志（0.8.3，v3g chevron-cyan 版）----
+    // ---- 光盘标志（0.8.17，V2 大光盘+箭头入盘心）----
 
     #[test]
-    fn exec_logo_chevron_is_open_v_shape() {
-        // 青 `>`：两段直臂的折线，上臂端 → 顶点 → 下臂端；
-        // 顶点是最右点、上下臂端 x 相近（对称）、三点都在 24 网格内。
-        let ch = exec_logo_chevron();
-        assert!(in_grid(ch.start), "上臂端越界：{:?}", ch.start);
-        assert!(in_grid(ch.vertex), "顶点越界：{:?}", ch.vertex);
-        assert!(in_grid(ch.end), "下臂端越界：{:?}", ch.end);
-        assert!(ch.start.y < ch.vertex.y, "上臂应向下走");
-        assert!(ch.vertex.y < ch.end.y, "下臂应继续向下走");
-        assert!(ch.vertex.x > ch.start.x, "顶点应是最右点");
-        assert!(ch.vertex.x > ch.end.x, "顶点应是最右点");
-        assert!(
-            (ch.start.x - ch.end.x).abs() < 0.5,
-            "上下臂端应对称：{:?} / {:?}",
-            ch.start,
-            ch.end
-        );
-        // 顶点和臂端对得上源图实测（×0.015 换算）。
-        assert!((ch.vertex.x - 18.6).abs() < 1e-5);
-        assert!((ch.vertex.y - 12.0).abs() < 1e-5);
-        assert!((ch.start.x - 7.0).abs() < 1e-5);
-        assert!((ch.start.y - 3.8).abs() < 1e-5);
+    fn disc_logo_ring_geometry_matches_source() {
+        // 圆环：圆心 (12, 11.28)、外半径 7.725、内半径 4.75
+        //（源图 1600px 实测 ×0.015 换算）；整环在 24 网格内，
+        // 环带厚约 2.975 格（粗环，40px 下约 5px）。
+        let ring = disc_logo_ring();
+        assert!((ring.center.x - 12.0).abs() < 1e-5);
+        assert!((ring.center.y - 11.28).abs() < 1e-5);
+        assert!((ring.outer_radius - 7.725).abs() < 1e-5);
+        assert!((ring.inner_radius - 4.75).abs() < 1e-5);
+        assert!(ring.center.x - ring.outer_radius >= 0.0, "圆环左沿越界");
+        assert!(ring.center.x + ring.outer_radius <= 24.0, "圆环右沿越界");
+        assert!(ring.center.y - ring.outer_radius >= 0.0, "圆环上沿越界");
+        assert!(ring.center.y + ring.outer_radius <= 24.0, "圆环下沿越界");
+        let band = ring.outer_radius - ring.inner_radius;
+        assert!((band - 2.975).abs() < 1e-5, "环带厚应为 2.975 格，实测 {band}");
+        // 盘心孔：小环在圆环内圈里面，圆心接近圆环圆心（只低 0.39 格）。
+        let (hole_center, hole_radius) = disc_logo_hole();
+        assert!(hole_radius < ring.inner_radius, "盘心孔应小于圆环内半径");
+        let dx = hole_center.x - ring.center.x;
+        let dy = hole_center.y - ring.center.y;
+        assert!((dx * dx + dy * dy).sqrt() < 0.5, "盘心孔圆心应贴近圆环圆心");
+        // 盘心孔线宽 40px 下约 0.83px：源图原粗 0.33 格只有 0.55px
+        // 会发灰，取 0.5 格保可见，但仍明显比圆环带细。
+        let w40 = DISC_HOLE_WIDTH * 40.0 / GRID_SIZE;
+        assert!(w40 > 0.7 && w40 < 1.0, "40px 下盘心孔线宽应在 (0.7, 1.0)px，实测 {w40}");
+        assert!(DISC_HOLE_WIDTH < band, "盘心孔线应比圆环带细");
     }
 
     #[test]
-    fn exec_logo_arrow_is_closed_down_arrow_nested_in_chevron() {
-        // 绿箭头：闭合七边形（杆 + 头一体），下尖是全图最低点，
-        // 杆比头窄；整个箭头嵌在青 `>` 里面（每个顶点都在对应高度的
-        // `>` 臂线左侧），且不碰 `>`。
-        let points = match exec_logo_arrow() {
+    fn disc_logo_arrow_falls_into_disc_hole() {
+        // 绿箭头：闭合七边形（杆 + 头一体）；杆贴圆环上沿进入，
+        // 下尖落进盘心孔小环里面，头比杆宽。
+        let points = match disc_logo_arrow() {
             Segment::Polyline { points, closed } => {
-                assert!(closed, "exec 箭头必须是闭合的");
+                assert!(closed, "光盘箭头必须是闭合的");
                 assert_eq!(points.len(), 7, "箭头是杆+头七边形");
                 for pt in &points {
-                    assert!(in_grid(*pt), "exec 箭头顶点越界：{pt:?}");
+                    assert!(in_grid(*pt), "光盘箭头顶点越界：{pt:?}");
                 }
                 points
             }
-            _ => panic!("exec 箭头只应是闭合折线"),
+            _ => panic!("光盘箭头只应是闭合折线"),
         };
-        // 下尖：最低点，x 在中心附近（源图 (768, 1048) → (11.5, 15.7)）。
+        let ring = disc_logo_ring();
+        let (hole_center, hole_radius) = disc_logo_hole();
+        // 下尖：最低点 (12, 12.17)，在盘心孔小环里面（到孔圆心距离
+        // 小于孔半径），且在圆环圆心下方。
         let tip = points
             .iter()
             .max_by(|a, b| a.y.partial_cmp(&b.y).unwrap())
             .copied()
             .unwrap();
-        assert!((tip.x - 11.5).abs() < 1e-5);
-        assert!((tip.y - 15.7).abs() < 1e-5);
-        // 杆：顶边 y 8.6，宽 1.6（x 10.7~12.3）；头：底边 y 12.4，
-        // 宽 5.5（x 8.8~14.3），比杆宽。
+        assert!((tip.x - 12.0).abs() < 1e-5);
+        assert!((tip.y - 12.17).abs() < 1e-5);
+        let dx = tip.x - hole_center.x;
+        let dy = tip.y - hole_center.y;
+        assert!(
+            (dx * dx + dy * dy).sqrt() < hole_radius,
+            "箭头下尖应落进盘心孔：{tip:?}"
+        );
+        assert!(tip.y > ring.center.y, "下尖应在圆环圆心下方");
+        // 杆：顶边 y 3.5，宽 2.0（x 11~13），杆心 x 与圆环圆心同轴；
+        // 杆顶贴圆环上沿（圆环上沿 y = 11.28 − 7.725 = 3.555）。
         let top: Vec<f32> = points
             .iter()
-            .filter(|p| (p.y - 8.6).abs() < 1e-5)
+            .filter(|p| (p.y - 3.5).abs() < 1e-5)
             .map(|p| p.x)
             .collect();
         assert_eq!(top.len(), 2, "杆顶应有两个点");
-        assert!((top.iter().fold(f32::MAX, |a, &b| a.min(b)) - 10.7).abs() < 1e-5);
-        assert!((top.iter().fold(f32::MIN, |a, &b| a.max(b)) - 12.3).abs() < 1e-5);
+        let shaft_min = top.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let shaft_max = top.iter().fold(f32::MIN, |a, &b| a.max(b));
+        assert!((shaft_min - 11.0).abs() < 1e-5);
+        assert!((shaft_max - 13.0).abs() < 1e-5);
+        assert!(
+            ((shaft_min + shaft_max) / 2.0 - ring.center.x).abs() < 1e-5,
+            "箭头杆应与圆环同轴"
+        );
+        let ring_top = ring.center.y - ring.outer_radius;
+        assert!(
+            (3.5 - ring_top).abs() < 0.1,
+            "杆顶应贴圆环上沿：杆顶 3.5，圆环上沿 {ring_top}"
+        );
+        // 头：底边 y 9.6 四个点，宽 4.88（x 9.56~14.44），比杆宽。
         let head_base: Vec<f32> = points
             .iter()
-            .filter(|p| (p.y - 12.4).abs() < 1e-5)
+            .filter(|p| (p.y - 9.6).abs() < 1e-5)
             .map(|p| p.x)
             .collect();
-        assert_eq!(head_base.len(), 4, "头底边 y 12.4 应有四个点（杆两侧 + 头两角）");
+        assert_eq!(head_base.len(), 4, "头底边 y 9.6 应有四个点（杆两侧 + 头两角）");
         let head_w = head_base.iter().fold(f32::MIN, |a, &b| a.max(b))
             - head_base.iter().fold(f32::MAX, |a, &b| a.min(b));
-        let shaft_w =
-            top.iter().fold(f32::MIN, |a, &b| a.max(b)) - top.iter().fold(f32::MAX, |a, &b| a.min(b));
-        assert!((head_w - 5.5).abs() < 1e-5, "头宽 5.5，实测 {head_w}");
-        assert!(head_w > shaft_w, "箭头应比杆宽");
-        // 嵌套：每个箭头顶点都在同高度 `>` 臂线的左侧。
-        let ch = exec_logo_chevron();
-        for pt in &points {
-            let arm_x = if pt.y <= ch.vertex.y {
-                // 上臂：start → vertex
-                ch.vertex.x
-                    - (ch.vertex.y - pt.y) * (ch.vertex.x - ch.start.x)
-                        / (ch.vertex.y - ch.start.y)
-            } else {
-                // 下臂：vertex → end
-                ch.vertex.x
-                    - (pt.y - ch.vertex.y) * (ch.vertex.x - ch.end.x)
-                        / (ch.end.y - ch.vertex.y)
-            };
-            assert!(
-                pt.x < arm_x,
-                "箭头顶点应在 `>` 臂线左侧：{pt:?}，臂线 x={arm_x}"
-            );
-        }
+        assert!((head_w - 4.88).abs() < 1e-5, "头宽 4.88，实测 {head_w}");
+        assert!(head_w > shaft_max - shaft_min, "箭头头应比杆宽");
     }
 
     #[test]
-    fn exec_logo_colors_are_fixed_not_theme() {
-        // 颜色是写死的源图实测值，不跟主题文字色走：
-        // 底 (26,25,30) 接近黑、青 `>` (0,220,235)、绿箭头 (0,254,82) 终端绿。
-        assert_eq!(EXEC_BG, Color::from_rgb8(0x1A, 0x19, 0x1E));
-        assert_eq!(EXEC_CYAN, Color::from_rgb8(0x00, 0xDC, 0xEB));
-        assert_eq!(EXEC_GREEN, Color::from_rgb8(0x00, 0xFE, 0x52));
-        assert_ne!(EXEC_CYAN, Theme::Light.palette().text);
-        assert_ne!(EXEC_GREEN, Theme::Light.palette().text);
-        // 底必须是黑的：三个通道都 ≤ 32/255（实测 26,25,30），且明显比青、绿暗。
-        // 0.8.3 漏画底就是丢了这个色，回归测试钉住它。
-        assert!(
-            EXEC_BG.r <= 32.0 / 255.0
-                && EXEC_BG.g <= 32.0 / 255.0
-                && EXEC_BG.b <= 32.0 / 255.0,
-            "exec 底色必须是黑的：{:?}",
-            EXEC_BG
-        );
-        // 底色整体比青、绿都暗（按三通道和算亮度；不能逐通道比，
-        // 青、绿的红通道是 0，比底的 26 还小）。
+    fn disc_logo_colors_are_fixed_not_theme() {
+        // 颜色是写死的源图实测值，不跟主题走：底 (12,25,58) 深海军蓝、
+        // 环左 (46,146,255) 蓝 → 环右 (38,190,251) 青、箭头 (34,197,94) 绿。
+        assert_eq!(DISC_BG, Color::from_rgb8(0x0C, 0x19, 0x3A));
+        assert_eq!(DISC_RING_BLUE, Color::from_rgb8(0x2E, 0x92, 0xFF));
+        assert_eq!(DISC_RING_CYAN, Color::from_rgb8(0x26, 0xBE, 0xFB));
+        assert_eq!(DISC_GREEN, Color::from_rgb8(0x22, 0xC5, 0x5E));
+        assert_ne!(DISC_RING_BLUE, DISC_RING_CYAN, "渐变两端必须不同色");
+        // 底是深海军蓝：蓝通道最大、整体暗，且比环、箭头都暗。
+        assert!(DISC_BG.b > DISC_BG.r && DISC_BG.b > DISC_BG.g, "底色应是蓝调");
         let brightness = |c: Color| c.r + c.g + c.b;
         assert!(
-            brightness(EXEC_BG) < brightness(EXEC_CYAN).min(brightness(EXEC_GREEN)),
-            "底色应比青、绿都暗"
+            brightness(DISC_BG) < brightness(DISC_RING_BLUE).min(brightness(DISC_GREEN)),
+            "底色应比圆环、箭头都暗"
         );
-        // 青 `>` 描边比绿箭头杆细（源图线宽约 0.53 格，取 0.9 格保 40px 可见）。
-        assert!(EXEC_CHEVRON_WIDTH < 1.6, "青线应比箭头杆窄");
-        assert!(EXEC_CHEVRON_WIDTH > 0.5, "青线不能太细，40px 下看不清");
+        // 箭头是绿色：绿通道最大。
+        assert!(DISC_GREEN.g > DISC_GREEN.r && DISC_GREEN.g > DISC_GREEN.b, "箭头应是绿的");
+        // 渐变插值：t=0 左端蓝、t=1 右端青、中间在两者之间。
+        assert_eq!(lerp_color(DISC_RING_BLUE, DISC_RING_CYAN, 0.0), DISC_RING_BLUE);
+        assert_eq!(lerp_color(DISC_RING_BLUE, DISC_RING_CYAN, 1.0), DISC_RING_CYAN);
+        let mid = lerp_color(DISC_RING_BLUE, DISC_RING_CYAN, 0.5);
+        assert!(mid.g > DISC_RING_BLUE.g && mid.g < DISC_RING_CYAN.g, "渐变中点绿通道应在两端之间");
     }
 
     #[test]
-    fn exec_logo_background_radius_matches_icns_mask() {
-        // 底方块圆角与 .icns 圆角方块遮罩一致：源图 1600px 下实测半径 302px。
-        assert!((EXEC_BG_RADIUS_FRAC - 302.0 / 1600.0).abs() < 1e-6);
-        // 40px dock 下约 7.6px：大于 0，小于半边长（不是整圆）。
-        let r40 = EXEC_BG_RADIUS_FRAC * 40.0;
-        assert!((r40 - 7.55).abs() < 0.01, "40px 下圆角应约 7.55px，实测 {r40}");
+    fn disc_logo_background_radius_matches_source_mask() {
+        // 底方块圆角与源图 alpha 实测一致：1600px 下半径约 315px。
+        assert!((DISC_BG_RADIUS_FRAC - 315.0 / 1600.0).abs() < 1e-6);
+        // 40px dock 下约 7.9px：大于 0，小于半边长（不是整圆）。
+        let r40 = DISC_BG_RADIUS_FRAC * 40.0;
+        assert!((r40 - 7.875).abs() < 0.01, "40px 下圆角应约 7.875px，实测 {r40}");
         assert!(r40 > 0.0 && r40 < 20.0, "圆角应在 (0, 20) 内：{r40}");
     }
 
     #[test]
-    fn exec_logo_line_is_white_dash_at_bottom_right() {
-        // 白横线（0.8.6，v3h 4 号）：右下角一根短横，终端光标 `_`；
-        // 源图实测 x 970~1141、y 中心 1280（1600px）→ 24 网格换算
-        // （×0.015）：x 14.55~17.12，y 中心 19.2；但 19.2 格在 40px 下
-        // 是 32.0px、正落在像素行之间，1px 白线会被劈成两半渲成灰色，
-        // 所以画在 19.5 格（40px 下 32.5px，像素行正中心），渲出来是白色。
-        let line = exec_logo_line();
-        assert!(in_grid(line.start), "横线左端越界：{:?}", line.start);
-        assert!(in_grid(line.end), "横线右端越界：{:?}", line.end);
-        assert!((line.start.x - 14.55).abs() < 1e-5);
-        assert!((line.end.x - 17.12).abs() < 1e-5);
-        assert!((line.start.y - 19.5).abs() < 1e-5);
-        assert!((line.end.y - 19.5).abs() < 1e-5, "横线应是水平的");
-        // 40px 下横线中心应对准像素行正中心（32.5px），否则 1px 白线
-        // 跨两行、渲成灰色（0.8.6 首验实测约 140）；源图 y 中心是 19.2 格，
-        // 只挪 0.3 格（0.5px），肉眼位置不变。
-        let y40 = line.start.y * 40.0 / GRID_SIZE;
-        assert!((y40 - 32.5).abs() < 1e-5, "40px 下横线中心应在 32.5px，实测 {y40}");
-        assert!((y40.fract() - 0.5).abs() < 1e-5, "横线中心应在像素行正中");
-        // 位置：右下角——在绿箭头右下方（箭头最右 14.3 格、下尖 y 15.7 格），
-        // 且在 `>` 顶点（18.6 格）左侧，不与箭头、`>` 相交。
-        assert!(line.start.x > 14.3, "横线应在箭头右方");
-        assert!(line.start.y > 15.7, "横线应在箭头下方");
-        assert!(line.end.x < 18.6, "横线不应超过 `>` 顶点");
-        // 颜色：纯白。
-        assert_eq!(EXEC_LINE_WHITE, Color::WHITE);
-        // 粗细：源图 0.225 格在 40px 下只有 0.375px、看不清；画成 0.6 格
-        // （40px 下 1.0px）才可见，仍比青 `>`（0.9 格）细，读起来还是短横。
-        let w40 = EXEC_LINE_WIDTH * 40.0 / GRID_SIZE;
-        assert!((w40 - 1.0).abs() < 1e-5, "40px 下横线应为 1.0px，实测 {w40}");
-        assert!(EXEC_LINE_WIDTH < EXEC_CHEVRON_WIDTH, "横线应比青 `>` 细");
-        assert!(EXEC_LINE_WIDTH > 0.225, "横线不能按源图原粗画，40px 下看不清");
+    fn disc_logo_terminal_sits_bottom_left_outside_ring() {
+        // 终端 `>_`：左下角白色 `>` + `_`，全部在圆环外圈之外，
+        // 不与圆环、箭头相交；`_` 在 `>` 顶点右侧、与 `>` 下臂同高附近。
+        let term = disc_logo_terminal();
+        let ring = disc_logo_ring();
+        let pts = [
+            term.chevron_start,
+            term.chevron_vertex,
+            term.chevron_end,
+            term.underscore_start,
+            term.underscore_end,
+        ];
+        for pt in pts {
+            assert!(in_grid(pt), "终端点越界：{pt:?}");
+            let dx = pt.x - ring.center.x;
+            let dy = pt.y - ring.center.y;
+            assert!(
+                (dx * dx + dy * dy).sqrt() > ring.outer_radius,
+                "终端点应在圆环外圈之外：{pt:?}"
+            );
+        }
+        // `>`：顶点是最右点，上下臂端 x 相等（对称）。
+        assert!(term.chevron_vertex.x > term.chevron_start.x, "`>` 顶点应是最右点");
+        assert!(term.chevron_vertex.x > term.chevron_end.x, "`>` 顶点应是最右点");
+        assert!(
+            (term.chevron_start.x - term.chevron_end.x).abs() < 1e-5,
+            "`>` 上下臂端应对称"
+        );
+        assert!(term.chevron_start.y < term.chevron_vertex.y, "`>` 上臂应向下走");
+        assert!(term.chevron_vertex.y < term.chevron_end.y, "`>` 下臂应继续向下走");
+        // `_`：水平短横，在 `>` 顶点右侧，y 与 `>` 下臂端接近（同基线）。
+        assert!(term.underscore_start.x > term.chevron_vertex.x, "`_` 应在 `>` 顶点右侧");
+        assert!(
+            (term.underscore_start.y - term.underscore_end.y).abs() < 1e-5,
+            "`_` 应是水平的"
+        );
+        assert!(
+            (term.underscore_start.y - term.chevron_end.y).abs() < 0.5,
+            "`_` 应与 `>` 下臂同基线附近"
+        );
+        assert!(term.underscore_end.x > term.underscore_start.x, "`_` 应有长度");
+        // 颜色纯白；线宽 40px 下约 1.42px，好认。
+        assert_eq!(DISC_TERM_WHITE, Color::WHITE);
+        let w40 = DISC_TERM_WIDTH * 40.0 / GRID_SIZE;
+        assert!(w40 > 1.0 && w40 < 2.0, "40px 下终端线宽应在 (1, 2)px，实测 {w40}");
     }
 
     #[test]
-    fn exec_logo_element_constructs_at_sizes() {
+    fn disc_logo_element_constructs_at_sizes() {
         // 16px 小图标 / 40px dock 构造都不 panic。
-        let _ = super::exec_logo::<()>(16.0);
-        let _ = super::exec_logo::<()>(40.0);
+        let _ = super::disc_logo::<()>(16.0);
+        let _ = super::disc_logo::<()>(40.0);
     }
 }

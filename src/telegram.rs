@@ -388,6 +388,36 @@ fn video_display_text(text: &str, name: &str) -> String {
 
 /// 是不是视频文件：mime 是 video，或文件名是视频后缀，或文档带 Video 属性。
 /// 跟原来桌面版的筛选口径一致（还要再加 size > 5MB 那道）。
+/// t.me 链接解析结果：用户名形式或内部 id 形式，附消息 id。
+#[derive(Debug, PartialEq)]
+enum TgLink {
+    Username(String, i64),
+    Internal(i64, i64),
+}
+
+/// 解析 t.me 消息链接：t.me/<用户名>/<id>、t.me/<用户名>/<话题>/<id>、t.me/c/<内部id>/<id>。
+fn parse_tg_link(url: &str) -> Option<TgLink> {
+    let rest = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let path = rest
+        .strip_prefix("t.me/")
+        .or_else(|| rest.strip_prefix("telegram.me/"))?;
+    let path = path.trim_matches('/');
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let msg_id: i64 = segs.last()?.parse().ok()?;
+    if msg_id <= 0 || segs.len() < 2 {
+        return None;
+    }
+    if segs[0] == "c" {
+        let internal: i64 = segs.get(1)?.parse().ok()?;
+        Some(TgLink::Internal(internal, msg_id))
+    } else {
+        Some(TgLink::Username(segs[0].to_string(), msg_id))
+    }
+}
+
 fn is_video_document(doc: &Document) -> bool {
     if let Some(mime) = doc.mime_type() {
         if mime.contains("video") {
@@ -1207,6 +1237,122 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
                 videos: out,
             });
         }
+        "queue_add_link" => {
+            // 0.9.0：t.me 链接直加队列（命令面板 tg 动词 / 粘贴链接）。
+            // 支持 t.me/<用户名>/<消息id> 与 t.me/c/<内部id>/<消息id>。
+            let url = req["url"].as_str().unwrap_or("").trim().to_string();
+            let client = match ensure_client(shared).await {
+                Ok(c) => c,
+                Err(e) => {
+                    emit_err("queue_add_link", e);
+                    return;
+                }
+            };
+            if !client.is_authorized().await.unwrap_or(false) {
+                emit_err("queue_add_link", "未登录，请先登录".to_string());
+                return;
+            }
+            let (peer_ref, group_id, msg_id) = match parse_tg_link(&url) {
+                Some(TgLink::Internal(internal, msg_id)) => {
+                    let peer = {
+                        let s = shared.lock().await;
+                        s.peers.get(&internal).copied()
+                    };
+                    match peer {
+                        Some(p) => (p, internal, msg_id),
+                        None => {
+                            emit_err(
+                                "queue_add_link",
+                                "这个频道不在列表里，点一下“刷新群列表”再试".to_string(),
+                            );
+                            return;
+                        }
+                    }
+                }
+                Some(TgLink::Username(username, msg_id)) => {
+                    match client.resolve_username(&username).await {
+                        Ok(Some(peer)) => {
+                            let gid = peer.id().bare_id_unchecked();
+                            match peer.to_ref().await {
+                                Ok(Some(r)) => (r, gid, msg_id),
+                                _ => {
+                                    emit_err("queue_add_link", "解析频道失败".to_string());
+                                    return;
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            emit_err("queue_add_link", format!("找不到频道 {username}"));
+                            return;
+                        }
+                        Err(e) => {
+                            emit_err("queue_add_link", format!("解析链接失败：{e}"));
+                            return;
+                        }
+                    }
+                }
+                None => {
+                    emit_err("queue_add_link", format!("认不出这个链接：{url}"));
+                    return;
+                }
+            };
+            let msgs = match client.get_messages_by_id(peer_ref, &[msg_id as i32]).await {
+                Ok(m) => m,
+                Err(e) => {
+                    emit_err("queue_add_link", format!("找消息失败：{e}"));
+                    return;
+                }
+            };
+            let Some(Some(msg)) = msgs.into_iter().next() else {
+                emit_err("queue_add_link", format!("找不到消息 {msg_id}，可能已被删除"));
+                return;
+            };
+            let Some(media) = msg.media() else {
+                emit_err("queue_add_link", "这条消息没有媒体文件".to_string());
+                return;
+            };
+            let (size, is_video, name) = match &media {
+                Media::Document(d) => (
+                    d.size().unwrap_or(0) as u64,
+                    is_video_document(d),
+                    d.name().unwrap_or("").to_string(),
+                ),
+                _ => (0, false, String::new()),
+            };
+            if !is_video || size == 0 {
+                emit_err("queue_add_link", "这条消息不是可下载的视频".to_string());
+                return;
+            }
+            {
+                let mut s = shared.lock().await;
+                s.peers.insert(group_id, peer_ref);
+                if s.queue.iter().any(|i| i.msg_id == msg_id && i.group_id == group_id) {
+                    emit_err("queue_add_link", "这个视频已在队列里".to_string());
+                    return;
+                }
+                s.queue.push(TgQueueItem {
+                    msg_id,
+                    group_id,
+                    size,
+                    text: video_display_text(msg.text(), &name),
+                    date: fmt_tg_date(msg.date()),
+                    status: "等待中".to_string(),
+                    downloaded: 0,
+                    total: size,
+                    speed: 0.0,
+                    avg: 0.0,
+                    out_path: String::new(),
+                    finish_time: None,
+                    error: String::new(),
+                    paused: false,
+                    dl_ranges: Vec::new(),
+                });
+                s.save_queue();
+                s.emit_queue();
+            }
+            maybe_start_pump(shared).await;
+            let _ = ev_tx.send(TgEvent::Ok);
+        }
         "queue_add" => {
             {
                 let mut s = shared.lock().await;
@@ -1633,6 +1779,25 @@ mod tests {
         assert!(it333.paused);
         assert!(sh.queue.iter().all(|i| i.msg_id != 444));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_tg_link_forms() {
+        assert_eq!(
+            parse_tg_link("https://t.me/techchannel/412"),
+            Some(TgLink::Username("techchannel".to_string(), 412))
+        );
+        assert_eq!(
+            parse_tg_link("t.me/techchannel/99/412"),
+            Some(TgLink::Username("techchannel".to_string(), 412))
+        );
+        assert_eq!(
+            parse_tg_link("https://t.me/c/1234567890/55"),
+            Some(TgLink::Internal(1234567890, 55))
+        );
+        assert_eq!(parse_tg_link("https://example.com/x/1"), None);
+        assert_eq!(parse_tg_link("https://t.me/onlyname"), None);
+        assert_eq!(parse_tg_link("https://t.me/name/abc"), None);
     }
 
     #[test]
