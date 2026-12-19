@@ -17,7 +17,7 @@
 //! worker ends when the channels drop, and there is no local child
 //! process or console host to orphan.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 
@@ -135,11 +135,28 @@ impl TeardownReport {
     }
 }
 
+/// Send a session event, bumping the pending-activity counter first.
+/// The GUI only drains `events` on the terminal page; the counter lets
+/// the activity rail show an unread badge for sessions with output /
+/// exit / error waiting, without consuming anything from the channel.
+/// The GUI resets the counter to 0 after each drain pass.
+pub fn send_event(
+    tx: &Sender<TermEvent>,
+    pending: &AtomicUsize,
+    ev: TermEvent,
+) -> Result<(), std::sync::mpsc::SendError<TermEvent>> {
+    pending.fetch_add(1, Ordering::Relaxed);
+    tx.send(ev)
+}
+
 /// The GUI-side handle for a running terminal session.
 /// Both local PTY (`local`) and SSH (`ssh`) return this same shape.
 pub struct SessionHandle {
     /// GUI drains this on Tick.
     pub events: Receiver<TermEvent>,
+    /// Events sent but not yet drained (see [`send_event`]). The GUI
+    /// reads this for the rail unread badge and resets it after draining.
+    pub pending_activity: Arc<AtomicUsize>,
     /// GUI sends keyboard input bytes here.
     pub input: Sender<Vec<u8>>,
     /// GUI sends control messages here (resize / close).
@@ -166,8 +183,9 @@ impl SessionHandle {
         events: Receiver<TermEvent>,
         input: Sender<Vec<u8>>,
         control: Sender<SessionControl>,
+        pending_activity: Arc<AtomicUsize>,
     ) -> Self {
-        Self { events, input, control, teardown: None, teardown_report: None }
+        Self { events, pending_activity, input, control, teardown: None, teardown_report: None }
     }
 
     /// A handle whose drop runs `teardown` synchronously (local PTY
@@ -181,11 +199,13 @@ impl SessionHandle {
         events: Receiver<TermEvent>,
         input: Sender<Vec<u8>>,
         control: Sender<SessionControl>,
+        pending_activity: Arc<AtomicUsize>,
         teardown: Box<dyn FnOnce() + Send>,
         teardown_report: Arc<TeardownReport>,
     ) -> Self {
         Self {
             events,
+            pending_activity,
             input,
             control,
             teardown: Some(teardown),

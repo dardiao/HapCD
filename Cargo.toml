@@ -3,7 +3,7 @@ members = [".", "crates/shellrs-ssh"]
 
 [package]
 name = "hapcd"
-version = "0.9.0"
+version = "0.9.2"
 edition = "2021"
 description = "HapCD：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
 license = "MIT"
@@ -42,7 +42,9 @@ iced = { version = "0.14", features = ["tokio", "canvas", "image"] }
 # V3：嗅探本地服务 127.0.0.1:8472
 axum = "0.8"
 # Telegram（0.11.0）：纯 Rust MTProto 客户端，替代 Python 桥
-grammers-client = "0.12"
+# proxy feature（0.9.2）：TG 连接走 SOCKS5 代理（grammers 直连不走系统代理，
+# 直连被重置时靠它，地址在 TG 登录带里填）
+grammers-client = { version = "0.12", features = ["proxy"] }
 grammers-session = "0.12"
 # grammers 的 Timestamp 类型（消息日期格式化用）
 jiff = "0.2"

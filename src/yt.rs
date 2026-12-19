@@ -179,6 +179,26 @@ pub struct AppSettings {
     /// 老设置文件没有这个字段也能读）。
     #[serde(default)]
     pub term_host_sidebar_collapsed: bool,
+    /// 列表密度（0.9.2）：compact / standard / comfortable，默认
+    /// standard（与 0.9.0 视觉一致）。老设置文件没有这个字段也能读。
+    #[serde(default = "default_density")]
+    pub density: String,
+    /// 工具侧栏是否折叠（0.9.2 伸缩：⌘B / 顶栏按钮切换，四工具统一）。
+    /// None = 老设置文件没写过，读的时候回退到
+    /// `term_host_sidebar_collapsed`（0.6.0 的主机边栏状态）迁移。
+    #[serde(default)]
+    pub sidebar_collapsed: Option<bool>,
+    /// 工具侧栏宽度 px（0.9.2 拖动调宽，180–360，默认 232）。
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+}
+
+fn default_sidebar_width() -> f32 {
+    232.0
+}
+
+fn default_density() -> String {
+    "standard".to_string()
 }
 
 fn default_download_mode() -> String {
@@ -295,6 +315,9 @@ impl Default for AppSettings {
             play_sound: true,
             clipboard_watch: false,
             term_host_sidebar_collapsed: false,
+            density: default_density(),
+            sidebar_collapsed: None,
+            sidebar_width: default_sidebar_width(),
         }
     }
 }

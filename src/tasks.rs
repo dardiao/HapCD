@@ -54,7 +54,7 @@ pub struct GuiTask {
 }
 
 impl GuiTask {
-    fn new(id: usize, url: String, out: String, yt_page: bool, threads: usize, limit: String) -> Self {
+    pub(crate) fn new(id: usize, url: String, out: String, yt_page: bool, threads: usize, limit: String) -> Self {
         Self {
             id,
             url,
@@ -112,7 +112,7 @@ struct GuiTaskSave {
     created_at: u64,
 }
 
-fn gui_tasks_path() -> PathBuf {
+pub(crate) fn gui_tasks_path() -> PathBuf {
     yt::home_dir().join(".hapcd").join("gui_tasks.json")
 }
 
@@ -583,6 +583,24 @@ impl TaskStore {
         for id in ids {
             self.spawn_download(id, false);
         }
+    }
+
+    /// 0.9.2 拖动排序：按给定 id 顺序重排任务 Vec（Vec 顺序就是
+    /// pump_queued 取任务的队列顺序），并立刻落盘（清指纹绕过 2 秒
+    /// 节流）。不在 order 里的任务保持相对顺序排在后面；正在下载的
+    /// 任务不受影响（下载线程按 id 找任务，不看位置）。
+    pub fn reorder_tasks(&mut self, order: &[usize]) {
+        {
+            let mut tasks = self.tasks.lock().unwrap();
+            tasks.sort_by_key(|t| {
+                order
+                    .iter()
+                    .position(|&id| id == t.id)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        self.tasks_fingerprint.clear();
+        self.maybe_save_gui_tasks();
     }
 
     /// 失败任务自动重试：超过 10 秒才重试（不然重试又失败又重试，会一直转）。

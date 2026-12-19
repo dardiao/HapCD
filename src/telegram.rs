@@ -10,7 +10,7 @@
 //! 保存位置会从桌面版的 ~/.tg_downloader/config.json 自动搬一次，不用重新填。
 
 use grammers_client::media::{Document, Media};
-use grammers_client::sender::SenderPool;
+use grammers_client::sender::{ConnectionParams, SenderPool};
 use grammers_client::{Client, SignInError};
 use grammers_session::storages::SqliteSession;
 use grammers_session::types::PeerRef;
@@ -32,6 +32,7 @@ pub enum TgEvent {
         phone: String,
         save_dir: String,
         remember_session: bool,
+        proxy_url: String,
     },
     Authorized(bool),
     CodeSent,
@@ -130,6 +131,10 @@ struct TgConfig {
     phone: String,
     save_dir: String,
     remember_session: bool,
+    /// TG 连接的 SOCKS5 代理（0.9.2）；空 = 直连。旧 tg_config.json 没有这个
+    /// 字段，serde default 保证旧文件照常读。
+    #[serde(default)]
+    proxy_url: String,
 }
 
 impl Default for TgConfig {
@@ -140,6 +145,7 @@ impl Default for TgConfig {
             phone: String::new(),
             save_dir: String::new(),
             remember_session: true,
+            proxy_url: String::new(),
         }
     }
 }
@@ -241,6 +247,7 @@ impl Shared {
             phone: self.config.phone.clone(),
             save_dir: self.config.save_dir.clone(),
             remember_session: self.config.remember_session,
+            proxy_url: self.config.proxy_url.clone(),
         });
     }
 
@@ -492,6 +499,96 @@ const CHUNK: i64 = 512 * 1024; // grammers 默认块大小（MAX_CHUNK_SIZE）�
 // ---------- 客户端 ----------
 
 /// 客户端没起来就建一个（要 api_id / api_hash）。建好后 runner 一直跑着，
+/// 把用户填的 TG 代理地址归一化成 grammers 要的 `socks5://…` 形式（0.9.2）。
+///
+/// - 空（或纯空白）→ `Ok(None)`，直连；
+/// - `127.0.0.1:20170` → 自动补 `socks5://`；
+/// - `socks5://127.0.0.1:20170`、带账号密码的 `socks5://user:pass@host:port` 原样通过；
+/// - scheme 不是 socks5、缺端口、端口非法、host 为空 → 中文报错，
+///   不把非法值传给 grammers 抛英文错。
+fn normalize_proxy_url(raw: &str) -> Result<Option<String>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let rest = match raw.split_once("://") {
+        Some((scheme, rest)) => {
+            if !scheme.eq_ignore_ascii_case("socks5") {
+                return Err(format!(
+                    "TG 代理只支持 socks5，填的是「{scheme}」：请改成 socks5://主机:端口，如 socks5://127.0.0.1:20170"
+                ));
+            }
+            rest
+        }
+        None => raw,
+    };
+    // 账号密码部分（最后一个 @ 之前）原样保留，只校验主机:端口
+    let hostport = match rest.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => rest,
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h, p),
+        None => {
+            return Err(
+                "TG 代理缺端口：请填 socks5://主机:端口，如 socks5://127.0.0.1:20170".to_string(),
+            )
+        }
+    };
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
+        return Err(
+            "TG 代理的主机不对：请填 socks5://主机:端口，如 socks5://127.0.0.1:20170".to_string(),
+        );
+    }
+    match port.parse::<u16>() {
+        Ok(0) | Err(_) => {
+            return Err(format!(
+                "TG 代理的端口「{port}」不对：端口要是 1–65535 的数字，如 socks5://127.0.0.1:20170"
+            ));
+        }
+        Ok(_) => {}
+    }
+    Ok(Some(format!("socks5://{rest}")))
+}
+
+/// 连接类失败（被重置/超时/拒绝等）时给一句能照着做的中文提示（0.9.2）。
+/// grammers 直连 TG 数据中心不走系统代理，直连被拦截时错误只有英文
+/// 「Connection reset by peer (os error 54)」，用户无从下手。
+fn conn_error_hint(err: &str) -> Option<&'static str> {
+    let e = err.to_ascii_lowercase();
+    const MARKS: [&str; 12] = [
+        "connection reset",
+        "os error 54",
+        "timed out",
+        "timeout",
+        "os error 60",
+        "connection refused",
+        "os error 61",
+        "broken pipe",
+        "connection aborted",
+        "network is unreachable",
+        "failed to lookup",
+        "dns error",
+    ];
+    if MARKS.iter().any(|m| e.contains(m)) {
+        // 真机实测（2026-12-19）：HapFQ TUN 能抓到连接，但 MTProto 是纯 IP
+        // 连接、没有域名可匹配，落到自定义规则的默认直连照样被重置。
+        // 决定性路径是 TG 代理走 HapFQ 的 SOCKS 口，绕开 TUN 分流。
+        Some("连接被重置/超时：Telegram 是纯 IP 连接，TUN 按域名分流时可能落到直连。请在上方 TG 代理填 socks5://127.0.0.1:20170（走 HapFQ 的 SOCKS 口）后重试；还不行就在 HapFQ 里换一个节点再试。")
+    } else {
+        None
+    }
+}
+
+/// 给连接类错误信息缀上行动提示（非连接类原样返回）。
+fn with_conn_hint(msg: String) -> String {
+    match conn_error_hint(&msg) {
+        Some(hint) => format!("{msg}。{hint}"),
+        None => msg,
+    }
+}
+
 ///
 /// 会话自动写进 ~/.hapcd/tg.session（SQLite），下次打开不用重新登录。
 async fn ensure_client(shared: &Arc<Mutex<Shared>>) -> Result<Client, String> {
@@ -501,9 +598,13 @@ async fn ensure_client(shared: &Arc<Mutex<Shared>>) -> Result<Client, String> {
             return Ok(c.clone());
         }
     }
-    let (api_id, api_hash) = {
+    let (api_id, api_hash, proxy_raw) = {
         let s = shared.lock().await;
-        (s.config.api_id.trim().to_string(), s.config.api_hash.trim().to_string())
+        (
+            s.config.api_id.trim().to_string(),
+            s.config.api_hash.trim().to_string(),
+            s.config.proxy_url.clone(),
+        )
     };
     if api_id.is_empty() || api_hash.is_empty() {
         return Err("先填 api_id 和 api_hash".to_string());
@@ -511,6 +612,8 @@ async fn ensure_client(shared: &Arc<Mutex<Shared>>) -> Result<Client, String> {
     let api_id: i32 = api_id
         .parse()
         .map_err(|_| "api_id 不是数字，请检查".to_string())?;
+    // 代理地址先归一化校验：非法就中文报错停在这里，不传给 grammers
+    let proxy_url = normalize_proxy_url(&proxy_raw)?;
     let dir = tg_data_dir();
     std::fs::create_dir_all(&dir).map_err(|e| format!("建数据目录失败：{e}"))?;
     let session = Arc::new(
@@ -518,7 +621,13 @@ async fn ensure_client(shared: &Arc<Mutex<Shared>>) -> Result<Client, String> {
             .await
             .map_err(|e| format!("打不开会话文件：{e}"))?,
     );
-    let SenderPool { runner, handle, .. } = SenderPool::new(Arc::clone(&session), api_id);
+    // grammers 直连不走系统代理；填了 TG 代理就把连接交给 SOCKS5（0.9.2）
+    let params = ConnectionParams {
+        proxy_url,
+        ..Default::default()
+    };
+    let SenderPool { runner, handle, .. } =
+        SenderPool::with_configuration(Arc::clone(&session), api_id, params);
     let client = Client::new(handle);
     tokio::spawn(runner.run());
     {
@@ -971,9 +1080,10 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
         }
         "save_config" => {
             let mut s = shared.lock().await;
-            // 先记下旧的 api_id / api_hash：下面只在它们真换了时才断开客户端
+            // 先记下旧的 api_id / api_hash / 代理：下面只在它们真换了时才断开客户端
             let old_api_id = s.config.api_id.clone();
             let old_api_hash = s.config.api_hash.clone();
+            let old_proxy = s.config.proxy_url.clone();
             if let Some(v) = req.get("api_id").and_then(|v| v.as_str()) {
                 s.config.api_id = v.to_string();
             }
@@ -989,16 +1099,28 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
             if let Some(b) = req.get("remember_session").and_then(|v| v.as_bool()) {
                 s.config.remember_session = b;
             }
+            if let Some(v) = req.get("proxy_url").and_then(|v| v.as_str()) {
+                s.config.proxy_url = v.trim().to_string();
+            }
             s.config.save();
-            // 只有 api_id / api_hash 真换了，才断开旧客户端、丢掉登录流程的 token。
-            // 不换就留着——登录按钮是先 save_config 再 sign_in，无条件清空会把
-            // 刚拿到的 LoginToken 丢掉，登录就报“请先点发送验证码”（0.11.1 的 bug）。
-            if s.config.api_id != old_api_id || s.config.api_hash != old_api_hash {
+            // 只有 api_id / api_hash / 代理真换了，才断开旧客户端、丢掉登录流程的
+            // token。代理换了旧连接还走旧代理，必须重建；不换就留着——登录按钮是
+            // 先 save_config 再 sign_in，无条件清空会把刚拿到的 LoginToken 丢掉，
+            // 登录就报“请先点发送验证码”（0.11.1 的 bug）。
+            if s.config.api_id != old_api_id
+                || s.config.api_hash != old_api_hash
+                || s.config.proxy_url != old_proxy
+            {
                 s.client = None;
                 s.login_token = None;
                 s.password_token = None;
             }
-            s.emit(TgEvent::Ok);
+            // 代理填错了当场中文报错（值照存，ensure_client 会再拦一道，
+            // 后面的 send_code/sign_in 不会拿着非法代理去连）
+            match normalize_proxy_url(&s.config.proxy_url) {
+                Ok(_) => s.emit(TgEvent::Ok),
+                Err(msg) => emit_err("save_config", msg),
+            }
         }
         "send_code" => {
             let phone = req["phone"]
@@ -1033,7 +1155,7 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
                     s.login_token = Some(token);
                     let _ = ev_tx.send(TgEvent::CodeSent);
                 }
-                Err(e) => emit_err("send_code", format!("发验证码失败：{e}")),
+                Err(e) => emit_err("send_code", with_conn_hint(format!("发验证码失败：{e}"))),
             }
         }
         "sign_in" => {
@@ -1071,7 +1193,7 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
                             s.password_token = Some(t);
                             let _ = ev_tx.send(TgEvent::NeedPassword);
                         }
-                        Err(e) => emit_err("sign_in", format!("登录失败：{e}")),
+                        Err(e) => emit_err("sign_in", with_conn_hint(format!("登录失败：{e}"))),
                     }
                     return;
                 }
@@ -1110,7 +1232,7 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
                         "这个手机号还没注册 Telegram，请先在官方 App 里注册".to_string(),
                     );
                 }
-                Err(e) => emit_err("sign_in", format!("登录失败：{e}")),
+                Err(e) => emit_err("sign_in", with_conn_hint(format!("登录失败：{e}"))),
             }
         }
         "logout" => {
@@ -1644,6 +1766,7 @@ mod tests {
                     phone: "+8613800000000".to_string(),
                     save_dir: tmp.join("Desktop").to_string_lossy().to_string(),
                     remember_session: true,
+                    proxy_url: String::new(),
                 },
                 client: None,
                 login_token: None,
@@ -1676,6 +1799,155 @@ mod tests {
                 shared.lock().await.client.is_none(),
                 "api_hash 换了，save_config 应该清空客户端"
             );
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalize_proxy_url_cases() {
+        // 空 = 直连
+        assert_eq!(normalize_proxy_url("").unwrap(), None);
+        assert_eq!(normalize_proxy_url("   ").unwrap(), None);
+        // 裸 host:port 自动补 socks5://
+        assert_eq!(
+            normalize_proxy_url("127.0.0.1:20170").unwrap(),
+            Some("socks5://127.0.0.1:20170".to_string())
+        );
+        // 完整 URL 原样通过（含账号密码、域名主机）
+        assert_eq!(
+            normalize_proxy_url("socks5://127.0.0.1:20170").unwrap(),
+            Some("socks5://127.0.0.1:20170".to_string())
+        );
+        assert_eq!(
+            normalize_proxy_url("socks5://user:pass@example.com:5678").unwrap(),
+            Some("socks5://user:pass@example.com:5678".to_string())
+        );
+        // scheme 不是 socks5、缺端口、端口非法、host 为空：中文拒绝
+        for bad in [
+            "http://127.0.0.1:20170",
+            "socks5://127.0.0.1",
+            "127.0.0.1",
+            "socks5://127.0.0.1:abc",
+            "socks5://127.0.0.1:0",
+            "socks5://127.0.0.1:99999",
+            "socks5://:20170",
+        ] {
+            let err = normalize_proxy_url(bad).expect_err("非法代理应被拒绝");
+            assert!(err.contains("TG 代理"), "{bad} 的报错应是中文提示：{err}");
+        }
+    }
+
+    #[test]
+    fn tg_config_old_json_without_proxy_loads() {
+        // 0.9.0 及更早的 tg_config.json 没有 proxy_url 字段，必须照常读
+        let old = br#"{"api_id":"12345678","api_hash":"test_hash_aaa","phone":"+8613800000000","save_dir":"/tmp/x","remember_session":true}"#;
+        let cfg: TgConfig = serde_json::from_slice(old).expect("旧配置应能读");
+        assert_eq!(cfg.proxy_url, "");
+        assert_eq!(cfg.api_id, "12345678");
+    }
+
+    #[test]
+    fn conn_error_hint_cases() {
+        // 真机原样错误（os error 54）必须命中提示
+        let hint = conn_error_hint("request error: Connection reset by peer (os error 54)")
+            .expect("连接重置应给提示");
+        assert!(hint.contains("socks5://127.0.0.1:20170"));
+        assert!(hint.contains("换一个节点"));
+        assert!(conn_error_hint("operation timed out (os error 60)").is_some());
+        assert!(conn_error_hint("Connection refused (os error 61)").is_some());
+        // 非连接类错误不缀提示
+        assert!(conn_error_hint("PHONE_CODE_INVALID").is_none());
+        assert_eq!(
+            with_conn_hint("验证码不对，再试一次".to_string()),
+            "验证码不对，再试一次"
+        );
+        assert!(with_conn_hint("发验证码失败：Connection reset by peer (os error 54)".to_string())
+            .contains("TG 代理"));
+    }
+
+    #[test]
+    fn save_config_proxy_change_clears_client() {
+        // 0.9.2：代理换了旧连接还走旧代理，必须清 client 重建；
+        // 代理没变不清（保住 0.11.1 的登录 token 修复）；非法代理当场报错。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-tg-proxy-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (ev_tx, rx) = std::sync::mpsc::channel::<TgEvent>();
+            let shared = Arc::new(Mutex::new(Shared {
+                ev_tx,
+                config: TgConfig {
+                    api_id: "12345678".to_string(),
+                    api_hash: "test_hash_aaa".to_string(),
+                    phone: "+8613800000000".to_string(),
+                    save_dir: tmp.join("Desktop").to_string_lossy().to_string(),
+                    remember_session: true,
+                    proxy_url: String::new(),
+                },
+                client: None,
+                login_token: None,
+                password_token: None,
+                peers: HashMap::new(),
+                queue: Vec::new(),
+                dl_running: false,
+                dl_active: None,
+            }));
+            ensure_client(&shared).await.expect("建客户端");
+            assert!(shared.lock().await.client.is_some());
+            // 代理没变（仍为空）：不清
+            handle_command(
+                &shared,
+                serde_json::json!({"cmd": "save_config", "api_id": "12345678", "api_hash": "test_hash_aaa", "proxy_url": ""}),
+            )
+            .await;
+            assert!(
+                shared.lock().await.client.is_some(),
+                "代理没变，save_config 不应清空客户端"
+            );
+            // 代理换了：必须清
+            handle_command(
+                &shared,
+                serde_json::json!({"cmd": "save_config", "api_id": "12345678", "api_hash": "test_hash_aaa", "proxy_url": "socks5://127.0.0.1:20170"}),
+            )
+            .await;
+            assert!(
+                shared.lock().await.client.is_none(),
+                "代理换了，save_config 应该清空客户端"
+            );
+            // 非法代理：清 client + 中文 Error 事件，ensure_client 也拦
+            ensure_client(&shared).await.expect("带代理重建客户端");
+            handle_command(
+                &shared,
+                serde_json::json!({"cmd": "save_config", "api_id": "12345678", "api_hash": "test_hash_aaa", "proxy_url": "http://127.0.0.1:20170"}),
+            )
+            .await;
+            assert!(shared.lock().await.client.is_none());
+            let mut saw_proxy_err = false;
+            while let Ok(ev) = rx.try_recv() {
+                if let TgEvent::Error { op, message } = ev {
+                    if op == "save_config" && message.contains("TG 代理") {
+                        saw_proxy_err = true;
+                    }
+                }
+            }
+            assert!(saw_proxy_err, "非法代理应发中文 Error 事件");
+            let err = match ensure_client(&shared).await {
+                Ok(_) => panic!("非法代理不应建客户端"),
+                Err(e) => e,
+            };
+            assert!(err.contains("TG 代理"), "ensure_client 应中文报错：{err}");
         });
         let _ = std::fs::remove_dir_all(&tmp);
     }

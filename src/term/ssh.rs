@@ -47,7 +47,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
 
-use super::session::{SessionControl, SessionHandle, TermEvent};
+use super::session::{send_event, SessionControl, SessionHandle, TermEvent};
 
 /// How to log in to the host.
 #[derive(Debug, Clone)]
@@ -197,6 +197,8 @@ impl SshSession {
 /// `prompts`.
 pub fn connect(cfg: SshConnect) -> SshSession {
     let (event_tx, event_rx) = mpsc::channel::<TermEvent>();
+    // 未读活动计数：发送事件时先加一，GUI drain 后清零（活动轨徽标用）。
+    let pending_activity = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
     let (control_tx, control_rx) = mpsc::channel::<SessionControl>();
     let (prompt_tx, prompt_rx) = mpsc::sync_channel::<SshPrompt>(8);
@@ -254,7 +256,7 @@ pub fn connect(cfg: SshConnect) -> SshSession {
         Arc::new(std::sync::Mutex::new(None));
 
     let session = SshSession {
-        handle: SessionHandle::new(event_rx, input_tx, control_tx),
+        handle: SessionHandle::new(event_rx, input_tx, control_tx, pending_activity.clone()),
         prompts: prompt_rx,
         connection: connection.clone(),
         broker: broker.clone(),
@@ -268,12 +270,12 @@ pub fn connect(cfg: SshConnect) -> SshSession {
         {
             Ok(runtime) => runtime,
             Err(_) => {
-                let _ = event_tx.send(TermEvent::Error("无法启动终端运行时".to_string()));
+                let _ = send_event(&event_tx, &pending_activity, TermEvent::Error("无法启动终端运行时".to_string()));
                 return;
             }
         };
         runtime.block_on(run(
-            cfg, broker, shutdown_tx, done_flag, event_tx, input_rx, control_rx, connection,
+            cfg, broker, shutdown_tx, done_flag, event_tx, pending_activity, input_rx, control_rx, connection,
         ));
         done.store(true, Ordering::Relaxed);
     });
@@ -290,6 +292,7 @@ async fn run(
     shutdown_tx: tokio::sync::watch::Sender<bool>,
     done: Arc<AtomicBool>,
     event_tx: mpsc::Sender<TermEvent>,
+    pending_activity: Arc<std::sync::atomic::AtomicUsize>,
     input_rx_std: mpsc::Receiver<Vec<u8>>,
     control_rx_std: mpsc::Receiver<SessionControl>,
     connection: Arc<std::sync::Mutex<Option<SshConnection>>>,
@@ -385,7 +388,7 @@ async fn run(
                 Some(SessionControl::Close) => {
                     broker.cancel_all();
                     let _ = shutdown_tx.send(true);
-                    let _ = event_tx.send(TermEvent::Exited(None));
+                    let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
                     return;
                 }
                 Some(SessionControl::Resize { cols, rows }) => {
@@ -395,7 +398,7 @@ async fn run(
                     // The GUI dropped the control sender: give up.
                     broker.cancel_all();
                     let _ = shutdown_tx.send(true);
-                    let _ = event_tx.send(TermEvent::Exited(None));
+                    let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
                     return;
                 }
             },
@@ -409,9 +412,9 @@ async fn run(
                 Some(ConnectError::Cancelled)
             ) {
                 // The user closed the tab while connecting: quiet end.
-                let _ = event_tx.send(TermEvent::Exited(None));
+                let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
             } else {
-                let _ = event_tx.send(TermEvent::Error(describe_error(&error)));
+                let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(describe_error(&error)));
             }
             return;
         }
@@ -444,7 +447,7 @@ async fn run(
     let channel = match channel {
         Ok(channel) => channel,
         Err(error) => {
-            let _ = event_tx.send(TermEvent::Error(describe_error(&error)));
+            let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(describe_error(&error)));
             hang_up_shared(&shared, "shell failed to open").await;
             return;
         }
@@ -465,7 +468,7 @@ async fn run(
             result = reader.read(&mut buf) => match result {
                 Ok(0) => break,
                 Ok(n) => {
-                    let _ = event_tx.send(TermEvent::Output(buf[..n].to_vec()));
+                    let _ = send_event(&event_tx, &pending_activity, TermEvent::Output(buf[..n].to_vec()));
                 }
                 Err(_) => break,
             },
@@ -486,7 +489,7 @@ async fn run(
             else => break,
         }
     }
-    let _ = event_tx.send(TermEvent::Exited(None));
+    let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
     hang_up_shared(&shared, "session ended").await;
 }
 

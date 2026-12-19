@@ -224,12 +224,15 @@ impl LocalSession {
         let (event_tx, events) = mpsc::channel::<TermEvent>();
         let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
         let (control_tx, control_rx) = mpsc::channel::<SessionControl>();
+        // 未读活动计数：发送事件时先加一，GUI drain 后清零（活动轨徽标用）。
+        let pending_activity = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         // ---- reader thread: PTY -> Output events, then Exited ----
         // Owns the child: it reaps it (wait) before reporting Exited,
         // so whoever joins this thread knows the child is gone.
         let reader = {
             let event_tx = event_tx.clone();
+            let pending_activity = pending_activity.clone();
             let mut killer = killer.clone_killer();
             let mut reader = reader_io;
             std::thread::spawn(move || {
@@ -239,7 +242,7 @@ impl LocalSession {
                     match reader.read(&mut buf) {
                         Ok(0) => break, // EOF: child closed the PTY
                         Ok(n) => {
-                            if event_tx.send(TermEvent::Output(buf[..n].to_vec())).is_err() {
+                            if crate::term::session::send_event(&event_tx, &pending_activity, TermEvent::Output(buf[..n].to_vec())).is_err() {
                                 break; // GUI dropped the handle
                             }
                         }
@@ -250,7 +253,7 @@ impl LocalSession {
                     }
                 }
                 if let Some(e) = read_error {
-                    let _ = event_tx.send(TermEvent::Error(format!(
+                    let _ = crate::term::session::send_event(&event_tx, &pending_activity, TermEvent::Error(format!(
                         "读取终端输出失败：{e}"
                     )));
                     let _ = killer.kill();
@@ -296,11 +299,10 @@ impl LocalSession {
                         } else {
                             Some(status.exit_code() as i32)
                         };
-                        let _ = event_tx.send(TermEvent::Exited(code));
+                        let _ = crate::term::session::send_event(&event_tx, &pending_activity, TermEvent::Exited(code));
                     }
                     Err(e) => {
-                        let _ = event_tx
-                            .send(TermEvent::Error(format!("等待 shell 退出失败：{e}")));
+                        let _ = crate::term::session::send_event(&event_tx, &pending_activity, TermEvent::Error(format!("等待 shell 退出失败：{e}")));
                     }
                 }
             })
@@ -589,7 +591,7 @@ impl LocalSession {
             }) as Box<dyn FnOnce() + Send>
         };
 
-        Ok(SessionHandle::with_teardown(events, input_tx, control_tx, teardown, report))
+        Ok(SessionHandle::with_teardown(events, input_tx, control_tx, pending_activity, teardown, report))
     }
 }
 

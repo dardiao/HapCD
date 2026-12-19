@@ -289,6 +289,7 @@ impl Default for TermSessions {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::sync::Arc;
     use std::time::Duration;
 
     /// The dev VM may lack /bin/bash; the real-spawn tests skip there,
@@ -308,7 +309,7 @@ mod tests {
         let (_event_tx, events) = mpsc::channel::<TermEvent>();
         let (input, _input_rx) = mpsc::channel::<Vec<u8>>();
         let (control, _control_rx) = mpsc::channel::<SessionControl>();
-        SessionHandle::new(events, input, control)
+        SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0)))
     }
 
     #[test]
@@ -324,7 +325,7 @@ mod tests {
             name: "test".to_string(),
             kind: TermSessionKind::Local,
             term: TermState::new(20, 5),
-            handle: SessionHandle::new(events, input, control),
+            handle: SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
             status: SessionStatus::Running,
         };
 
@@ -365,7 +366,7 @@ mod tests {
         let id = sessions.add_ssh(
             "test".to_string(),
             TermState::new(20, 5),
-            SessionHandle::new(events, input, control),
+            SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
         );
         event_tx.send(TermEvent::Output(b"\x1b[6n".to_vec())).unwrap();
 
@@ -389,7 +390,7 @@ mod tests {
             name: "test".to_string(),
             kind: TermSessionKind::Local,
             term: TermState::new(20, 5),
-            handle: SessionHandle::new(events, input, control),
+            handle: SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
             status: SessionStatus::Running,
         };
         event_tx.send(TermEvent::Output(b"\x1b[6n".to_vec())).unwrap();
