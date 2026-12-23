@@ -8035,6 +8035,18 @@ mod tests {
         assert!(!looks_like_download_url("ftp://example.com/a.mp4"));
         assert!(!looks_like_download_url(""));
         assert!(!looks_like_download_url("随便复制的一段话"));
+        // 以下并入自 tasks.rs 已删的重复实现测试（0.9.3 删重复 DOWNLOAD_EXTS）
+        assert!(looks_like_download_url("https://example.com/file.mp4"));
+        assert!(looks_like_download_url("https://example.com/a.zip?x=1"));
+        assert!(looks_like_download_url("https://example.com/dir/file.m3u8"));
+        assert!(looks_like_download_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(looks_like_download_url("https://www.bilibili.com/video/BV123"));
+        assert!(!looks_like_download_url("https://example.com/page"));
+        assert!(!looks_like_download_url("hello world"));
+        assert!(!looks_like_download_url(
+            "https://example.com/page\nhttps://example.com/a.mp4"
+        ));
+        assert!(!looks_like_download_url("magnet:?xt=urn:btih:abc"));
     }
 
     #[test]

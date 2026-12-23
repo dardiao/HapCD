@@ -635,9 +635,12 @@ pub async fn download_stream(
     ua: Option<&str>,
     cancel: CancelFlag,
 ) -> Result<PathBuf> {
-    let client = Client::builder()
-        .user_agent(ua.unwrap_or(crate::engine::DEFAULT_UA))
-        .build()?;
+    let client = crate::engine::client_builder(
+        crate::engine::READ_TIMEOUT,
+        crate::engine::CONNECT_TIMEOUT,
+    )
+    .user_agent(ua.unwrap_or(crate::engine::DEFAULT_UA))
+    .build()?;
     let base = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
     if base.ends_with(".m3u8") {
         download_hls(&client, url, out, threads, quality, &limiter, progress_cb, cancel).await

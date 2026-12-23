@@ -78,14 +78,19 @@ pub fn classify(url_or_name: &str) -> String {
 }
 
 pub fn filename_from_url(url: &str) -> String {
-    url.rsplit('/')
+    // URL 尾巴派生名走统一清理：.. / 保留名 / 超长名都挡住
+    let seg = url
+        .rsplit('/')
         .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("download.bin")
+        .unwrap_or("")
         .split('?')
         .next()
-        .unwrap_or("download.bin")
-        .to_string()
+        .unwrap_or("");
+    if seg.is_empty() {
+        "download.bin".to_string()
+    } else {
+        crate::tasks::sanitize_filename(seg)
+    }
 }
 
 pub fn store_path() -> PathBuf {
@@ -114,7 +119,7 @@ pub fn save(tasks: &[Task]) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let data = serde_json::to_vec_pretty(tasks)?;
-    std::fs::write(&p, data).context("写任务队列失败")?;
+    crate::engine::atomic_write(&p, &data).context("写任务队列失败")?;
     Ok(())
 }
 
@@ -135,4 +140,25 @@ pub fn resolve_output(task: &Task, dest_dir: &PathBuf) -> PathBuf {
     dest_dir
         .join(&task.category)
         .join(filename_from_url(&task.url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::filename_from_url;
+
+    #[test]
+    fn filename_from_url_normal_and_hostile() {
+        assert_eq!(filename_from_url("https://example.com/a/movie.mp4"), "movie.mp4");
+        assert_eq!(filename_from_url("https://example.com/a/movie.mp4?token=1"), "movie.mp4");
+        assert_eq!(filename_from_url("https://example.com/"), "download.bin");
+        assert_eq!(filename_from_url("https://example.com"), "example.com");
+        assert_eq!(filename_from_url("https://example.com/../../etc/passwd"), "passwd");
+        assert_eq!(filename_from_url("https://example.com/.."), "download.bin");
+        assert_eq!(filename_from_url("https://example.com/CON.txt?x=1"), "CON_.txt");
+        assert_eq!(filename_from_url("https://example.com/?x=1"), "download.bin");
+        let long = format!("https://example.com/{}.zip", "a".repeat(300));
+        let got = filename_from_url(&long);
+        assert_eq!(got.len(), 255);
+        assert!(got.ends_with(".zip"));
+    }
 }

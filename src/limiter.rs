@@ -69,22 +69,29 @@ impl RateLimiter {
         });
     }
 
-    /// 拿 n 字节令牌，拿不到就等。n 大于桶容量时按桶容量拿（不会死等）。
+    /// 拿 n 字节令牌，拿不到就等。n 大于桶容量时按容量分片循环扣：
+    /// 以前按容量封顶只扣一桶就放行，1KB/s 时 64KB 块只扣 1024，
+    /// 实际速度数倍于设定；分片扣满 n 才返回，低速档才准。
     pub async fn acquire(&self, n: u64) {
-        let need = n.min(self.capacity).max(1);
-        loop {
-            let cur = self.tokens.load(Ordering::Relaxed);
-            if cur >= need {
-                if self
-                    .tokens
-                    .compare_exchange(cur, cur - need, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return;
+        let cap = self.capacity.max(1);
+        let mut remaining = n.max(1);
+        while remaining > 0 {
+            let need = remaining.min(cap);
+            loop {
+                let cur = self.tokens.load(Ordering::Relaxed);
+                if cur >= need {
+                    if self
+                        .tokens
+                        .compare_exchange(cur, cur - need, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                 }
-            } else {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
+            remaining -= need;
         }
     }
 }
@@ -131,4 +138,64 @@ pub fn parse_limit(s: &str) -> Result<u64> {
         return Err(anyhow!("限速必须大于 0"));
     }
     Ok(((v * mult as f64) as u64).max(1024))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_limit_table() {
+        // (输入, 期望字节/秒)；裸数字和 B 是字节，最小钳到 1KB/s
+        let ok: &[(&str, u64)] = &[
+            ("2048", 2048),
+            ("500", 1024),
+            ("500B", 1024),
+            ("2048B", 2048),
+            ("500K", 500 * 1024),
+            ("500KB", 500 * 1024),
+            ("1.5K", 1536),
+            ("1M", 1024 * 1024),
+            ("1MB", 1024 * 1024),
+            ("2.5M", 2621440),
+            ("1G", 1024 * 1024 * 1024),
+            ("1GB", 1024 * 1024 * 1024),
+            ("1MB/s", 1024 * 1024),
+            ("1mb/s", 1024 * 1024),
+            (" 500k ", 500 * 1024),
+        ];
+        for (s, want) in ok {
+            assert_eq!(parse_limit(s).unwrap(), *want, "parse_limit({:?})", s);
+        }
+        for s in ["", "abc", "0", "-5", "K", "1X"] {
+            assert!(parse_limit(s).is_err(), "parse_limit({:?}) 应该报错", s);
+        }
+    }
+
+    #[tokio::test]
+    async fn acquire_over_capacity_waits_for_full_amount() {
+        // 10KB/s、桶容量 10KB：拿 20KB 必须等第二桶补满（约 1 秒），
+        // 以前封顶只扣一桶立刻放行，实际速度翻倍
+        let l = RateLimiter::new(10 * 1024);
+        let refill = l.spawn_refill();
+        let t0 = std::time::Instant::now();
+        l.acquire(20 * 1024).await;
+        let elapsed = t0.elapsed();
+        refill.abort();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(700),
+            "20KB 在 10KB/s 下不该立刻放行，实际等了 {:?}",
+            elapsed
+        );
+        assert!(elapsed < std::time::Duration::from_secs(5), "等太久了：{:?}", elapsed);
+    }
+
+    #[tokio::test]
+    async fn acquire_within_capacity_is_immediate() {
+        // 初始满桶：容量内一次拿完不等待
+        let l = RateLimiter::new(10 * 1024);
+        let t0 = std::time::Instant::now();
+        l.acquire(10 * 1024).await;
+        assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+    }
 }

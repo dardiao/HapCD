@@ -476,7 +476,7 @@ impl TaskStore {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(text) = serde_json::to_string_pretty(&saved) {
-            let _ = std::fs::write(gui_tasks_path(), text);
+            let _ = crate::engine::atomic_write(&gui_tasks_path(), text.as_bytes());
         }
     }
 
@@ -509,9 +509,9 @@ impl TaskStore {
                 Some(PathBuf::from(&dir)),
             )
         } else if !rename.trim().is_empty() {
-            let mut name = rename.trim().to_string();
-            // 文件名里不能有 /，不然会写到别的文件夹去
-            name.retain(|c| c != '/' && c != '\\');
+            // 改名走统一清理：分隔符/保留名/超长/首尾点空格都挡住，
+            // 不然 ../ 之类能写到别的文件夹去
+            let name = sanitize_filename(&rename);
             (
                 PathBuf::from(&dir).join(&name).to_string_lossy().to_string(),
                 false,
@@ -754,6 +754,8 @@ impl TaskStore {
                             .file_name()
                             .map(|s| s.to_string_lossy().to_string())
                             .unwrap_or_default();
+                        // 服务器给的名字也走统一清理（engine 私有版不含保留名/截长）
+                        let suggested = sanitize_filename(&suggested);
                         if suggested != cur {
                             out_path.set_file_name(&suggested);
                             set_out(&tasks, id, &out_path.to_string_lossy());
@@ -1301,35 +1303,60 @@ fn play_done_sound() {
     }
 }
 
-/// 剪贴板里的文本是不是下载链接：单行 http(s) 地址，且是视频页面或带可下载后缀。
-/// 随便一个网页链接不算（不然复制个 GitHub 链接也会弹创建任务）。
-/// 常见可下载后缀：视频/音频/压缩包/文档/安装包/镜像/流媒体清单。
-#[allow(dead_code)]
-const DOWNLOAD_EXTS: [&str; 49] = [
-    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mpg", "mpeg", "3gp", "m3u8",
-    "mpd", "mp3", "flac", "wav", "aac", "ogg", "m4a", "wma", "ape", "zip", "rar", "7z",
-    "tar", "gz", "bz2", "xz", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt",
-    "md", "epub", "exe", "msi", "dmg", "pkg", "deb", "rpm", "apk", "iso", "img", "bin",
-    "csv",
-];
-
-#[allow(dead_code)]
-fn looks_like_download_url(text: &str) -> bool {
-    let t = text.trim();
-    if t.is_empty() || t.contains(char::is_whitespace) {
-        return false;
+/// 统一文件名清理（0.9.3 合并 yt/queue/GUI 改名/服务器建议名四条入口；
+/// engine.rs 的 Content-Disposition 私有版不在本批范围）。
+/// 规则：非法字符（含路径分隔符、控制字符）换 `_`；去首尾点/空格
+/// （`..`、`.hidden`、`file.txt.` 都处理）；Windows 保留名
+/// （CON/PRN/AUX/NUL/COM1-9/LPT1-9，按首个点前的主名判、大小写不敏感）
+/// 主名后加 `_`；按字节截到 255 并保扩展名（扩展名过长则不保）；
+/// 清完为空回退 `download.bin`。正常文件名（含中文名）原样返回。
+pub fn sanitize_filename(name: &str) -> String {
+    const MAX_BYTES: usize = 255;
+    let replaced: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if (c as u32) < 32 || (c as u32) == 127 => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = replaced.trim().trim_matches(|c| c == '.' || c == ' ');
+    if trimmed.is_empty() {
+        return "download.bin".to_string();
     }
-    let low = t.to_ascii_lowercase();
-    if !(low.starts_with("http://") || low.starts_with("https://")) {
-        return false;
+    // Windows 保留名：主名（首个点之前）命中就加下划线，CON.txt 也算
+    let stem_end = trimmed.find('.').unwrap_or(trimmed.len());
+    let stem = &trimmed[..stem_end];
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'));
+    let mut clean = if reserved {
+        [stem, "_", &trimmed[stem_end..]].concat()
+    } else {
+        trimmed.to_string()
+    };
+    if clean.len() > MAX_BYTES {
+        // 保扩展名：最后一个点之后不超过 32 字节才算扩展名
+        let ext = clean
+            .rfind('.')
+            .filter(|&i| i > 0 && clean.len() - i <= 32)
+            .map(|i| clean[i..].to_string());
+        let budget = MAX_BYTES - ext.as_ref().map_or(0, |e| e.len());
+        let mut cut = budget.min(clean.len());
+        while cut > 0 && !clean.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        clean.truncate(cut);
+        // 截断可能露出尾随点/空格，再清一次
+        let t = clean.trim_end_matches(|c| c == '.' || c == ' ').to_string();
+        clean = if t.is_empty() { "download".to_string() } else { t };
+        if let Some(ext) = ext {
+            clean.push_str(&ext);
+        }
     }
-    // 视频页面（YouTube / B 站）没有文件后缀，单独认
-    if crate::serve::is_yt_page(t) || low.contains("bilibili.com/video") {
-        return true;
-    }
-    let path = low.split(['?', '#']).next().unwrap_or("");
-    let ext = path.rsplit('.').next().unwrap_or("");
-    DOWNLOAD_EXTS.contains(&ext)
+    clean
 }
 
 /// 下完自动解压 .zip：解到同名文件夹里（只解 .zip，别的不动）
@@ -1462,27 +1489,78 @@ pub fn task_display_name(t: &GuiTask) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::looks_like_download_url;
+    use super::sanitize_filename;
 
     #[test]
-    fn clipboard_url_heuristic() {
-        assert!(looks_like_download_url("https://example.com/file.mp4"));
-        assert!(looks_like_download_url("https://example.com/a.zip?x=1"));
-        assert!(looks_like_download_url("https://example.com/dir/file.m3u8"));
-        assert!(looks_like_download_url(
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-        ));
-        assert!(looks_like_download_url("https://youtu.be/dQw4w9WgXcQ"));
-        assert!(looks_like_download_url(
-            "https://www.bilibili.com/video/BV123"
-        ));
-        assert!(!looks_like_download_url("https://github.com/dardiao/HapCD"));
-        assert!(!looks_like_download_url("https://example.com/page"));
-        assert!(!looks_like_download_url("hello world"));
-        assert!(!looks_like_download_url(
-            "https://example.com/page\nhttps://example.com/a.mp4"
-        ));
-        assert!(!looks_like_download_url("magnet:?xt=urn:btih:abc"));
-        assert!(!looks_like_download_url(""));
+    fn sanitize_normal_names_unchanged() {
+        // 正常文件名行为不变（含中文名、内部空格、多段后缀）
+        for name in [
+            "movie.mp4",
+            "华阳车架 方向把.mp4",
+            "台州华阳机车有限公司-物料表.xlsx",
+            "archive.tar.gz",
+            "my file (final) [v2].pdf",
+            "CONSOLE.txt",
+            "COM10.txt",
+            "lpt0.md",
+            "a.b.c",
+            "报告-2026-12-23.docx",
+        ] {
+            assert_eq!(sanitize_filename(name), name, "{name}");
+        }
+    }
+
+    #[test]
+    fn sanitize_hostile_names() {
+        let cases: &[(&str, &str)] = &[
+            ("", "download.bin"),
+            ("   ", "download.bin"),
+            ("...", "download.bin"),
+            ("..", "download.bin"),
+            (".", "download.bin"),
+            ("../etc/passwd", "_etc_passwd"),
+            ("..\\..\\windows\\win.ini", "_.._windows_win.ini"),
+            ("/etc/passwd", "_etc_passwd"),
+            ("a/b\\c:d*e?f\"g<h>i|j.txt", "a_b_c_d_e_f_g_h_i_j.txt"),
+            ("a\u{0}b\u{1f}c\u{7f}.txt", "a_b_c_.txt"),
+            ("CON", "CON_"),
+            ("con.txt", "con_.txt"),
+            ("PRN.", "PRN_"),
+            ("aux.tar.gz", "aux_.tar.gz"),
+            ("NUL", "NUL_"),
+            ("COM1", "COM1_"),
+            ("lpt9.md", "lpt9_.md"),
+            ("  con  ", "con_"),
+            (".hidden", "hidden"),
+            ("file.txt.", "file.txt"),
+            (" file.txt ", "file.txt"),
+            ("..file.txt..", "file.txt"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(&sanitize_filename(input), want, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn sanitize_truncates_by_bytes_keeping_ext() {
+        // ASCII 超长：截到 255 字节且保扩展名
+        let long = format!("{}.mp4", "a".repeat(300));
+        let got = sanitize_filename(&long);
+        assert_eq!(got.len(), 255);
+        assert!(got.ends_with(".mp4"));
+        // 中文超长：按字节截、不切坏字符，仍保扩展名
+        let long_cn = format!("{}.mp4", "汉".repeat(100));
+        let got = sanitize_filename(&long_cn);
+        assert!(got.len() <= 255, "{}", got.len());
+        assert!(got.ends_with(".mp4"));
+        assert_eq!(got, format!("{}.mp4", "汉".repeat(83)));
+        // 无扩展名超长：直接截 255
+        assert_eq!(sanitize_filename(&"b".repeat(300)).len(), 255);
+        // 扩展名本身超长：不保，整体截 255
+        let weird = format!("a.{}", "c".repeat(300));
+        assert_eq!(sanitize_filename(&weird).len(), 255);
+        // 刚好 255 不动
+        let exact = format!("{}.mp4", "d".repeat(251));
+        assert_eq!(sanitize_filename(&exact), exact);
     }
 }

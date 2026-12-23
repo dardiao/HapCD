@@ -37,6 +37,69 @@ pub fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
 pub fn stopped_err() -> anyhow::Error {
     anyhow!("下载已停止")
 }
+
+/// 读超时：两次读之间的间隔上限（不是总时长），大文件长下载不误杀；
+/// 连接假死（服务器中途停发）时靠它报错退出，不再永久阻塞、暂停也没反应。
+pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 建连超时。
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 带超时的 HTTP 客户端 builder，四处下载客户端（engine×2/stream/hf）统一走这里的常量。
+/// 超时做成参数是为了测试能注入短超时，不用真等 30 秒。
+pub fn client_builder(
+    read_timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+) -> reqwest::ClientBuilder {
+    Client::builder()
+        .read_timeout(read_timeout)
+        .connect_timeout(connect_timeout)
+}
+
+/// 原子落盘：同目录写临时文件、fsync 后 rename 覆盖目标。
+/// 写入中途进程被杀/断电，目标文件要么是旧的完整版、要么是新的完整版，不会截断；
+/// 残留的 .tmp 孤儿文件无害（下次写用新名字）。
+/// Windows 上 std::fs::rename 目标存在时可能失败，失败且目标存在时退化为
+/// 先删目标再 rename（短暂非原子窗口，只在该平台语义下才走）。
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(format!(".tmp-{}-{}", std::process::id(), n));
+    let tmp = PathBuf::from(tmp_os);
+    let write_tmp = || -> Result<()> {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("创建临时文件失败：{}", tmp.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    };
+    if let Err(e) = write_tmp() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        // Windows replace 语义兜底：目标存在导致 rename 失败时先删再改名
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            if let Err(e2) = std::fs::rename(&tmp, path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e2).with_context(|| format!("原子落盘改名失败：{}", path.display()));
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("原子落盘改名失败：{}", path.display()));
+        }
+    }
+    // Unix 上再 fsync 父目录，rename 本身才扛得住断电；失败不影响已完成的结果
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(d) = std::fs::File::open(parent) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
@@ -71,8 +134,7 @@ impl TaskState {
     }
     pub fn save(&self, out: &Path) -> Result<()> {
         let data = serde_json::to_vec_pretty(self)?;
-        std::fs::write(Self::state_path(out), data)?;
-        Ok(())
+        atomic_write(&Self::state_path(out), &data)
     }
     pub fn downloaded(&self) -> u64 {
         self.segments.iter().map(|s| s.done).sum()
@@ -199,7 +261,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// 默认 User-Agent（GUI 设置里可以改）
-pub const DEFAULT_UA: &str = "HapCD/0.9.2";
+pub const DEFAULT_UA: &str = "HapCD/0.9.3";
 
 /// 向服务器要 Content-Disposition 里的文件名：先 HEAD，拿不到再 GET Range 0-0。
 /// 很多下载站的链接本身没文件名（比如 /1109824?module=download…），真名只在响应头里。
@@ -210,7 +272,7 @@ pub async fn suggested_filename(url: &str, auth: Option<&str>, ua: Option<&str>)
             headers.insert(reqwest::header::AUTHORIZATION, v);
         }
     }
-    let client = Client::builder()
+    let client = client_builder(READ_TIMEOUT, CONNECT_TIMEOUT)
         .user_agent(ua.unwrap_or(DEFAULT_UA))
         .default_headers(headers)
         .build()
@@ -307,64 +369,79 @@ async fn download_segment(
     limiter: Option<Arc<RateLimiter>>,
     cancel: &Option<Arc<AtomicBool>>,
 ) -> Result<Segment> {
+    // 单次尝试；重试（3 次、从共享状态的最新 done 续）由 worker 外层统一做，
+    // 这里原来有个从不真正重试的死循环，已删。
     let mut seg = seg;
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        // 重试时从共享状态读最新 done，不丢已下的块
-        if let Ok(g) = shared.lock() {
-            if let Some(cur) = g.get(seg_idx) {
-                seg.done = cur.done;
-            }
+    if let Ok(g) = shared.lock() {
+        if let Some(cur) = g.get(seg_idx) {
+            seg.done = cur.done;
         }
-        let start = seg.start + seg.done;
-        if start > seg.end {
-            return Ok(seg);
-        }
-        let range = format!("bytes={}-{}", start, seg.end);
-        let resp = client
-            .get(&url)
-            .header(RANGE, range)
-            .send()
-            .await
-            .with_context(|| format!("段 {}-{} 请求失败（第 {} 次）", seg.start, seg.end, attempt))?;
-        if resp.status().as_u16() != 206 {
-            return Err(anyhow!(
-                "服务器对 Range 请求回了 {}，不是 206，分段下载不可用",
-                resp.status()
-            ));
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(&part)
-            .await
-            .context("打开 .part 文件失败")?;
-        file.seek(std::io::SeekFrom::Start(start)).await?;
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            if is_cancelled(cancel) {
-                return Err(stopped_err());
-            }
-            let chunk = chunk.context("读取分段数据失败")?;
-            // 限速：在写盘前拿令牌，拿不到就等；下一块数据也会被拖住，
-            // 所以实际速度就是限速（全局共享，多线程加起来不超过限速）
-            if let Some(l) = &limiter {
-                l.acquire(chunk.len() as u64).await;
-            }
-            file.write_all(&chunk).await?;
-            seg.done += chunk.len() as u64;
-            // 每块都同步到共享状态，后台保存任务每秒落盘，Ctrl+C 也不丢段内进度
-            if let Ok(mut g) = shared.lock() {
-                if let Some(cur) = g.get_mut(seg_idx) {
-                    cur.done = seg.done;
-                }
-            }
-            downloaded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-            progress_cb(downloaded.load(Ordering::Relaxed), 0);
-        }
-        file.flush().await?;
+    }
+    let seg_len = seg.end - seg.start + 1;
+    let start = seg.start + seg.done;
+    if start > seg.end {
         return Ok(seg);
     }
+    let range = format!("bytes={}-{}", start, seg.end);
+    let resp = client
+        .get(&url)
+        .header(RANGE, range)
+        .send()
+        .await
+        .with_context(|| format!("段 {}-{} 请求失败", seg.start, seg.end))?;
+    if resp.status().as_u16() != 206 {
+        return Err(anyhow!(
+            "服务器对 Range 请求回了 {}，不是 206，分段下载不可用",
+            resp.status()
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(&part)
+        .await
+        .context("打开 .part 文件失败")?;
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if is_cancelled(cancel) {
+            return Err(stopped_err());
+        }
+        let chunk = chunk.context("读取分段数据失败")?;
+        // 服务器多发也不能写过片界（会踩坏相邻片）：只取本片还缺的部分
+        let remaining = seg_len - seg.done;
+        let take = (chunk.len() as u64).min(remaining) as usize;
+        if take == 0 {
+            break;
+        }
+        // 限速：在写盘前拿令牌，拿不到就等；下一块数据也会被拖住，
+        // 所以实际速度就是限速（全局共享，多线程加起来不超过限速）
+        if let Some(l) = &limiter {
+            l.acquire(take as u64).await;
+        }
+        file.write_all(&chunk[..take]).await?;
+        seg.done += take as u64;
+        // 每块都同步到共享状态，后台保存任务每秒落盘，Ctrl+C 也不丢段内进度
+        if let Ok(mut g) = shared.lock() {
+            if let Some(cur) = g.get_mut(seg_idx) {
+                cur.done = seg.done;
+            }
+        }
+        downloaded.fetch_add(take as u64, Ordering::Relaxed);
+        progress_cb(downloaded.load(Ordering::Relaxed), 0);
+        if seg.done >= seg_len {
+            break;
+        }
+    }
+    file.flush().await?;
+    // 流提前结束（服务器少发字节）不能当成功：报错走 worker 的 3 次重试，
+    // 重试从已下的 done 处续，不丢进度
+    if seg.done < seg_len {
+        return Err(anyhow!(
+            "段 {}-{} 没下满：已下 {} / 片长 {} 字节，服务器提前断开",
+            seg.start, seg.end, seg.done, seg_len
+        ));
+    }
+    Ok(seg)
 }
 
 pub async fn download(
@@ -377,6 +454,27 @@ pub async fn download(
     ua: Option<&str>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PathBuf> {
+    download_inner(
+        url, out, threads, progress_cb, limiter, auth, ua, cancel,
+        READ_TIMEOUT, CONNECT_TIMEOUT,
+    )
+    .await
+}
+
+/// download 本体；超时参数化只为测试注入短超时，生产走上面的常量。
+#[allow(clippy::too_many_arguments)]
+async fn download_inner(
+    url: &str,
+    out: &Path,
+    threads: usize,
+    progress_cb: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    limiter: Option<Arc<RateLimiter>>,
+    auth: Option<&str>,
+    ua: Option<&str>,
+    cancel: Option<Arc<AtomicBool>>,
+    read_timeout: std::time::Duration,
+    connect_timeout: std::time::Duration,
+) -> Result<PathBuf> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = auth {
         // HuggingFace 私有/受限模型：HF_TOKEN
@@ -385,7 +483,7 @@ pub async fn download(
             format!("Bearer {}", token).parse().context("HF_TOKEN 格式不对")?,
         );
     }
-    let client = Client::builder()
+    let client = client_builder(read_timeout, connect_timeout)
         .user_agent(ua.unwrap_or(DEFAULT_UA))
         .default_headers(headers)
         .build()?;
@@ -439,11 +537,19 @@ pub async fn download(
     let saver_out = out.to_path_buf();
     let saver_url = url.to_string();
     let saver = tokio::spawn(async move {
+        // 进度没变化就不写盘（暂停/假死时别每秒空写）；写失败不更新基线，下秒重试
+        let mut last_saved = downloaded0;
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             let segs = saver_shared.lock().map(|g| g.clone()).unwrap_or_default();
+            let done: u64 = segs.iter().map(|s| s.done).sum();
+            if done == last_saved {
+                continue;
+            }
             let s = TaskState { url: saver_url.clone(), total, segments: segs };
-            let _ = s.save(&saver_out);
+            if s.save(&saver_out).is_ok() {
+                last_saved = done;
+            }
         }
     });
 
@@ -582,7 +688,23 @@ async fn download_single(
     } else {
         return Err(anyhow!("下载请求失败，HTTP {}", status));
     };
-    let total = if total > 0 { total } else { resp.content_length().unwrap_or(0) };
+    // 已知总量：probe 给的优先；probe 没给时用响应 Content-Length
+    // （206 续传时它是剩余量，要加上已下的 base 才是总量）
+    let total = if total > 0 {
+        total
+    } else if status == 206 {
+        base + resp.content_length().unwrap_or(0)
+    } else {
+        resp.content_length().unwrap_or(0)
+    };
+    // 带 Content-Encoding 时 reqwest 解码后的字节数和 Content-Length 对不上，
+    // 总量校验会误杀，这种响应跳过校验（分段路径不走这里）
+    let encoded = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| !s.eq_ignore_ascii_case("identity"))
+        .unwrap_or(false);
     progress_cb(base, total);
     let downloaded = Arc::new(AtomicU64::new(base));
     let mut stream = resp.bytes_stream();
@@ -601,6 +723,14 @@ async fn download_single(
     }
     file.flush().await?;
     drop(file);
+    // 已知总量时改名前先校验：服务器少发字节（流提前干净结束）不能改名成成品，
+    // .part 原样保留，报错后重跑从已下处续传
+    if total > 0 && !encoded && base != total {
+        return Err(anyhow!(
+            "下载不完整：已下 {} / 总 {} 字节，.part 已保留，重新运行可续传",
+            base, total
+        ));
+    }
     tokio::fs::rename(part, out).await?;
     let _ = std::fs::remove_file(TaskState::state_path(out));
     Ok(out.to_path_buf())
@@ -718,4 +848,223 @@ mod tests {
         assert!(!out.exists(), "单线程取消后成品文件不应该出现");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn timeout_constants_match_spec() {
+        assert_eq!(READ_TIMEOUT, std::time::Duration::from_secs(30));
+        assert_eq!(CONNECT_TIMEOUT, std::time::Duration::from_secs(15));
+    }
+
+    #[test]
+    fn atomic_write_roundtrip_and_crash_keeps_old() {
+        let dir = std::env::temp_dir().join(format!("hapcd-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+
+        // 往返：新建 + 覆盖
+        atomic_write(&path, b"{\"v\":1}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"v\":1}");
+        atomic_write(&path, b"{\"v\":2,\"longer\":true}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"v\":2,\"longer\":true}");
+        // 成功后不留 .tmp 残骸
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic_write 成功后不该留 tmp：{:?}", leftovers);
+
+        // 模拟写一半崩溃：临时文件写了半截、还没 rename，旧文件必须完好
+        let mut tmp_os = path.as_os_str().to_owned();
+        tmp_os.push(".tmp-999999-0");
+        std::fs::write(PathBuf::from(tmp_os), b"{\"v\":3,\"trunc").unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{\"v\":2,\"longer\":true}",
+            "写一半崩溃不能动旧文件"
+        );
+        // 崩溃后下一次正常写照样成功
+        atomic_write(&path, b"{\"v\":3}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"v\":3}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 少发字节的服务器：short 开着时，GET 只回一半就干净结束（Content-Length 也只报一半，
+    /// 流本身不报错，靠引擎的总量/片长校验抓）；Range 请求在 short 关掉后正常回。
+    /// mode: true=分段少发（Range 回一半），false=单线程少发（无 Range 回一半）
+    async fn serve_short(
+        method: axum::http::Method,
+        headers: HeaderMap,
+        axum::extract::State((data, short, segment_mode)): axum::extract::State<(
+            Arc<Vec<u8>>,
+            Arc<AtomicBool>,
+            bool,
+        )>,
+    ) -> Response {
+        let total = data.len() as u64;
+        let mut hm = HeaderMap::new();
+        hm.insert("accept-ranges", "bytes".parse().unwrap());
+        if method == axum::http::Method::HEAD {
+            hm.insert("content-length", total.to_string().parse().unwrap());
+            return (StatusCode::OK, hm, Body::empty()).into_response();
+        }
+        let range = headers.get("range").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+        if let Some(r) = range {
+            let spec = r.strip_prefix("bytes=").unwrap_or("");
+            let mut it = spec.split('-');
+            let start: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let end: u64 = it
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(total - 1)
+                .min(total - 1);
+            let full = &data[start as usize..=end as usize];
+            let body: Vec<u8> = if short.load(Ordering::Relaxed) && segment_mode {
+                full[..full.len() / 2].to_vec()
+            } else {
+                full.to_vec()
+            };
+            hm.insert(
+                "content-range",
+                format!("bytes {}-{}/{}", start, end, total).parse().unwrap(),
+            );
+            hm.insert("content-length", body.len().to_string().parse().unwrap());
+            return (StatusCode::PARTIAL_CONTENT, hm, Body::from(body)).into_response();
+        }
+        let body: Vec<u8> = if short.load(Ordering::Relaxed) && !segment_mode {
+            data[..data.len() / 2].to_vec()
+        } else {
+            data.to_vec()
+        };
+        hm.insert("content-length", body.len().to_string().parse().unwrap());
+        (StatusCode::OK, hm, Body::from(body)).into_response()
+    }
+
+    async fn start_short_server(
+        data: Vec<u8>,
+        short: Arc<AtomicBool>,
+        segment_mode: bool,
+    ) -> String {
+        let app = axum::Router::new()
+            .route("/file.bin", get(serve_short))
+            .with_state((Arc::new(data), short, segment_mode));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{}/file.bin", addr)
+    }
+
+    #[tokio::test]
+    async fn short_body_single_thread_not_renamed_then_resume() {
+        // 单线程：服务器少发一半就结束 -> 报错、不改名成品、.part 保留；
+        // 服务器恢复后重跑续传，内容一致
+        let data = test_data(2 * 1024 * 1024);
+        let short = Arc::new(AtomicBool::new(true));
+        let url = start_short_server(data.clone(), short.clone(), false).await;
+        let dir = std::env::temp_dir().join(format!("hapcd-short1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("file.bin");
+
+        let r = download(&url, &out, 1, noop_cb(), None, None, None, None).await;
+        assert!(r.is_err(), "少发字节应该报错，实际 {:?}", r.ok());
+        assert!(!out.exists(), "少发字节不能改名成成品");
+        let part_len = std::fs::metadata(TaskState::part_path(&out)).unwrap().len();
+        assert_eq!(part_len, (data.len() / 2) as u64, ".part 应保留已下的一半供续传");
+
+        short.store(false, Ordering::Relaxed);
+        let r2 = download(&url, &out, 1, noop_cb(), None, None, None, None).await;
+        assert!(r2.is_ok(), "续传应该成功：{:?}", r2.err());
+        assert_eq!(std::fs::read(&out).unwrap(), data, "续传后内容必须一致");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn short_segment_retries_then_resume() {
+        // 分段：每片只回一半 -> 片长校验报错、走 3 次重试仍不满 -> 整体报错不改名；
+        // 服务器恢复后从断点续传完成，内容一致
+        let data = test_data(8 * 1024 * 1024);
+        let short = Arc::new(AtomicBool::new(true));
+        let url = start_short_server(data.clone(), short.clone(), true).await;
+        let dir = std::env::temp_dir().join(format!("hapcd-shortseg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("file.bin");
+
+        let r = download(&url, &out, 2, noop_cb(), None, None, None, None).await;
+        assert!(r.is_err(), "分段少发应该报错，实际 {:?}", r.ok());
+        assert!(!out.exists(), "分段没下满不能改名成成品");
+        let state = TaskState::load(&out).expect("断点 .json 应该还在");
+        let got = state.downloaded();
+        assert!(got > 0 && got < data.len() as u64, "断点应是部分进度，实际 {}", got);
+
+        short.store(false, Ordering::Relaxed);
+        let r2 = download(&url, &out, 2, noop_cb(), None, None, None, None).await;
+        assert!(r2.is_ok(), "续传应该成功：{:?}", r2.err());
+        assert_eq!(std::fs::read(&out).unwrap(), data, "续传后内容必须一致");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stalled_body_times_out_with_injected_short_timeout() {
+        // 服务器发 1KB 后停发不挂断：注入 300ms 读超时，应在超时内报错（不等 30s），
+        // 不改名成品，.part 保留已收到的部分
+        let total = 1024 * 1024u64;
+        let app = axum::Router::new().route(
+            "/file.bin",
+            get(move |method: axum::http::Method| async move {
+                let mut hm = HeaderMap::new();
+                hm.insert("accept-ranges", "bytes".parse().unwrap());
+                hm.insert("content-length", total.to_string().parse().unwrap());
+                if method == axum::http::Method::HEAD {
+                    return (StatusCode::OK, hm, Body::empty()).into_response();
+                }
+                let stream = futures_util::stream::once(async {
+                    Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from(vec![7u8; 1024]))
+                })
+                .chain(futures_util::stream::pending());
+                (StatusCode::OK, hm, Body::from_stream(stream)).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let url = format!("http://{}/file.bin", addr);
+        let dir = std::env::temp_dir().join(format!("hapcd-stall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("file.bin");
+
+        let t0 = std::time::Instant::now();
+        let r = download_inner(
+            &url,
+            &out,
+            1,
+            noop_cb(),
+            None,
+            None,
+            None,
+            None,
+            std::time::Duration::from_millis(300),
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        let err = r.expect_err("停发应该超时报错");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "注入的 300ms 读超时应该很快触发，实际 {:?}（错误链：{:#}）",
+            elapsed,
+            err
+        );
+        assert!(!out.exists(), "超时不能改名成成品");
+        let part_len = std::fs::metadata(TaskState::part_path(&out)).unwrap().len();
+        assert_eq!(part_len, 1024, ".part 应保留停发前收到的 1KB");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

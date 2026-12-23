@@ -74,6 +74,11 @@ fn downloads_dir() -> PathBuf {
 
 async fn handle_sniff(State(state): State<AppState>, Json(req): Json<SniffReq>) -> Json<SniffResp> {
     let url = req.url.trim().to_string();
+    // 嗅探协议校验（0.9.3）：只接受 http/https，挡 file:// 等本地协议与
+    // 以 - 开头的伪 URL（下游 yt-dlp 位置参数注入面）
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Json(SniffResp { id: 0, status: "拒绝：仅支持 http/https 链接".to_string() });
+    }
     // 同一个链接正在排队/下载就不重复建任务（打开油管页面会触发多次上报）
     {
         let tasks = state.tasks.lock().unwrap();
@@ -107,15 +112,10 @@ async fn handle_sniff(State(state): State<AppState>, Json(req): Json<SniffReq>) 
     }
     // 标题优先：扩展有时能拿到页面标题，比链接文件名可读
     if let Some(title) = &req.title {
-        let clean: String = title
-            .chars()
-            .map(|c| match c {
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-                c => c,
-            })
-            .collect();
-        let clean = clean.trim();
-        if !clean.is_empty() {
+        // 标题清理统一走 tasks::sanitize_filename（0.9.3），空回退 download.bin
+        // 时视为无标题，保留 URL 派生名
+        let clean = crate::tasks::sanitize_filename(title);
+        if clean != "download.bin" {
             let ext = if stream::is_stream_url(&url) {
                 ".mp4".to_string()
             } else {

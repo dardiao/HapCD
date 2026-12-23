@@ -419,7 +419,7 @@ pub fn save_settings(s: &AppSettings) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(text) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(settings_path(), text);
+        let _ = crate::engine::atomic_write(&settings_path(), text.as_bytes());
     }
 }
 
@@ -486,20 +486,35 @@ fn error_needs_retry(text: &str) -> bool {
         || COOKIE_READ_HINTS.iter().any(|h| low.contains(h))
 }
 
-pub fn sanitize_filename(name: &str) -> String {
-    let clean: String = name
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c => c,
-        })
-        .collect();
-    let clean = clean.trim();
-    if clean.is_empty() {
-        "video".to_string()
-    } else {
-        clean.to_string()
+/// yt-dlp 参数组装：页面 URL 前一律加 `--` 分隔，以 `-` 开头的 URL
+/// 不会被 yt-dlp 当选项解析（0.9.3）。三处调用（解析尝试、安卓重试、
+/// 原生下载合并）都走这两个组装函数，单测钉住 `--` 在 URL 前。
+fn ytdlp_page_args(mut args: Vec<String>, page_url: &str) -> Vec<String> {
+    args.push("--".to_string());
+    args.push(page_url.to_string());
+    args
+}
+
+fn ytdlp_download_args(
+    client: Option<&str>,
+    cookies: &CookieAttempt,
+    format_sel: &str,
+    out_file: &std::path::Path,
+    page_url: &str,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    if let Some(c) = client {
+        args.push("--extractor-args".to_string());
+        args.push(format!("youtube:player_client={}", c));
     }
+    args.extend(cookie_args(cookies));
+    args.push("-f".to_string());
+    args.push(format_sel.to_string());
+    args.push("--merge-output-format".to_string());
+    args.push("mp4".to_string());
+    args.push("-o".to_string());
+    args.push(out_file.to_string_lossy().to_string());
+    ytdlp_page_args(args, page_url)
 }
 
 /// 在上限内挑格式：先取满足 0 < dim <= quality 的最高者；
@@ -744,7 +759,7 @@ async fn fetch_yt_json(
         println!("解析尝试：{}…", attempt_label(attempt));
         let mut args: Vec<String> = core.clone();
         args.extend(cookie_args(attempt));
-        args.push(page_url.to_string());
+        let args = ytdlp_page_args(args, page_url);
         let out = ytdlp_json(&args).await?;
         if out.status.success() {
             return Ok((out.stdout, None, attempt.clone()));
@@ -763,7 +778,7 @@ async fn fetch_yt_json(
     println!("YouTube 要求验证登录，换安卓客户端再试（清晰度可能低一些）…");
     let mut retry: Vec<String> = vec!["--extractor-args".to_string(), "youtube:player_client=android".to_string()];
     retry.extend(core.iter().cloned());
-    retry.push(page_url.to_string());
+    let retry = ytdlp_page_args(retry, page_url);
     let out2 = ytdlp_json(&retry).await?;
     if out2.status.success() {
         return Ok((out2.stdout, Some("android"), None));
@@ -820,7 +835,7 @@ pub async fn download_yt(
     }
     let (json, client, cookies) = fetch_yt_json(page_url, &attempts).await?;
     let info: YtInfo = serde_json::from_slice(&json).context("yt-dlp 返回的 JSON 解析失败")?;
-    let title = sanitize_filename(info.title.as_deref().unwrap_or("video"));
+    let title = crate::tasks::sanitize_filename(info.title.as_deref().unwrap_or("video"));
     let formats = info.formats.unwrap_or_default();
     if formats.is_empty() {
         return Err(anyhow!("这个页面没找到可下载的视频格式"));
@@ -937,17 +952,11 @@ pub async fn download_yt(
     };
     // 解析时换了客户端 / 用了 Cookie，这里也要带同一个（按解析成功那档的 Cookie），
     // 不然原生下载又会撞上验证
-    let mut dl_cmd = tokio::process::Command::new(ytdlp_bin());
-    if let Some(c) = client {
-        dl_cmd.args(["--extractor-args", &format!("youtube:player_client={}", c)]);
-    }
-    dl_cmd.args(cookie_args(&cookies));
     // yt-dlp 自己下并合并：起子进程后轮询取消标志，点了停就杀掉它；
     // 它留下的 .part 文件还在，下次重试会从断点续传。
-    let mut child = dl_cmd
-        .args(["-f", &format_sel, "--merge-output-format", "mp4", "-o"])
-        .arg(&out_file)
-        .arg(page_url)
+    let dl_args = ytdlp_download_args(client, &cookies, &format_sel, &out_file, page_url);
+    let mut child = tokio::process::Command::new(ytdlp_bin())
+        .args(&dl_args)
         .spawn()
         .context("调 yt-dlp 下载失败")?;
     let status = wait_child(&mut child, &cancel).await?;
@@ -961,7 +970,28 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_attempts, error_needs_retry, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, CookieSpec, AppSettings, YtFormat};
+    use super::{cookie_attempts, error_needs_retry, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, YtFormat};
+
+    #[test]
+    fn ytdlp_args_put_dashdash_before_url() {
+        // 以 - 开头的 URL 也必须落在 -- 之后，不被当选项
+        let args = ytdlp_page_args(vec!["-J".to_string()], "-evil");
+        assert_eq!(args, vec!["-J", "--", "-evil"]);
+        let dl = ytdlp_download_args(
+            Some("android"),
+            &None,
+            "137+140",
+            std::path::Path::new("/tmp/out.mp4"),
+            "https://example.com/watch?v=1",
+        );
+        let sep = dl.iter().position(|a| a == "--").expect("应有 -- 分隔");
+        assert_eq!(dl[sep + 1], "https://example.com/watch?v=1");
+        assert_eq!(sep + 2, dl.len());
+        // -o 的值在 -- 之前
+        let o = dl.iter().position(|a| a == "-o").unwrap();
+        assert_eq!(dl[o + 1], "/tmp/out.mp4");
+        assert!(o < sep);
+    }
 
     #[test]
     fn auto_attempts_start_with_no_cookies_then_browsers() {

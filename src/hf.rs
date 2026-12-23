@@ -58,7 +58,10 @@ fn api_client(token: Option<&str>) -> Result<Client> {
             format!("Bearer {}", t).parse().context("HF_TOKEN 格式不对")?,
         );
     }
-    Client::builder()
+    crate::engine::client_builder(
+        crate::engine::READ_TIMEOUT,
+        crate::engine::CONNECT_TIMEOUT,
+    )
         .user_agent(crate::engine::DEFAULT_UA)
         .default_headers(headers)
         .build()
