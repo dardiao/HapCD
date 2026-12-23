@@ -91,6 +91,23 @@ pub struct CategorySetting {
     pub suffixes: String,
 }
 
+/// 关键字高亮规则（0.10.0）：终端输出里出现 `keyword` 的格子前景
+/// 换成 `color`（"#RRGGBB"）。子串匹配、区分大小写，见
+/// `term::theme::keyword_matches`。老设置文件没有这个字段也能读。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct KeywordRule {
+    #[serde(default)]
+    pub keyword: String,
+    #[serde(default = "default_keyword_color")]
+    pub color: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_keyword_color() -> String {
+    "#FF0000".to_string()
+}
+
 /// 应用设置（韬侠的 Cookie 策略 + 界面偏好，存在 ~/.hapcd/settings.json，
 /// GUI、serve、命令行共用，设一次就不用再管）：
 /// - strategy "auto"（默认）：先无 Cookie 直连，被拦截时依次试浏览器
@@ -117,7 +134,7 @@ pub struct AppSettings {
     /// 线程数
     #[serde(default = "default_threads")]
     pub threads: usize,
-    /// 启动 GUI 时自动检查更新（默认开；关了也能在任务行点“检查更新”手动查）
+    /// 旧版在线更新的自动检查开关（0.10.1 功能已去除，字段保留兼容旧 settings.json）
     #[serde(default = "default_true")]
     pub auto_check_update: bool,
     /// 界面主题：follow（跟随系统）/ light / dark
@@ -191,6 +208,72 @@ pub struct AppSettings {
     /// 工具侧栏宽度 px（0.9.2 拖动调宽，180–360，默认 232）。
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
+    // ---- 0.10.0 设置页重做新增（全 serde default，老文件直接兼容） ----
+    /// 界面语言："system"（跟随系统）/ "zh"（简体中文）。先存值，
+    /// 界面文案暂不翻译（设置页卡片里已注明）。
+    #[serde(default = "default_language")]
+    pub language: String,
+    /// 界面字号 px（默认 14）。目前只缩放设置页自身的文字，
+    /// 全界面缩放还没接（设置页卡片里已注明）。
+    #[serde(default = "default_ui_font_size")]
+    pub ui_font_size: f32,
+    /// 浅色外观时终端用的主题 id（见 term::theme::TERM_THEMES）。
+    #[serde(default = "default_term_theme_light")]
+    pub term_theme_light: String,
+    /// 深色外观时终端用的主题 id。
+    #[serde(default = "default_term_theme_dark")]
+    pub term_theme_dark: String,
+    /// 终端字体名（空 = 系统等宽字体）。
+    #[serde(default)]
+    pub term_font_family: String,
+    /// 终端字号 px（默认 13，与 0.10.0 前写死的 FONT_SIZE 一致）。
+    #[serde(default = "default_term_font_size")]
+    pub term_font_size: f32,
+    /// 浅色终端背景图路径（入口先行，画布暂不绘制，设置页已注明未生效）。
+    #[serde(default)]
+    pub term_bg_light: String,
+    /// 深色终端背景图路径（同上，未生效）。
+    #[serde(default)]
+    pub term_bg_dark: String,
+    /// 关键字高亮总开关（「关键字高亮 · 常规」；关 = 规则保留但
+    /// 终端不上色）。默认开。
+    #[serde(default = "default_true")]
+    pub keyword_highlight_enabled: bool,
+    /// 关键字高亮规则（终端输出上色）。
+    #[serde(default)]
+    pub keyword_rules: Vec<KeywordRule>,
+    /// SFTP 双栏是否显示隐藏文件（名字以 `.` 开头）。默认 true =
+    /// 0.10.0 前的行为（不滤），关掉才过滤本地/远程两栏。
+    #[serde(default = "default_true")]
+    pub sftp_show_hidden: bool,
+    /// 终端页下半部文件传输面板的高度 px（0.10.3：SFTP 并入终端页
+    /// 下半部，分隔条拖动调高，默认 280；读的时候按窗口高钳制）。
+    #[serde(default = "default_sftp_panel_height")]
+    pub sftp_panel_height: f32,
+}
+
+fn default_sftp_panel_height() -> f32 {
+    280.0
+}
+
+fn default_language() -> String {
+    "system".to_string()
+}
+
+fn default_ui_font_size() -> f32 {
+    14.0
+}
+
+fn default_term_theme_light() -> String {
+    crate::term::theme::DEFAULT_THEME_LIGHT.to_string()
+}
+
+fn default_term_theme_dark() -> String {
+    crate::term::theme::DEFAULT_THEME_DARK.to_string()
+}
+
+fn default_term_font_size() -> f32 {
+    13.0
 }
 
 fn default_sidebar_width() -> f32 {
@@ -318,6 +401,18 @@ impl Default for AppSettings {
             density: default_density(),
             sidebar_collapsed: None,
             sidebar_width: default_sidebar_width(),
+            language: default_language(),
+            ui_font_size: default_ui_font_size(),
+            term_theme_light: default_term_theme_light(),
+            term_theme_dark: default_term_theme_dark(),
+            term_font_family: String::new(),
+            term_font_size: default_term_font_size(),
+            term_bg_light: String::new(),
+            term_bg_dark: String::new(),
+            keyword_highlight_enabled: true,
+            keyword_rules: Vec::new(),
+            sftp_show_hidden: true,
+            sftp_panel_height: default_sftp_panel_height(),
         }
     }
 }
@@ -970,7 +1065,56 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_attempts, error_needs_retry, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, YtFormat};
+    use super::{cookie_attempts, error_needs_retry, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, KeywordRule, YtFormat};
+
+    #[test]
+    fn old_settings_json_without_0100_fields_still_loads() {
+        // 0.9.x 的 settings.json（没有 0.10.0 新字段）必须原样读进来，
+        // 新字段全落默认值；老字段的值不能被默认值盖掉。
+        let old = r#"{
+            "strategy": "browser", "browser": "chrome", "theme": "dark",
+            "theme_color": 3, "density": "compact", "threads": 8,
+            "desktop_notify": false, "sidebar_width": 260.0
+        }"#;
+        let s: AppSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.theme, "dark");
+        assert_eq!(s.theme_color, 3);
+        assert_eq!(s.density, "compact");
+        assert!(!s.desktop_notify);
+        assert_eq!(s.language, "system");
+        assert_eq!(s.ui_font_size, 14.0);
+        assert_eq!(s.term_theme_light, "hapcd-light");
+        assert_eq!(s.term_theme_dark, "hapcd-dark");
+        assert_eq!(s.term_font_family, "");
+        assert_eq!(s.term_font_size, 13.0);
+        assert_eq!(s.term_bg_light, "");
+        assert_eq!(s.term_bg_dark, "");
+        assert!(s.keyword_highlight_enabled);
+        assert!(s.keyword_rules.is_empty());
+        assert!(s.sftp_show_hidden, "默认显示隐藏文件 = 升级前行为");
+        // 空对象（什么字段都没有）也要能读。
+        let empty: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.term_font_size, 13.0);
+    }
+
+    #[test]
+    fn keyword_rules_round_trip_through_json() {
+        let mut s = AppSettings::default();
+        s.keyword_rules = vec![
+            KeywordRule { keyword: "ERROR".into(), color: "#FF0000".into(), enabled: true },
+            KeywordRule { keyword: "失败".into(), color: "#00FF00".into(), enabled: false },
+        ];
+        s.term_theme_dark = "tokyo-night".into();
+        let text = serde_json::to_string(&s).unwrap();
+        let back: AppSettings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.keyword_rules, s.keyword_rules);
+        assert_eq!(back.term_theme_dark, "tokyo-night");
+        // 规则只写了 keyword 时 color/enabled 落默认值，不整份设置报废。
+        let partial: AppSettings =
+            serde_json::from_str(r#"{"keyword_rules":[{"keyword":"WARN"}]}"#).unwrap();
+        assert_eq!(partial.keyword_rules[0].color, "#FF0000");
+        assert!(partial.keyword_rules[0].enabled);
+    }
 
     #[test]
     fn ytdlp_args_put_dashdash_before_url() {

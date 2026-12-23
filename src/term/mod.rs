@@ -8,6 +8,7 @@ pub mod sftp;
 pub mod sessions;
 pub mod ssh;
 pub mod state;
+pub mod theme;
 pub mod view;
 
 /// Windows ConPTY host (conhost.exe) tracking + forced

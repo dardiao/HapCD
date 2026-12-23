@@ -44,6 +44,21 @@
 //! icon(Icon::Telegram, 20.0)
 //! ```
 
+//! # HapCD 图标规范「光盘细线系」（0.9.8，用户：「学习我们自己的项目
+//! HapDNS，建立一套有自己特色的图标系」）
+//! - 骨架学 HapDNS：24 网格、1.6 线宽、圆头圆角、单色随主题文字色；
+//!   光学盒 3..21（主体落在 18 格内，射线/箭头可到 2.6..21.4）。
+//! - HapCD 特色母题（克制，只在品牌与关键图标出现）：光盘弧（Download
+//!   托盘改成盘底弧线）、盘心点（Activity 峰值点）、终端下划线、
+//!   下载箭头绿——与 V2 光盘 logo 的深海蓝/蓝青渐变/绿箭头/>_ 呼应。
+//! - 颜色：主体单色随主题；强调图元（accent_segments）用品牌青
+//!   #0891B2（浅）/#22D3EE（深），Download 箭头用 logo 绿 #22C55E；
+//!   显式 icon_colored 时整图同色（选中态等）。禁止第三种颜色、禁止
+//!   填充面（盘心点/System 半圆除外）。
+//! - 尺寸档：12（标签×）/14–16（按钮）/18–20（rail/卡片）；线宽等比。
+//! - 命名：语义名（动作/对象），不用形状名；新图标先查 HapDNS
+//!   icons.tsx 有无原路径，有则移植、无则按本规范新画并注明。
+//!
 use iced::widget::canvas::{self, Cache, Canvas, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::{border, mouse, Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
@@ -86,6 +101,30 @@ pub enum Icon {
     Settings,
     /// 活动：脉搏折线（0.9.0 新 UI 活动轨用）。
     Activity,
+    /// 暂停：两竖线（HapDNS PauseIcon）。
+    Pause,
+    /// 继续/播放：三角（HapDNS PlayIcon）。
+    Play,
+    /// 删除：垃圾桶（HapDNS TrashIcon）。
+    Trash,
+    /// 刷新：双弧箭头（HapDNS RefreshIcon）。
+    Refresh,
+    /// 完成/已登录：对勾（HapDNS CheckIcon）。
+    Check,
+    /// 展开：下箭头（HapDNS ChevronDownIcon）。
+    ChevronDown,
+    /// 上传：上箭头入盘弧（ArrowUpIcon + 光盘弧，与 Download 对称）。
+    Upload,
+    /// 链接（HapDNS LinkIcon）。
+    Link,
+    /// 警告：三角叹号（HapDNS AlertIcon）。
+    Alert,
+    /// 密钥（HapDNS KeyIcon）。
+    Key,
+    /// 重命名：铅笔（HapDNS PencilIcon）。
+    Pencil,
+    /// 传输：双向箭头（HapDNS TransferIcon）。
+    Transfer,
 }
 
 impl Icon {
@@ -93,7 +132,7 @@ impl Icon {
     /// 只在测试里用：正常构建会报 dead_code，只给这个函数单独 allow，
     /// 不把整个模块 allow 回去。
     #[allow(dead_code)]
-    pub fn all() -> [Icon; 15] {
+    pub fn all() -> [Icon; 27] {
         [
             Icon::Download,
             Icon::Telegram,
@@ -110,6 +149,18 @@ impl Icon {
             Icon::System,
             Icon::Settings,
             Icon::Activity,
+            Icon::Pause,
+            Icon::Play,
+            Icon::Trash,
+            Icon::Refresh,
+            Icon::Check,
+            Icon::ChevronDown,
+            Icon::Upload,
+            Icon::Link,
+            Icon::Alert,
+            Icon::Key,
+            Icon::Pencil,
+            Icon::Transfer,
         ]
     }
 }
@@ -148,6 +199,8 @@ pub enum Segment {
         start_deg: f32,
         end_deg: f32,
     },
+    /// 实心点（填充）：盘心点 / 警告叹号点。
+    Dot { center: Point, radius: f32 },
     /// 圆角矩形（描边）。
     RoundedRect {
         top_left: Point,
@@ -188,8 +241,9 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
                 points: vec![p(5.5, 12.5), p(12.0, 19.0), p(18.5, 12.5)],
                 closed: false,
             },
-            // 新画：托盘横线（画法对照 HapRDL draw_glyph 的 "download"）。
-            Segment::Line(p(4.0, 20.5), p(20.0, 20.5)),
+            // 0.9.8 特色母题：托盘改光盘盘底弧（圆心 (12,12.5) r8.5，
+            // 35°→145° 的下弧），箭头落入盘心，与 V2 logo 同构图。
+            Segment::Arc { center: p(12.0, 12.5), radius: 8.5, start_deg: 35.0, end_deg: 145.0 },
         ],
         Icon::Telegram => vec![
             // 新画：纸飞机轮廓（Lucide `send` 式：m22 2-7 20-4-9-9-4Z）。
@@ -234,7 +288,6 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
                 points: vec![p(7.0, 7.0), p(12.0, 12.0), p(7.0, 17.0)],
                 closed: false,
             },
-            Segment::Line(p(13.5, 17.0), p(19.0, 17.0)),
         ],
         Icon::Plus => vec![
             // 新画：两根相交直线（画法对照 HapRDL draw_glyph 的 "plus"：M12 5v14 / M5 12h14）。
@@ -376,6 +429,63 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
             Segment::Line(p(12.0, 6.5), p(12.0, 3.5)),
             Segment::Line(p(15.89, 8.11), p(18.01, 5.99)),
         ],
+        Icon::Pause => vec![Segment::Line(p(9.5,5.0),p(9.5,19.0)),Segment::Line(p(14.5,5.0),p(14.5,19.0))],
+        Icon::Play => vec![Segment::Polyline{points:vec![p(7.5,5.5),p(18.0,12.0),p(7.5,18.5)],closed:true}],
+        Icon::Trash => vec![
+            Segment::Line(p(4.5,7.0),p(19.5,7.0)),
+            Segment::Polyline{points:vec![p(9.5,7.0),p(9.5,4.8),p(14.5,4.8),p(14.5,7.0)],closed:false},
+            Segment::Polyline{points:vec![p(6.5,7.0),p(7.4,19.2),p(8.4,20.0),p(15.6,20.0),p(16.6,19.2),p(17.5,7.0)],closed:false},
+            Segment::Line(p(10.5,11.0),p(10.5,16.5)),Segment::Line(p(13.5,11.0),p(13.5,16.5))],
+        Icon::Refresh => vec![
+            Segment::Arc{center:p(12.0,12.0),radius:8.5,start_deg:45.0,end_deg:180.0},
+            Segment::Arc{center:p(12.0,12.0),radius:8.5,start_deg:225.0,end_deg:360.0},
+            Segment::Polyline{points:vec![p(18.6,2.8),p(18.6,6.4),p(15.0,6.4)],closed:false},
+            Segment::Polyline{points:vec![p(5.4,21.2),p(5.4,17.6),p(9.0,17.6)],closed:false}],
+        Icon::Check => vec![Segment::Polyline{points:vec![p(5.0,12.5),p(9.5,17.0),p(19.0,7.5)],closed:false}],
+        Icon::ChevronDown => vec![Segment::Polyline{points:vec![p(6.5,9.5),p(12.0,15.0),p(17.5,9.5)],closed:false}],
+        Icon::Upload => vec![
+            Segment::Line(p(12.0,15.0),p(12.0,4.0)),
+            Segment::Polyline{points:vec![p(6.5,9.5),p(12.0,4.0),p(17.5,9.5)],closed:false},
+            Segment::Arc{center:p(12.0,12.5),radius:8.5,start_deg:35.0,end_deg:145.0}],
+        Icon::Link => vec![
+            Segment::Arc{center:p(15.0,9.0),radius:4.2,start_deg:135.0,end_deg:405.0},
+            Segment::Arc{center:p(9.0,15.0),radius:4.2,start_deg:-45.0,end_deg:225.0},
+            Segment::Line(p(10.5,13.5),p(13.5,10.5))],
+        Icon::Alert => vec![
+            Segment::Polyline{points:vec![p(12.0,4.5),p(21.0,19.5),p(3.0,19.5)],closed:true},
+            Segment::Line(p(12.0,10.0),p(12.0,14.2)),
+            Segment::Dot{center:p(12.0,17.2),radius:0.9}],
+        Icon::Key => vec![
+            Segment::Circle{center:p(7.8,15.8),radius:4.3},
+            Segment::Line(p(10.9,12.7),p(20.0,3.6)),
+            Segment::Line(p(16.9,4.1),p(20.1,7.3)),
+            Segment::Line(p(14.9,6.1),p(18.1,9.3))],
+        Icon::Pencil => vec![
+            Segment::Polyline{points:vec![p(16.5,3.9),p(19.5,6.9),p(8.5,18.0),p(4.5,19.0),p(5.5,15.0)],closed:true},
+            Segment::Line(p(14.5,6.0),p(18.0,9.5))],
+        Icon::Transfer => vec![
+            Segment::Polyline{points:vec![p(3.5,8.8),p(17.7,8.8),p(14.1,5.2)],closed:false},
+            Segment::Polyline{points:vec![p(20.5,15.2),p(6.3,15.2),p(9.9,18.8)],closed:false}],
+    }
+}
+
+/// 强调图元（品牌色描边/填充，见模块头规范）：只在关键图标出现。
+pub fn accent_segments(icon: Icon) -> Vec<Segment> {
+    let p = Point::new;
+    match icon {
+        // 盘心点：脉搏峰值。
+        Icon::Activity => vec![Segment::Dot { center: p(9.5, 5.5), radius: 1.2 }],
+        // 终端下划线（logo 左下 >_ 的下划线）。
+        Icon::Terminal => vec![Segment::Line(p(13.5, 17.0), p(19.0, 17.0))],
+        _ => Vec::new(),
+    }
+}
+
+/// 强调色：品牌青（深浅主题各一档，与默认主题色青蓝一致）。
+pub fn accent_color(theme: &Theme) -> Color {
+    match theme {
+        Theme::Dark => Color::from_rgb8(0x22, 0xD3, 0xEE),
+        _ => Color::from_rgb8(0x08, 0x91, 0xB2),
     }
 }
 
@@ -403,6 +513,7 @@ where
     let program = IconProgram {
         icon,
         color,
+        accent_all: false,
         cache: Cache::default(),
     };
     Canvas::new(program)
@@ -411,11 +522,19 @@ where
         .into()
 }
 
+/// 整图品牌青（rail 选中态）：颜色随主题深浅取 accent_color。
+pub fn icon_accent<Message>(icon: Icon, size: f32) -> Element<'static, Message>
+where Message: 'static {
+    let program = IconProgram { icon, color: None, accent_all: true, cache: Cache::default() };
+    Canvas::new(program).width(Length::Fixed(size)).height(Length::Fixed(size)).into()
+}
+
 /// canvas 上的图标绘制程序：把 24 网格图元换算成像素路径描边。
 struct IconProgram {
     icon: Icon,
     /// `None` = 跟主题文字色；`Some` = 显式颜色。
     color: Option<Color>,
+    accent_all: bool,
     cache: Cache,
 }
 
@@ -517,6 +636,7 @@ impl IconProgram {
                     builder.close();
                 })
             }
+            Segment::Dot { center, radius } => Path::circle(map(*center), radius * scale),
             Segment::RoundedRect {
                 top_left,
                 size,
@@ -541,7 +661,7 @@ impl<Message> canvas::Program<Message> for IconProgram {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let color = self.resolve_color(theme);
+        let color = if self.accent_all { accent_color(theme) } else { self.resolve_color(theme) };
         let width = stroke_width(bounds.width.min(bounds.height));
         let stroke = Stroke {
             width,
@@ -551,14 +671,24 @@ impl<Message> canvas::Program<Message> for IconProgram {
             ..Stroke::default()
         };
         let segments = segments(self.icon);
+        let accents = accent_segments(self.icon);
+        let accent = if self.color.is_some() || self.accent_all { color } else { accent_color(theme) };
+        let accent_stroke = Stroke { style: canvas::stroke::Style::Solid(accent), ..stroke };
         let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
             for segment in &segments {
                 let path = Self::to_path(segment, bounds);
-                // 实心图元（System 的右半边圆）用填充，不描边；其余描边。
-                if matches!(segment, Segment::FilledArc { .. }) {
+                if matches!(segment, Segment::FilledArc { .. } | Segment::Dot { .. }) {
                     frame.fill(&path, color);
                 } else {
                     frame.stroke(&path, stroke);
+                }
+            }
+            for segment in &accents {
+                let path = Self::to_path(segment, bounds);
+                if matches!(segment, Segment::Dot { .. }) {
+                    frame.fill(&path, accent);
+                } else {
+                    frame.stroke(&path, accent_stroke);
                 }
             }
         });
@@ -906,6 +1036,10 @@ mod tests {
                             assert!(in_grid(pt), "{icon:?} 填充扇形弧点越界：{pt:?}");
                         }
                     }
+                    Segment::Dot { center, radius } => {
+                        assert!(*radius > 0.0, "{icon:?} 点半径必须为正");
+                        assert!(in_grid(*center), "{icon:?} 点越界");
+                    }
                     Segment::RoundedRect {
                         top_left,
                         size,
@@ -977,6 +1111,7 @@ mod tests {
         let program = IconProgram {
             icon: Icon::Download,
             color: None,
+            accent_all: false,
             cache: Cache::default(),
         };
         let light = program.resolve_color(&Theme::Light);
@@ -989,6 +1124,7 @@ mod tests {
         let program = IconProgram {
             icon: Icon::Download,
             color: Some(red),
+            accent_all: false,
             cache: Cache::default(),
         };
         assert_eq!(program.resolve_color(&Theme::Light), red);
@@ -1362,5 +1498,30 @@ mod tests {
         // 16px 小图标 / 40px dock 构造都不 panic。
         let _ = super::disc_logo::<()>(16.0);
         let _ = super::disc_logo::<()>(40.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn dump_icon_geometry_for_overview() {
+        let mut out = String::new();
+        for icon in Icon::all() {
+            out.push_str(&format!("ICON {:?}\n", icon));
+            for (seg, accent) in segments(icon).iter().map(|s| (s, 0)).chain(accent_segments(icon).iter().map(|s| (s, 1))) {
+                match seg {
+                    Segment::Line(a, b) => out.push_str(&format!("L {accent} {} {} {} {}\n", a.x, a.y, b.x, b.y)),
+                    Segment::Circle { center, radius } => out.push_str(&format!("C {accent} {} {} {radius}\n", center.x, center.y)),
+                    Segment::Dot { center, radius } => out.push_str(&format!("D {accent} {} {} {radius}\n", center.x, center.y)),
+                    Segment::Polyline { points, closed } => {
+                        out.push_str(&format!("P {accent} {}\n", if *closed { 1 } else { 0 }));
+                        for pt in points { out.push_str(&format!("{} {}\n", pt.x, pt.y)); }
+                        out.push_str("E\n");
+                    }
+                    Segment::Arc { center, radius, start_deg, end_deg } => out.push_str(&format!("A {accent} {} {} {radius} {start_deg} {end_deg}\n", center.x, center.y)),
+                    Segment::FilledArc { center, radius, start_deg, end_deg } => out.push_str(&format!("F {accent} {} {} {radius} {start_deg} {end_deg}\n", center.x, center.y)),
+                    Segment::RoundedRect { top_left, size, radius } => out.push_str(&format!("R {accent} {} {} {} {} {radius}\n", top_left.x, top_left.y, size.width, size.height)),
+                }
+            }
+        }
+        std::fs::write("/tmp/hapcd-icons.txt", out).unwrap();
     }
 }

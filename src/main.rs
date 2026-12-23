@@ -28,7 +28,6 @@ mod serve;
 mod stream;
 mod telegram;
 mod term;
-mod update;
 mod yt;
 
 use anyhow::{anyhow, Context, Result};
@@ -155,12 +154,6 @@ enum Command {
         /// 用导出的 cookies.txt 文件解析（从登录了 YouTube 的浏览器里导出；和 --cookies-from-browser 同时给时用这个）
         #[arg(long, value_name = "FILE")]
         cookies: Option<PathBuf>,
-    },
-    /// 检查并安装新版本（在线更新：查 main 分支版本 → 下 main.zip → 编译 → 替换 → 重启）
-    Update {
-        /// 只检查不更新
-        #[arg(long)]
-        check: bool,
     },
     /// 下载流媒体：HLS (.m3u8) 或 DASH (.mpd)，并发拉分片后合并成 MP4
     Stream {
@@ -432,7 +425,43 @@ fn launch_gui_no_console() {
 /// 不进 tokio runtime——iced（tokio feature）自己要建 runtime，
 /// 套在 tokio::main 里会 panic（Cannot start a runtime from within a runtime）。
 /// 其它命令再建 runtime 跑 async_main。
+/// 极简 stderr logger（0.9.5）：`log` 已是上游传递依赖，这里初始化
+/// 一个等价物让上游 warn 可见，不引 env_logger。级别由 HAPCD_LOG /
+/// RUST_LOG 控制（error/warn/info/debug/trace），默认 warn。
+struct StderrLogger;
+
+impl log::Log for StderrLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::max_level()
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            eprintln!(
+                "[{} {}] {}",
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn init_logging() {
+    let level = std::env::var("HAPCD_LOG")
+        .or_else(|_| std::env::var("RUST_LOG"))
+        .ok()
+        .and_then(|v| v.trim().parse::<log::LevelFilter>().ok())
+        .unwrap_or(log::LevelFilter::Warn);
+    if log::set_logger(&StderrLogger).is_ok() {
+        log::set_max_level(level);
+    }
+}
+
 fn main() -> Result<()> {
+    init_logging();
     // 数据目录改名：老 ~/.rdl、~/.haprdl 第一次运行时搬到 ~/.hapcd（设置、任务、Telegram 会话都在里面）
     yt::migrate_legacy_data_dir();
     let args = Args::parse();
@@ -575,7 +604,6 @@ async fn async_main(args: Args) -> Result<()> {
             // 到不了这里：main() 里已提前处理。
             unreachable!("GUI 在 main() 里已提前处理，不会进 runtime");
         }
-        Some(Command::Update { check }) => update::run_cli_update(check),
         Some(Command::Serve { port }) => serve::run_serve(port).await,
         Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser, cookies }) => {
             // 命令行给了 Cookie 就只按给的来（浏览器那档失败再回落直连）；

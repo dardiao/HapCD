@@ -72,6 +72,18 @@ pub struct TermSession {
     pub handle: SessionHandle,
     /// Lifecycle, updated by the GUI worker from drained events.
     pub status: SessionStatus,
+    /// Last (cols, rows) actually sent to the worker as a Resize control
+    /// (0.9.5 dedup): layout churn (sidebar/panel toggles) calls
+    /// `term_apply_size` often, and re-sending an unchanged size only
+    /// makes the shell redraw / the SSH channel churn. Seeded with the
+    /// spawn size, since the worker already starts at that size.
+    pub last_sent_size: Option<(u32, u32)>,
+}
+
+/// Whether a Resize control needs sending: only when the size differs
+/// from the last one sent (or none was sent yet).
+pub fn resize_needs_send(last_sent: Option<(u32, u32)>, cols: u32, rows: u32) -> bool {
+    last_sent != Some((cols, rows))
 }
 
 impl TermSession {
@@ -176,6 +188,7 @@ impl TermSessions {
             term: TermState::new(cols as u16, rows as u16),
             handle,
             status: SessionStatus::Running,
+            last_sent_size: Some((cols, rows)),
         });
         self.active_id = Some(id);
         Ok(id)
@@ -187,6 +200,7 @@ impl TermSessions {
     /// `handle` come from the `SshSession` returned by
     /// `SshSession::connect`. The new tab becomes the active session.
     pub fn add_ssh(&mut self, name: String, term: TermState, handle: SessionHandle) -> u64 {
+        let spawn_size = (term.cols() as u32, term.rows() as u32);
         let id = self.next_id;
         self.next_id += 1;
         self.sessions.push(TermSession {
@@ -196,6 +210,7 @@ impl TermSessions {
             term,
             handle,
             status: SessionStatus::Running,
+            last_sent_size: Some(spawn_size),
         });
         self.active_id = Some(id);
         id
@@ -242,9 +257,11 @@ impl TermSessions {
     /// best-effort (SSH hang-up), then clear the list. Dropping each
     /// handle runs its synchronous teardown, so when this returns no
     /// local PTY session has a live child, pseudoconsole, or worker
-    /// thread left. Used before hard process exit (the auto-update
-    /// restart path), where `Drop` would otherwise never run and
-    /// Windows conhost processes would be orphaned.
+    /// thread left. Kept for hard process exit paths, where `Drop`
+    /// would otherwise never run and Windows conhost processes would
+    /// be orphaned (the auto-update restart that used it was removed
+    /// in 0.10.1; no current caller, hence the allow).
+    #[allow(dead_code)]
     pub fn close_all(&mut self) {
         for session in &mut self.sessions {
             // Same pre-close reply drain as `close`.
@@ -327,6 +344,7 @@ mod tests {
             term: TermState::new(20, 5),
             handle: SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
             status: SessionStatus::Running,
+            last_sent_size: None,
         };
 
         // conhost's startup DSR cursor query must be answered on the
@@ -392,6 +410,7 @@ mod tests {
             term: TermState::new(20, 5),
             handle: SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
             status: SessionStatus::Running,
+            last_sent_size: None,
         };
         event_tx.send(TermEvent::Output(b"\x1b[6n".to_vec())).unwrap();
         drop(session);
@@ -757,5 +776,14 @@ mod tests {
             elapsed < Duration::from_secs(60),
             "closing 3 sessions took {elapsed:?}; teardown must not block"
         );
+    }
+
+    #[test]
+    fn resize_dedup_only_sends_on_change() {
+        // 0.9.5: unchanged size is not re-sent to the worker.
+        assert!(resize_needs_send(None, 80, 24));
+        assert!(!resize_needs_send(Some((80, 24)), 80, 24));
+        assert!(resize_needs_send(Some((80, 24)), 81, 24));
+        assert!(resize_needs_send(Some((80, 24)), 80, 25));
     }
 }

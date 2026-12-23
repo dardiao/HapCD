@@ -17,8 +17,13 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use iced::Size;
 use std::sync::{Arc, Mutex};
 
-/// Font size (px) used by the terminal canvas and by the cell-size math.
-/// Single source of truth: the GUI and the renderer must use this value.
+use crate::term::theme::{keyword_matches, TermPalette, HAPCD_DARK};
+use crate::yt::KeywordRule;
+
+/// Default terminal font size (px): the `term_font_size` setting's
+/// default and the fallback when a stored value is unusable. The GUI
+/// reads the setting and passes the effective size to both the canvas
+/// and the cell-size math, so grid and drawing can never drift apart.
 pub const FONT_SIZE: f32 = 13.0;
 
 /// Monospace advance width as a fraction of the font size (0.6em, the usual
@@ -28,31 +33,9 @@ pub const CELL_WIDTH_RATIO: f32 = 0.6;
 /// Line height as a multiple of the font size.
 pub const CELL_HEIGHT_RATIO: f32 = 1.3;
 
-/// Default foreground / background (dark theme) when the program or the
-/// terminal palette does not override them.
-pub const DEFAULT_FG: [u8; 3] = [0xd4, 0xd4, 0xd4];
-pub const DEFAULT_BG: [u8; 3] = [0x1e, 0x1e, 0x1e];
-
-/// xterm 16-color palette (indices 0-15), used when no OSC 4/10/11 override
-/// was received.
-const PALETTE_16: [[u8; 3]; 16] = [
-    [0x00, 0x00, 0x00],
-    [0xcd, 0x00, 0x00],
-    [0x00, 0xcd, 0x00],
-    [0xcd, 0xcd, 0x00],
-    [0x00, 0x00, 0xee],
-    [0xcd, 0x00, 0xcd],
-    [0x00, 0xcd, 0xcd],
-    [0xe5, 0xe5, 0xe5],
-    [0x7f, 0x7f, 0x7f],
-    [0xff, 0x00, 0x00],
-    [0x00, 0xff, 0x00],
-    [0xff, 0xff, 0x00],
-    [0x5c, 0x5c, 0xff],
-    [0xff, 0x00, 0xff],
-    [0x00, 0xff, 0xff],
-    [0xff, 0xff, 0xff],
-];
+// Since 0.10.0 each `TermState` carries its own [`TermPalette`]
+// (see `term::theme`), starting from HAPCD_DARK — the pre-0.10.0
+// hardcoded fg/bg/palette, so upgrading does not change colors.
 
 /// Event sink for the alacritty `Term`.
 ///
@@ -124,6 +107,13 @@ pub struct TermState {
     version: u64,
     cols: u16,
     rows: u16,
+    /// Current color palette (0.10.0): chosen by the GUI from the
+    /// light/dark terminal theme settings; OSC overrides still win
+    /// over it at resolve time.
+    palette: TermPalette,
+    /// Keyword highlight rules (0.10.0), applied as a post-process
+    /// over each visible row in `visible_cells`.
+    keyword_rules: Vec<KeywordRule>,
 }
 
 impl TermState {
@@ -144,6 +134,8 @@ impl TermState {
             version: 0,
             cols,
             rows,
+            palette: HAPCD_DARK,
+            keyword_rules: Vec::new(),
         }
     }
 
@@ -207,6 +199,39 @@ impl TermState {
         self.version
     }
 
+    /// Current palette (canvas background / cursor color read this).
+    pub fn palette(&self) -> TermPalette {
+        self.palette
+    }
+
+    /// Swap the color palette (theme setting / light-dark switch).
+    /// Bumps the version so the canvas cache repaints even without
+    /// new output; a no-op swap does not bump.
+    pub fn set_palette(&mut self, palette: TermPalette) {
+        if self.palette == palette {
+            return;
+        }
+        self.palette = palette;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Replace the keyword highlight rules. Bumps the version on a
+    /// real change so already-visible text recolors immediately.
+    pub fn set_keyword_rules(&mut self, rules: Vec<KeywordRule>) {
+        if self.keyword_rules == rules {
+            return;
+        }
+        self.keyword_rules = rules;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Current terminal modes (application cursor, bracketed paste, …).
+    /// Key encoding and paste wrapping read this at send time (0.9.5) so
+    /// they follow the program running in the session, not a stale guess.
+    pub fn mode(&self) -> alacritty_terminal::term::TermMode {
+        *self.term.mode()
+    }
+
     /// Visible grid width in cells.
     pub fn cols(&self) -> u16 {
         self.cols
@@ -257,8 +282,8 @@ impl TermState {
             let bold = flags.contains(Flags::BOLD);
             let underline = flags.contains(Flags::ALL_UNDERLINES);
             let inverse = flags.contains(Flags::INVERSE);
-            let mut fg = resolve_color(colors, cell.fg, bold);
-            let mut bg = resolve_color(colors, cell.bg, false);
+            let mut fg = resolve_color(colors, &self.palette, cell.fg, bold);
+            let mut bg = resolve_color(colors, &self.palette, cell.bg, false);
             if inverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -277,15 +302,46 @@ impl TermState {
         while cells.len() < self.cols as usize * self.rows as usize {
             cells.push(RenderCell {
                 ch: ' ',
-                fg: rgb_to_iced(DEFAULT_FG),
-                bg: rgb_to_iced(DEFAULT_BG),
+                fg: rgb_to_iced(self.palette.fg),
+                bg: rgb_to_iced(self.palette.bg),
                 bold: false,
                 underline: false,
                 wide: false,
                 spacer: false,
             });
         }
+        self.apply_keyword_rules(&mut cells);
         cells
+    }
+
+    /// Keyword highlight post-process (0.10.0): per visible row, build
+    /// the row text from non-spacer cells (wide chars count once, so
+    /// CJK keywords line up), find rule matches, and recolor the
+    /// foreground of hit cells. Backgrounds are left untouched.
+    fn apply_keyword_rules(&self, cells: &mut [RenderCell]) {
+        if self.keyword_rules.is_empty() {
+            return;
+        }
+        let cols = self.cols as usize;
+        if cols == 0 {
+            return;
+        }
+        for row in cells.chunks_mut(cols) {
+            // (index within row, char) for every real character cell.
+            let positions: Vec<usize> = row
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.spacer)
+                .map(|(i, _)| i)
+                .collect();
+            let line: String = positions.iter().map(|&i| row[i].ch).collect();
+            let matches = keyword_matches(&line, &self.keyword_rules);
+            for (pos, color) in positions.iter().zip(matches.iter()) {
+                if let Some(rgb) = color {
+                    row[*pos].fg = rgb_to_iced(*rgb);
+                }
+            }
+        }
     }
 }
 
@@ -305,16 +361,24 @@ pub fn cols_rows_for(area: Size, font_size: f32) -> (u16, u16) {
     (cols.max(1), rows.max(1))
 }
 
-/// Resolve an alacritty `Color` to concrete RGB, honouring OSC palette
-/// overrides stored in `colors` and falling back to the built-in palette.
+/// Resolve an alacritty `Color` to concrete RGB. OSC palette overrides
+/// stored in `colors` win first (unchanged from before 0.10.0);
+/// otherwise the current theme `palette` supplies fg/bg/cursor and
+/// ANSI 0-15, and the 256-color cube/grayscale stay standard xterm.
 fn resolve_color(
     colors: &alacritty_terminal::term::color::Colors,
+    palette: &TermPalette,
     color: Color,
     bold: bool,
 ) -> [u8; 3] {
     match color {
         Color::Spec(rgb) => [rgb.r, rgb.g, rgb.b],
-        Color::Indexed(idx) => indexed_color(idx),
+        Color::Indexed(idx) => {
+            if let Some(rgb) = colors[idx as usize] {
+                return [rgb.r, rgb.g, rgb.b];
+            }
+            indexed_color(palette, idx)
+        }
         Color::Named(named) => {
             // Bold + a standard color renders as its bright variant
             // (classic xterm behaviour), unless an override exists.
@@ -336,52 +400,54 @@ fn resolve_color(
             if let Some(rgb) = colors[named] {
                 return [rgb.r, rgb.g, rgb.b];
             }
-            named_color_default(named)
+            named_color_default(palette, named)
         }
     }
 }
 
-/// Built-in default for a named color when no override was set.
-fn named_color_default(named: NamedColor) -> [u8; 3] {
+/// Theme default for a named color when no OSC override was set.
+fn named_color_default(palette: &TermPalette, named: NamedColor) -> [u8; 3] {
+    let ansi = &palette.ansi;
     match named {
-        NamedColor::Foreground => DEFAULT_FG,
-        NamedColor::Background => DEFAULT_BG,
-        NamedColor::Cursor => DEFAULT_FG,
-        NamedColor::Black => PALETTE_16[0],
-        NamedColor::Red => PALETTE_16[1],
-        NamedColor::Green => PALETTE_16[2],
-        NamedColor::Yellow => PALETTE_16[3],
-        NamedColor::Blue => PALETTE_16[4],
-        NamedColor::Magenta => PALETTE_16[5],
-        NamedColor::Cyan => PALETTE_16[6],
-        NamedColor::White => PALETTE_16[7],
-        NamedColor::BrightBlack => PALETTE_16[8],
-        NamedColor::BrightRed => PALETTE_16[9],
-        NamedColor::BrightGreen => PALETTE_16[10],
-        NamedColor::BrightYellow => PALETTE_16[11],
-        NamedColor::BrightBlue => PALETTE_16[12],
-        NamedColor::BrightMagenta => PALETTE_16[13],
-        NamedColor::BrightCyan => PALETTE_16[14],
-        NamedColor::BrightWhite => PALETTE_16[15],
+        NamedColor::Foreground => palette.fg,
+        NamedColor::Background => palette.bg,
+        NamedColor::Cursor => palette.cursor,
+        NamedColor::Black => ansi[0],
+        NamedColor::Red => ansi[1],
+        NamedColor::Green => ansi[2],
+        NamedColor::Yellow => ansi[3],
+        NamedColor::Blue => ansi[4],
+        NamedColor::Magenta => ansi[5],
+        NamedColor::Cyan => ansi[6],
+        NamedColor::White => ansi[7],
+        NamedColor::BrightBlack => ansi[8],
+        NamedColor::BrightRed => ansi[9],
+        NamedColor::BrightGreen => ansi[10],
+        NamedColor::BrightYellow => ansi[11],
+        NamedColor::BrightBlue => ansi[12],
+        NamedColor::BrightMagenta => ansi[13],
+        NamedColor::BrightCyan => ansi[14],
+        NamedColor::BrightWhite => ansi[15],
         // Dim variants: base color darkened.
-        NamedColor::DimBlack => dim(PALETTE_16[0]),
-        NamedColor::DimRed => dim(PALETTE_16[1]),
-        NamedColor::DimGreen => dim(PALETTE_16[2]),
-        NamedColor::DimYellow => dim(PALETTE_16[3]),
-        NamedColor::DimBlue => dim(PALETTE_16[4]),
-        NamedColor::DimMagenta => dim(PALETTE_16[5]),
-        NamedColor::DimCyan => dim(PALETTE_16[6]),
-        NamedColor::DimWhite => dim(PALETTE_16[7]),
+        NamedColor::DimBlack => dim(ansi[0]),
+        NamedColor::DimRed => dim(ansi[1]),
+        NamedColor::DimGreen => dim(ansi[2]),
+        NamedColor::DimYellow => dim(ansi[3]),
+        NamedColor::DimBlue => dim(ansi[4]),
+        NamedColor::DimMagenta => dim(ansi[5]),
+        NamedColor::DimCyan => dim(ansi[6]),
+        NamedColor::DimWhite => dim(ansi[7]),
         // Bright foreground / dim foreground: fall back to the plain ones.
-        NamedColor::BrightForeground => DEFAULT_FG,
-        NamedColor::DimForeground => dim(DEFAULT_FG),
+        NamedColor::BrightForeground => palette.fg,
+        NamedColor::DimForeground => dim(palette.fg),
     }
 }
 
-/// xterm 256-color palette entry.
-fn indexed_color(idx: u8) -> [u8; 3] {
+/// xterm 256-color palette entry; 0-15 come from the theme, the cube
+/// (16-231) and grayscale ramp (232-255) are theme-independent.
+fn indexed_color(palette: &TermPalette, idx: u8) -> [u8; 3] {
     match idx {
-        0..=15 => PALETTE_16[idx as usize],
+        0..=15 => palette.ansi[idx as usize],
         16..=231 => {
             let n = idx - 16;
             let r = (n / 36) % 6;
@@ -518,6 +584,84 @@ mod tests {
                 b"\x1b[0n".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn set_palette_recolors_visible_cells_and_bumps_version() {
+        use crate::term::theme::{palette_for, theme_by_id};
+        let mut term = TermState::new(20, 5);
+        term.feed(b"\x1b[31mR\x1b[0m plain");
+        let before = term.visible_cells();
+        assert_eq!(before[0].fg, iced::Color::from_rgb8(0xcd, 0x00, 0x00));
+        assert_eq!(before[2].bg, iced::Color::from_rgb8(0x1e, 0x1e, 0x1e));
+        let v = term.version();
+        // 换 Solarized Light：红、默认前景、背景全跟主题走。
+        term.set_palette(palette_for("solarized-light", false));
+        assert_eq!(term.version(), v + 1);
+        let light = theme_by_id("solarized-light").unwrap().palette;
+        let after = term.visible_cells();
+        assert_eq!(after[0].fg, rgb_to_iced(light.ansi[1]));
+        assert_eq!(after[2].fg, rgb_to_iced(light.fg));
+        assert_eq!(after[2].bg, rgb_to_iced(light.bg));
+        // 同一套再设一次不 bump（画布不用白重画）。
+        term.set_palette(light);
+        assert_eq!(term.version(), v + 1);
+    }
+
+    #[test]
+    fn indexed_0_15_follow_palette_cube_stays_standard() {
+        use crate::term::theme::palette_for;
+        let mut term = TermState::new(20, 5);
+        // 38;5;1 = 索引红（走主题），38;5;196 = 色立方红（标准 xterm）。
+        term.feed(b"\x1b[38;5;1mA\x1b[38;5;196mB\x1b[0m");
+        term.set_palette(palette_for("tokyo-night", true));
+        let cells = term.visible_cells();
+        assert_eq!(cells[0].fg, iced::Color::from_rgb8(0xf7, 0x76, 0x8e));
+        assert_eq!(cells[1].fg, iced::Color::from_rgb8(255, 0, 0));
+    }
+
+    #[test]
+    fn osc_override_still_wins_over_palette() {
+        use crate::term::theme::palette_for;
+        let mut term = TermState::new(20, 5);
+        // OSC 4 把索引 1 改成纯绿，OSC 10 把默认前景改成纯蓝。
+        term.feed(b"\x1b]4;1;rgb:00/ff/00\x07\x1b]10;rgb:00/00/ff\x07\x1b[31mR\x1b[0mP");
+        term.set_palette(palette_for("solarized-dark", true));
+        let cells = term.visible_cells();
+        assert_eq!(cells[0].fg, iced::Color::from_rgb8(0, 255, 0), "OSC 4 覆盖优先于主题");
+        assert_eq!(cells[1].fg, iced::Color::from_rgb8(0, 0, 255), "OSC 10 覆盖优先于主题");
+    }
+
+    #[test]
+    fn keyword_rules_recolor_fg_only() {
+        let mut term = TermState::new(30, 5);
+        term.feed("build ERROR and 失败 done\r\nnext ERROR".as_bytes());
+        let v = term.version();
+        term.set_keyword_rules(vec![
+            KeywordRule { keyword: "ERROR".into(), color: "#FF8800".into(), enabled: true },
+            KeywordRule { keyword: "失败".into(), color: "#FF0000".into(), enabled: true },
+            KeywordRule { keyword: "done".into(), color: "#00FF00".into(), enabled: false },
+        ]);
+        assert_eq!(term.version(), v + 1);
+        let cells = term.visible_cells();
+        let at = |row: usize, col: usize| cells[row * 30 + col];
+        // "build ERROR..."：E 在第 6 列，整词橙、背景不动。
+        assert_eq!(at(0, 6).fg, iced::Color::from_rgb8(0xff, 0x88, 0x00));
+        assert_eq!(at(0, 10).fg, iced::Color::from_rgb8(0xff, 0x88, 0x00));
+        assert_eq!(at(0, 6).bg, iced::Color::from_rgb8(0x1e, 0x1e, 0x1e));
+        assert_eq!(at(0, 0).fg, rgb_to_iced(HAPCD_DARK.fg), "没命中的格子不变");
+        // CJK 宽字：失败占 4 列（2 字 + 2 spacer），两字都红。
+        // "build ERROR and " 共 16 列，失在 16、败在 18。
+        assert_eq!(at(0, 16).ch, '失');
+        assert_eq!(at(0, 16).fg, iced::Color::from_rgb8(0xff, 0, 0));
+        assert_eq!(at(0, 18).ch, '败');
+        assert_eq!(at(0, 18).fg, iced::Color::from_rgb8(0xff, 0, 0));
+        // 未启用规则不生效；第二行同样命中。
+        assert_eq!(at(0, 21).fg, rgb_to_iced(HAPCD_DARK.fg));
+        assert_eq!(at(1, 5).fg, iced::Color::from_rgb8(0xff, 0x88, 0x00));
+        // 清空规则恢复原色。
+        term.set_keyword_rules(Vec::new());
+        assert_eq!(term.visible_cells()[6].fg, rgb_to_iced(HAPCD_DARK.fg));
     }
 
     #[test]

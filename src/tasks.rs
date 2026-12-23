@@ -13,7 +13,6 @@ use crate::limiter::{make_limiter, parse_limit, RateLimiter};
 use crate::progress::fmt_speed;
 use crate::queue::filename_from_url;
 use crate::stream;
-use crate::update;
 use crate::yt;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -133,6 +132,27 @@ struct ServeTaskJson {
 
 
 /// 界面无关的任务仓储：任务列表（后台线程和界面共用）、日志、设置、限速桶。
+/// 可执行文件是否在 macOS .app 包里（…/X.app/Contents/MacOS/…），
+/// 是则返回包所在目录。0.10.1 在线更新模块删除后从 update.rs 迁来，
+/// 只剩「.app 启动时默认下载目录」一处用。
+fn app_bundle_root(exe: &std::path::Path) -> Option<PathBuf> {
+    let comps: Vec<std::path::Component> = exe.components().collect();
+    for (i, c) in comps.iter().enumerate() {
+        let name = c.as_os_str().to_string_lossy();
+        if name.ends_with(".app")
+            && comps.get(i + 1).map(|x| x.as_os_str()) == Some(std::ffi::OsStr::new("Contents"))
+            && comps.get(i + 2).map(|x| x.as_os_str()) == Some(std::ffi::OsStr::new("MacOS"))
+        {
+            let mut root = PathBuf::new();
+            for c in &comps[..i] {
+                root.push(c.as_os_str());
+            }
+            return Some(root);
+        }
+    }
+    None
+}
+
 pub struct TaskStore {
     pub tasks: Arc<Mutex<Vec<GuiTask>>>,
     pub log: Arc<Mutex<Vec<String>>>,
@@ -242,7 +262,7 @@ impl TaskStore {
         // 不然第一次下载会因为写 / 失败；命令行/源码启动保持原来的行为（空 = 当前目录）
         if auth.out_dir.trim().is_empty()
             && std::env::current_exe()
-                .map(|e| update::app_bundle_root(&e).is_some())
+                .map(|e| app_bundle_root(&e).is_some())
                 .unwrap_or(false)
         {
             if let Ok(home) = std::env::var("HOME") {
@@ -583,24 +603,6 @@ impl TaskStore {
         for id in ids {
             self.spawn_download(id, false);
         }
-    }
-
-    /// 0.9.2 拖动排序：按给定 id 顺序重排任务 Vec（Vec 顺序就是
-    /// pump_queued 取任务的队列顺序），并立刻落盘（清指纹绕过 2 秒
-    /// 节流）。不在 order 里的任务保持相对顺序排在后面；正在下载的
-    /// 任务不受影响（下载线程按 id 找任务，不看位置）。
-    pub fn reorder_tasks(&mut self, order: &[usize]) {
-        {
-            let mut tasks = self.tasks.lock().unwrap();
-            tasks.sort_by_key(|t| {
-                order
-                    .iter()
-                    .position(|&id| id == t.id)
-                    .unwrap_or(usize::MAX)
-            });
-        }
-        self.tasks_fingerprint.clear();
-        self.maybe_save_gui_tasks();
     }
 
     /// 失败任务自动重试：超过 10 秒才重试（不然重试又失败又重试，会一直转）。

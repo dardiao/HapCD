@@ -453,18 +453,85 @@ async fn run(
         }
     };
     // Split the channel so reading, writing and resizing can proceed
-    // concurrently: the reader owns the read half, the pump the write half.
+    // concurrently: the reader owns the read half, a writer task owns
+    // the write half (0.9.5). The writer is separate so a large paste
+    // blocked in `data_bytes` (channel window full) never stops the
+    // pump from reading output — the old single-task pump awaited the
+    // whole paste inline, and echo filling the window while input was
+    // blocked is the classic mutual-wait. Input is split into 4KiB
+    // chunks and control (resize/close) is checked between chunks, so
+    // neither waits behind a whole paste. Cancelling a `data_bytes`
+    // future in a select could re-send a prefix, which is why the
+    // writer awaits each chunk to completion instead.
     let (mut read_half, write_half) = channel.split();
     if let Some((cols, rows)) = pending_resize {
         let _ = write_half.window_change(cols, rows, 0, 0).await;
     }
+    let (writer_input_tx, mut writer_input_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (writer_control_tx, mut writer_control_rx) =
+        tokio::sync::mpsc::unbounded_channel::<SessionControl>();
+    let writer = tokio::spawn(async move {
+        let mut pending: std::collections::VecDeque<Vec<u8>> =
+            std::collections::VecDeque::new();
+        loop {
+            // Control first between chunks: a close/resize queued during
+            // a paste takes effect at the next chunk boundary.
+            match writer_control_rx.try_recv() {
+                Ok(SessionControl::Resize { cols, rows }) => {
+                    let _ = write_half.window_change(cols, rows, 0, 0).await;
+                    continue;
+                }
+                Ok(SessionControl::Close) => {
+                    let _ = write_half.close().await;
+                    return;
+                }
+                Err(_) => {}
+            }
+            if let Some(chunk) = pending.pop_front() {
+                let _ = write_half.data_bytes(chunk).await;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                ctrl = writer_control_rx.recv() => match ctrl {
+                    Some(SessionControl::Resize { cols, rows }) => {
+                        let _ = write_half.window_change(cols, rows, 0, 0).await;
+                    }
+                    Some(SessionControl::Close) | None => {
+                        let _ = write_half.close().await;
+                        return;
+                    }
+                },
+                bytes = writer_input_rx.recv() => match bytes {
+                    Some(bytes) => pending.extend(split_input_chunks(bytes)),
+                    None => return,
+                },
+            }
+        }
+    });
 
     // Pump bytes until the shell ends or the GUI closes the session.
-    // `read` returning 0 is the channel's EOF/close.
+    // `read` returning 0 is the channel's EOF/close. Biased select:
+    // input and control are forwarded before output is read, so typing
+    // is never queued behind a flood of echo.
     let mut reader = read_half.make_reader();
     let mut buf = [0u8; 8192];
     loop {
         tokio::select! {
+            biased;
+            Some(bytes) = input_rx.recv() => {
+                if writer_input_tx.send(bytes).is_err() {
+                    break;
+                }
+            }
+            Some(ctrl) = control_rx.recv() => {
+                let closing = matches!(ctrl, SessionControl::Close);
+                let _ = writer_control_tx.send(ctrl);
+                if closing {
+                    break;
+                }
+            }
             result = reader.read(&mut buf) => match result {
                 Ok(0) => break,
                 Ok(n) => {
@@ -472,25 +539,28 @@ async fn run(
                 }
                 Err(_) => break,
             },
-            Some(bytes) = input_rx.recv() => {
-                let _ = write_half.data_bytes(bytes).await;
-            }
-            Some(ctrl) = control_rx.recv() => {
-                match ctrl {
-                    SessionControl::Resize { cols, rows } => {
-                        let _ = write_half.window_change(cols, rows, 0, 0).await;
-                    }
-                    SessionControl::Close => {
-                        let _ = write_half.close().await;
-                        break;
-                    }
-                }
-            }
             else => break,
         }
     }
+    // Closing the writer channels lets the writer finish/close; bound
+    // the wait so a writer stuck on a full window cannot hang teardown
+    // (the disconnect below ends the session regardless).
+    drop(writer_input_tx);
+    drop(writer_control_tx);
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
     let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
     hang_up_shared(&shared, "session ended").await;
+}
+
+/// Split one input payload into 4KiB chunks for the SSH writer task
+/// (0.9.5): a paste is sent chunk by chunk with control checks in
+/// between, instead of one `data_bytes` await for the whole payload.
+fn split_input_chunks(bytes: Vec<u8>) -> Vec<Vec<u8>> {
+    const CHUNK: usize = 4096;
+    if bytes.len() <= CHUNK {
+        return vec![bytes];
+    }
+    bytes.chunks(CHUNK).map(|c| c.to_vec()).collect()
 }
 
 /// End a shared connection the way OpenSSH does: ping first (so what was
@@ -656,5 +726,17 @@ mod tests {
             }
             other => panic!("expected TermEvent::Error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn input_chunks_split_at_4kib() {
+        assert_eq!(split_input_chunks(b"abc".to_vec()), vec![b"abc".to_vec()]);
+        let big = vec![b'x'; 4096 * 2 + 17];
+        let chunks = split_input_chunks(big);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 4096);
+        assert_eq!(chunks[1].len(), 4096);
+        assert_eq!(chunks[2].len(), 17);
+        assert!(chunks.concat().iter().all(|&b| b == b'x'));
     }
 }
