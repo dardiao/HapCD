@@ -113,6 +113,10 @@ pub enum Icon {
     Check,
     /// 展开：下箭头（HapDNS ChevronDownIcon）。
     ChevronDown,
+    /// 折叠：右箭头（ChevronDown 旋转 90°，设置分组折叠态）。
+    ChevronRight,
+    /// 升序：上箭头（ChevronDown 旋转 180°，排序表头）。
+    ChevronUp,
     /// 上传：上箭头入盘弧（ArrowUpIcon + 光盘弧，与 Download 对称）。
     Upload,
     /// 链接（HapDNS LinkIcon）。
@@ -125,6 +129,11 @@ pub enum Icon {
     Pencil,
     /// 传输：双向箭头（HapDNS TransferIcon）。
     Transfer,
+    /// 笔记（0.11.0）：笔记本轮廓 + 装订线 + 两行字，盘心点作
+    /// 装订孔（光盘细线系母题）。
+    Note,
+    /// 大纲（0.11.0）：右侧面板轮廓 + 面板内标题行。
+    Outline,
 }
 
 impl Icon {
@@ -132,7 +141,7 @@ impl Icon {
     /// 只在测试里用：正常构建会报 dead_code，只给这个函数单独 allow，
     /// 不把整个模块 allow 回去。
     #[allow(dead_code)]
-    pub fn all() -> [Icon; 27] {
+    pub fn all() -> [Icon; 31] {
         [
             Icon::Download,
             Icon::Telegram,
@@ -155,12 +164,16 @@ impl Icon {
             Icon::Refresh,
             Icon::Check,
             Icon::ChevronDown,
+            Icon::ChevronRight,
+            Icon::ChevronUp,
             Icon::Upload,
             Icon::Link,
             Icon::Alert,
             Icon::Key,
             Icon::Pencil,
             Icon::Transfer,
+            Icon::Note,
+            Icon::Outline,
         ]
     }
 }
@@ -441,6 +454,8 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
             Segment::Polyline{points:vec![p(5.4,21.2),p(5.4,17.6),p(9.0,17.6)],closed:false}],
         Icon::Check => vec![Segment::Polyline{points:vec![p(5.0,12.5),p(9.5,17.0),p(19.0,7.5)],closed:false}],
         Icon::ChevronDown => vec![Segment::Polyline{points:vec![p(6.5,9.5),p(12.0,15.0),p(17.5,9.5)],closed:false}],
+        Icon::ChevronRight => vec![Segment::Polyline{points:vec![p(9.5,6.5),p(15.0,12.0),p(9.5,17.5)],closed:false}],
+        Icon::ChevronUp => vec![Segment::Polyline{points:vec![p(6.5,14.5),p(12.0,9.0),p(17.5,14.5)],closed:false}],
         Icon::Upload => vec![
             Segment::Line(p(12.0,15.0),p(12.0,4.0)),
             Segment::Polyline{points:vec![p(6.5,9.5),p(12.0,4.0),p(17.5,9.5)],closed:false},
@@ -464,6 +479,29 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
         Icon::Transfer => vec![
             Segment::Polyline{points:vec![p(3.5,8.8),p(17.7,8.8),p(14.1,5.2)],closed:false},
             Segment::Polyline{points:vec![p(20.5,15.2),p(6.3,15.2),p(9.9,18.8)],closed:false}],
+        Icon::Note => vec![
+            // 新画：笔记本（圆角矩形 + 左装订线 + 两行字）。
+            Segment::RoundedRect {
+                top_left: p(5.5, 3.5),
+                size: Size::new(13.0, 17.0),
+                radius: 2.0,
+            },
+            Segment::Line(p(9.0, 3.5), p(9.0, 20.5)),
+            Segment::Line(p(12.0, 8.5), p(16.0, 8.5)),
+            Segment::Line(p(12.0, 12.5), p(16.0, 12.5)),
+        ],
+        Icon::Outline => vec![
+            // 新画：外框 + 右侧面板分隔线 + 面板内三行标题线。
+            Segment::RoundedRect {
+                top_left: p(3.5, 4.5),
+                size: Size::new(17.0, 15.0),
+                radius: 2.0,
+            },
+            Segment::Line(p(14.5, 4.5), p(14.5, 19.5)),
+            Segment::Line(p(16.5, 8.5), p(18.5, 8.5)),
+            Segment::Line(p(16.5, 12.0), p(18.5, 12.0)),
+            Segment::Line(p(16.5, 15.5), p(18.5, 15.5)),
+        ],
     }
 }
 
@@ -475,6 +513,8 @@ pub fn accent_segments(icon: Icon) -> Vec<Segment> {
         Icon::Activity => vec![Segment::Dot { center: p(9.5, 5.5), radius: 1.2 }],
         // 终端下划线（logo 左下 >_ 的下划线）。
         Icon::Terminal => vec![Segment::Line(p(13.5, 17.0), p(19.0, 17.0))],
+        // 笔记装订孔盘心点。
+        Icon::Note => vec![Segment::Dot { center: p(7.25, 12.0), radius: 1.1 }],
         _ => Vec::new(),
     }
 }

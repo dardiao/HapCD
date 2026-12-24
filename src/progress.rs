@@ -7,11 +7,13 @@ use indicatif::{ProgressBar, ProgressStyle};
 use std::sync::Arc;
 use std::time::Instant;
 
+/// 速度/大小统一十进制（KB=1000、MB=1000²），与 Finder 显示一致（0.10.8：
+/// 旧版按 MiB 算却标 MB，614.2"MB" 到 Finder 变 644 MB，用户以为文件不对）。
 pub fn fmt_speed(bps: f64) -> String {
-    if bps >= 1024.0 * 1024.0 {
-        format!("{:.2} MB/s", bps / 1024.0 / 1024.0)
-    } else if bps >= 1024.0 {
-        format!("{:.1} KB/s", bps / 1024.0)
+    if bps >= 1000.0 * 1000.0 {
+        format!("{:.2} MB/s", bps / 1000.0 / 1000.0)
+    } else if bps >= 1000.0 {
+        format!("{:.1} KB/s", bps / 1000.0)
     } else if bps >= 1.0 {
         format!("{:.0} B/s", bps)
     } else {
@@ -20,12 +22,12 @@ pub fn fmt_speed(bps: f64) -> String {
 }
 
 pub fn human_size(n: u64) -> String {
-    if n >= 1024 * 1024 * 1024 {
-        format!("{:.2} GB", n as f64 / 1024.0 / 1024.0 / 1024.0)
-    } else if n >= 1024 * 1024 {
-        format!("{:.1} MB", n as f64 / 1024.0 / 1024.0)
-    } else if n >= 1024 {
-        format!("{:.1} KB", n as f64 / 1024.0)
+    if n >= 1000 * 1000 * 1000 {
+        format!("{:.2} GB", n as f64 / 1000.0 / 1000.0 / 1000.0)
+    } else if n >= 1000 * 1000 {
+        format!("{:.1} MB", n as f64 / 1000.0 / 1000.0)
+    } else if n >= 1000 {
+        format!("{:.1} KB", n as f64 / 1000.0)
     } else {
         format!("{} B", n)
     }
@@ -109,4 +111,18 @@ pub fn new_stream_bar() -> (ProgressBar, Arc<dyn Fn(u64, u64) + Send + Sync>) {
         }
     });
     (pb, cb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decimal_units_match_finder() {
+        // 614.2 MiB = 644,000,000 B 量级：Finder 显示 644 MB，界面必须同数
+        assert_eq!(human_size(644_000_000), "644.0 MB");
+        assert_eq!(human_size(910_000_000), "910.0 MB");
+        assert_eq!(human_size(1_500), "1.5 KB");
+        assert_eq!(human_size(2_500_000_000), "2.50 GB");
+        assert_eq!(fmt_speed(1_500_000.0), "1.50 MB/s");
+    }
 }

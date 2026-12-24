@@ -175,11 +175,23 @@ impl TermSessions {
     /// `next_local` counter, and becomes the active session.
     /// Spawn failures (no PTY, no shell) are returned as `io::Error` —
     /// nothing is registered then.
+    #[cfg(test)]
     pub fn spawn_local(&mut self, cols: u32, rows: u32) -> std::io::Result<u64> {
-        let handle = LocalSession::spawn(cols, rows)?;
+        self.spawn_local_with(cols, rows, None, None)
+    }
+
+    /// Spawn local with chosen shell command + tab name (0.12.0).
+    pub fn spawn_local_with(
+        &mut self,
+        cols: u32,
+        rows: u32,
+        command: Option<&str>,
+        name: Option<String>,
+    ) -> std::io::Result<u64> {
+        let handle = LocalSession::spawn_with(cols, rows, command)?;
         let id = self.next_id;
         self.next_id += 1;
-        let name = format!("本地终端 {}", self.next_local);
+        let name = name.unwrap_or_else(|| format!("本地终端 {}", self.next_local));
         self.next_local += 1;
         self.sessions.push(TermSession {
             id,
@@ -289,8 +301,10 @@ impl TermSessions {
         self.sessions.iter_mut().find(|s| s.id == id)
     }
 
-    /// The active session's VT grid, if any — the shortcut the renderer
-    /// and the event drain use.
+    /// The active session's VT grid, if any (test shortcut; the GUI
+    /// goes through `active()` since 0.10.6 wheel handling moved into
+    /// the canvas).
+    #[cfg(test)]
     pub fn active_term(&mut self) -> Option<&mut TermState> {
         self.active().map(|s| &mut s.term)
     }

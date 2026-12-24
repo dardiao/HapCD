@@ -250,6 +250,153 @@ pub struct AppSettings {
     /// 下半部，分隔条拖动调高，默认 280；读的时候按窗口高钳制）。
     #[serde(default = "default_sftp_panel_height")]
     pub sftp_panel_height: f32,
+    /// 笔记自动保存（0.11.0）：开 = 停笔约一秒自动落盘；
+    /// 关 = 手动点保存 / ⌘S。默认开（与 Navop 同口径）。
+    #[serde(default = "default_true")]
+    pub notes_autosave: bool,
+    /// 笔记大纲面板是否展开（0.11.0）。默认收起。
+    #[serde(default)]
+    pub notes_outline_open: bool,
+    /// 笔记目录：空 = ~/.hapcd/notes（设置 · 笔记里改）。
+    #[serde(default)]
+    pub notes_dir: String,
+    /// 笔记默认视图："preview"（所见即所得）/ "source"（Markdown 源码）。
+    #[serde(default = "default_notes_view")]
+    pub notes_default_view: String,
+    /// Markdown 代码字体（预览代码 + 源码编辑器）。
+    #[serde(default = "default_notes_code_font")]
+    pub notes_code_font: String,
+    // ---- SFTP 文件传输 / 远程文件编辑器（0.11.2，学 Navop 两菜单）----
+    /// 服务器间直接传输：开 = 允许把远程选中项复制到另一路已连接
+    /// SSH 会话（经本机中转，目标已存在则中止不覆盖）；关 = 禁用。
+    #[serde(default = "default_true")]
+    pub sftp_direct_transfer: bool,
+    /// 文件夹冲突提问默认推荐「合并」。
+    #[serde(default = "default_true")]
+    pub sftp_folder_merge: bool,
+    /// 文件冲突提问默认推荐「覆盖」。
+    #[serde(default = "default_true")]
+    pub sftp_file_overwrite: bool,
+    /// SFTP 本地栏默认文件夹：空 = 家目录；不存在时回退家目录。
+    #[serde(default)]
+    pub sftp_default_local_dir: String,
+    /// 远程文件默认打开方式："builtin" / "external"。
+    #[serde(default = "default_sftp_editor_open")]
+    pub sftp_editor_open_mode: String,
+    /// 内置编辑器显示："embedded"（嵌入终端全屏）/ "floating"（浮层）。
+    #[serde(default = "default_sftp_editor_display")]
+    pub sftp_editor_display: String,
+    /// 默认外部编辑器名：空 = 无偏好（系统默认打开）。
+    #[serde(default)]
+    pub sftp_external_editor: String,
+    /// 外部编辑器保存后自动上传回远程。
+    #[serde(default = "default_true")]
+    pub sftp_external_auto_upload: bool,
+    /// 上传前检查远程文件在打开后是否被改过，改过先提问。
+    #[serde(default = "default_true")]
+    pub sftp_editor_check_remote: bool,
+    /// 最大可编辑文件大小 MiB（1–1024，默认 10）。
+    #[serde(default = "default_sftp_editor_max_mib")]
+    pub sftp_editor_max_mib: u32,
+    // ---- 终端设置全菜单（0.12.0，学 Navop 终端组）----
+    /// 终端主题选择："follow"（跟随应用明暗，用 light/dark 两栏）或主题 id。
+    #[serde(default = "default_term_theme_mode")]
+    pub term_theme_mode: String,
+    /// 终端行高倍率 1.0–2.5，默认 1.4。
+    #[serde(default = "default_term_line_height")]
+    pub term_line_height: f32,
+    #[serde(default)]
+    pub term_cursor_blink: bool,
+    #[serde(default = "default_true")]
+    pub term_same_text_highlight: bool,
+    #[serde(default)]
+    pub term_line_numbers: bool,
+    #[serde(default)]
+    pub term_timestamps: bool,
+    /// 回滚行数 1000–1,000,000，默认 10000。
+    #[serde(default = "default_term_scrollback")]
+    pub term_scrollback: usize,
+    #[serde(default = "default_true")]
+    pub term_auto_log: bool,
+    #[serde(default = "default_true")]
+    pub term_auto_copy: bool,
+    #[serde(default = "default_true")]
+    pub term_middle_paste: bool,
+    #[serde(default)]
+    pub term_right_paste: bool,
+    #[serde(default = "default_true")]
+    pub term_paste_image_upload: bool,
+    #[serde(default = "default_true")]
+    pub term_path_sync: bool,
+    #[serde(default = "default_true")]
+    pub term_cmd_autocomplete: bool,
+    #[serde(default = "default_true")]
+    pub term_suggestion_popup: bool,
+    #[serde(default = "default_suggestion_opacity")]
+    pub term_suggestion_opacity: f32,
+    /// 默认终端编码（新建 SSH 用）。
+    #[serde(default = "default_term_encoding")]
+    pub term_encoding: String,
+    #[serde(default)]
+    pub term_record_typed_history: bool,
+    #[serde(default = "default_true")]
+    pub term_multiline_paste_confirm: bool,
+    #[serde(default = "default_true")]
+    pub term_dangerous_confirm: bool,
+    #[serde(default = "default_true")]
+    pub term_wheel_arrows: bool,
+    /// 系统通知时机："unfocused" / "always" / "never"。
+    #[serde(default = "default_notify_timing")]
+    pub term_notify_timing: String,
+    #[serde(default = "default_true")]
+    pub term_notify_sound: bool,
+    /// 默认本地终端：空 = 系统默认；否则 shell 路径/命令。
+    #[serde(default)]
+    pub term_default_shell: String,
+    /// 自定义终端列表（名称 + 命令）。
+    #[serde(default)]
+    pub term_custom_shells: Vec<CustomShell>,
+    // ---- 终端文件面板（0.14.0，学 ShellRS 右侧文件栏）----
+    /// 右侧文件面板是否展开（本地/SSH 会话都可用）。
+    #[serde(default)]
+    pub files_panel_open: bool,
+    /// 文件面板宽度 px（220–520，默认 300，拖动调宽）。
+    #[serde(default = "default_files_panel_width")]
+    pub files_panel_width: f32,
+    /// 目录跟随：面板目录跟随终端 cwd（OSC 7）。默认开。
+    #[serde(default = "default_true")]
+    pub files_follow_cwd: bool,
+}
+
+fn default_files_panel_width() -> f32 {
+    300.0
+}
+
+/// 自定义终端（0.12.0 本地终端设置）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct CustomShell {
+    pub name: String,
+    pub command: String,
+}
+
+
+fn default_term_theme_mode() -> String { "follow".to_string() }
+fn default_term_line_height() -> f32 { 1.4 }
+fn default_term_scrollback() -> usize { 10_000 }
+fn default_suggestion_opacity() -> f32 { 0.96 }
+fn default_term_encoding() -> String { "UTF-8".to_string() }
+fn default_notify_timing() -> String { "unfocused".to_string() }
+
+fn default_sftp_editor_open() -> String { "builtin".to_string() }
+fn default_sftp_editor_display() -> String { "embedded".to_string() }
+fn default_sftp_editor_max_mib() -> u32 { 10 }
+
+fn default_notes_view() -> String {
+    "preview".to_string()
+}
+
+fn default_notes_code_font() -> String {
+    "Menlo".to_string()
 }
 
 fn default_sftp_panel_height() -> f32 {
@@ -273,7 +420,7 @@ fn default_term_theme_dark() -> String {
 }
 
 fn default_term_font_size() -> f32 {
-    13.0
+    15.0
 }
 
 fn default_sidebar_width() -> f32 {
@@ -413,6 +560,49 @@ impl Default for AppSettings {
             keyword_rules: Vec::new(),
             sftp_show_hidden: true,
             sftp_panel_height: default_sftp_panel_height(),
+            notes_autosave: true,
+            notes_outline_open: false,
+            notes_dir: String::new(),
+            notes_default_view: default_notes_view(),
+            notes_code_font: default_notes_code_font(),
+            sftp_direct_transfer: true,
+            sftp_folder_merge: true,
+            sftp_file_overwrite: true,
+            sftp_default_local_dir: String::new(),
+            sftp_editor_open_mode: default_sftp_editor_open(),
+            sftp_editor_display: default_sftp_editor_display(),
+            sftp_external_editor: String::new(),
+            sftp_external_auto_upload: true,
+            sftp_editor_check_remote: true,
+            sftp_editor_max_mib: default_sftp_editor_max_mib(),
+            term_theme_mode: default_term_theme_mode(),
+            term_line_height: default_term_line_height(),
+            term_cursor_blink: false,
+            term_same_text_highlight: true,
+            term_line_numbers: false,
+            term_timestamps: false,
+            term_scrollback: default_term_scrollback(),
+            term_auto_log: true,
+            term_auto_copy: true,
+            term_middle_paste: true,
+            term_right_paste: false,
+            term_paste_image_upload: true,
+            term_path_sync: true,
+            term_cmd_autocomplete: true,
+            term_suggestion_popup: true,
+            term_suggestion_opacity: default_suggestion_opacity(),
+            term_encoding: default_term_encoding(),
+            term_record_typed_history: false,
+            term_multiline_paste_confirm: true,
+            term_dangerous_confirm: true,
+            term_wheel_arrows: true,
+            term_notify_timing: default_notify_timing(),
+            term_notify_sound: true,
+            term_default_shell: String::new(),
+            term_custom_shells: Vec::new(),
+            files_panel_open: false,
+            files_panel_width: default_files_panel_width(),
+            files_follow_cwd: true,
         }
     }
 }
@@ -1086,15 +1276,53 @@ mod tests {
         assert_eq!(s.term_theme_light, "hapcd-light");
         assert_eq!(s.term_theme_dark, "hapcd-dark");
         assert_eq!(s.term_font_family, "");
-        assert_eq!(s.term_font_size, 13.0);
+        assert_eq!(s.term_font_size, 15.0); // 0.12.0 默认字号 15
+        // 0.12.0 终端设置新字段：老文件缺失时取 Navop 同款默认。
+        assert_eq!(s.term_theme_mode, "follow");
+        assert_eq!(s.term_line_height, 1.4);
+        assert!(!s.term_cursor_blink);
+        assert!(s.term_same_text_highlight);
+        assert!(!s.term_line_numbers);
+        assert!(!s.term_timestamps);
+        assert_eq!(s.term_scrollback, 10_000);
+        assert!(s.term_auto_log);
+        assert!(s.term_auto_copy);
+        assert!(s.term_middle_paste);
+        assert!(!s.term_right_paste);
+        assert!(s.term_paste_image_upload);
+        assert!(s.term_path_sync);
+        assert!(s.term_cmd_autocomplete);
+        assert!(s.term_suggestion_popup);
+        assert_eq!(s.term_suggestion_opacity, 0.96);
+        assert_eq!(s.term_encoding, "UTF-8");
+        assert!(!s.term_record_typed_history);
+        assert!(s.term_multiline_paste_confirm);
+        assert!(s.term_dangerous_confirm);
+        assert!(s.term_wheel_arrows);
+        assert_eq!(s.term_notify_timing, "unfocused");
+        assert!(s.term_custom_shells.is_empty());
         assert_eq!(s.term_bg_light, "");
         assert_eq!(s.term_bg_dark, "");
         assert!(s.keyword_highlight_enabled);
         assert!(s.keyword_rules.is_empty());
         assert!(s.sftp_show_hidden, "默认显示隐藏文件 = 升级前行为");
+        // 0.11.0 笔记字段：老文件没有 → 全落默认值。
+        assert!(s.notes_autosave);
+        assert!(!s.notes_outline_open);
+        assert_eq!(s.notes_dir, "");
+        assert_eq!(s.notes_default_view, "preview");
+        assert_eq!(s.notes_code_font, "Menlo");
+        // 0.11.2 SFTP 字段：老文件没有 → 全落默认值。
+        assert!(s.sftp_direct_transfer && s.sftp_folder_merge && s.sftp_file_overwrite);
+        assert_eq!(s.sftp_default_local_dir, "");
+        assert_eq!(s.sftp_editor_open_mode, "builtin");
+        assert_eq!(s.sftp_editor_display, "embedded");
+        assert_eq!(s.sftp_external_editor, "");
+        assert!(s.sftp_external_auto_upload && s.sftp_editor_check_remote);
+        assert_eq!(s.sftp_editor_max_mib, 10);
         // 空对象（什么字段都没有）也要能读。
         let empty: AppSettings = serde_json::from_str("{}").unwrap();
-        assert_eq!(empty.term_font_size, 13.0);
+        assert_eq!(empty.term_font_size, 15.0);
     }
 
     #[test]

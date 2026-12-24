@@ -21,13 +21,22 @@ mod tasks;
 mod hf;
 // 图标模块（0.6.0）：gui.rs 的图标轨 / 终端页按钮都在用 icon()。
 mod icons;
+// 钥匙串（0.13.0）：加密保险库 + expect 自动应答 + SSH 密钥生成，
+// 核心逻辑在 keychain.rs，GUI 接入前先 allow(dead_code)。
+mod keychain;
 mod limiter;
+// 笔记（0.11.0）：本地 Markdown 笔记存储与解析，GUI 在 gui.rs。
+mod notes;
 mod progress;
 mod queue;
+mod remote_edit;
 mod serve;
 mod stream;
 mod telegram;
 mod term;
+mod term_logic;
+// 终端 UX 纯逻辑（0.14.0）：右键菜单状态机/查找/撰写/文件面板/录制。
+mod term_panel;
 mod yt;
 
 use anyhow::{anyhow, Context, Result};

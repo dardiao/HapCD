@@ -73,6 +73,8 @@ pub struct TgVideo {
     pub date: String,
     pub size: u64,
     pub text: String,
+    /// 媒体原始文件名（如 欧阳克.MP4）；保存时用它，不再随机改名（0.10.8）
+    pub file_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +83,8 @@ pub struct TgQueueItem {
     pub group_id: i64,
     pub size: u64,
     pub text: String,
+    /// 媒体原始文件名；out_path 为空时按它定保存名（0.10.8）
+    pub file_name: String,
     pub date: String,
     pub status: String,
     pub downloaded: u64,
@@ -265,7 +269,7 @@ impl Shared {
             .map(|i| {
                 serde_json::json!({
                     "msg_id": i.msg_id, "group_id": i.group_id, "size": i.size,
-                    "text": i.text, "date": i.date, "status": i.status,
+                    "text": i.text, "file_name": i.file_name, "date": i.date, "status": i.status,
                     "downloaded": i.downloaded, "out_path": i.out_path,
                     "paused": i.paused, "finish_time": i.finish_time,
                     "dl_ranges": i.dl_ranges,
@@ -293,6 +297,7 @@ impl Shared {
                 group_id: d["group_id"].as_i64().unwrap_or(0),
                 size: d["size"].as_u64().unwrap_or(0),
                 text: d["text"].as_str().unwrap_or("").to_string(),
+                file_name: d["file_name"].as_str().unwrap_or("").to_string(),
                 date: d["date"].as_str().unwrap_or("").to_string(),
                 status: d["status"].as_str().unwrap_or("等待中").to_string(),
                 downloaded: d["downloaded"].as_u64().unwrap_or(0),
@@ -365,6 +370,7 @@ impl Shared {
                 group_id: d["group_id"].as_i64().unwrap_or(0),
                 size,
                 text: d["text"].as_str().unwrap_or("").to_string(),
+                file_name: String::new(),
                 date: d["date"].as_str().unwrap_or("").to_string(),
                 status,
                 downloaded,
@@ -469,29 +475,170 @@ fn fmt_tg_date(ts: jiff::Timestamp) -> String {
     }
 }
 
-fn make_out_path(config: &TgConfig, msg_id: i64) -> PathBuf {
+fn save_dir_of(config: &TgConfig) -> PathBuf {
     let dir = if config.save_dir.is_empty() {
         crate::yt::home_dir().join("Desktop")
     } else {
         PathBuf::from(&config.save_dir)
     };
     let _ = std::fs::create_dir_all(&dir);
-    let suffix: String = (0..6)
-        .map(|_| {
-            const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-            CHARS[(rand_byte() as usize) % CHARS.len()] as char
-        })
-        .collect();
-    dir.join(format!("tg_video_{msg_id}_{suffix}.mp4"))
+    dir
 }
 
-fn rand_byte() -> u8 {
-    // 不用再拉一个 rand 依赖：拿纳秒时间戳拌一下，6 位随机后缀够用了
-    (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0)
-        % 256) as u8
+/// 未完成文件路径：<最终名>.part。下载中只写它，校验通过才改名成最终名
+/// （0.10.8：旧版直接预分配最终名 .mp4，下到 5% 在 Finder 里也显示全大小，
+/// 看着像下完了、打开却播不了）。
+pub fn part_path(final_path: &std::path::Path) -> PathBuf {
+    let mut os = final_path.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+/// 保存文件名（0.10.8）：优先媒体原始名（清理后、保扩展名），没有就
+/// tg_video_<msg_id>.mp4。确定性命名，同一视频重下不产生随机后缀副本。
+fn desired_file_name(item: &TgQueueItem, media_name: &str) -> String {
+    for cand in [media_name, item.file_name.as_str()] {
+        let cand = cand.trim();
+        if !cand.is_empty() {
+            let clean = crate::tasks::sanitize_filename(cand);
+            if clean != "download.bin" {
+                return if std::path::Path::new(&clean).extension().is_some() {
+                    clean
+                } else {
+                    format!("{clean}.mp4")
+                };
+            }
+        }
+    }
+    format!("tg_video_{}.mp4", item.msg_id)
+}
+
+fn file_len(p: &std::path::Path) -> Option<u64> {
+    std::fs::metadata(p).ok().map(|m| m.len())
+}
+
+/// 旧版随机名 tg_video_<msg_id>_<6位>.mp4（0.10.8 前的保存名）。
+fn is_legacy_random_name(path: &std::path::Path, msg_id: i64) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let prefix = format!("tg_video_{msg_id}_");
+    name.starts_with(&prefix) && name.ends_with(".mp4")
+}
+
+enum DlPlan {
+    /// 保存目录里已有同大小的完整文件：不重复下载，指向它。
+    AlreadyExists(PathBuf),
+    Download { final_path: PathBuf, part: PathBuf },
+}
+
+/// 定最终路径 + .part 路径，并处理旧文件迁移（0.10.8）：
+/// - 已有完整文件（原始名 / tg_video_<id>.mp4 / 旧随机名，大小==total）
+///   → AlreadyExists，不再下第二份；
+/// - 旧随机名未完成文件 / 旧版直接写最终名的未完成文件 → 改名成 .part 续传；
+/// - 原始名被别的同名不同大小文件占着且本任务没进度 → 换 <主名>_<msg_id> 后缀，
+///   绝不覆盖别人的文件。
+fn plan_download(config: &TgConfig, item: &TgQueueItem, media_name: &str, total: u64) -> DlPlan {
+    let dir = save_dir_of(config);
+    let desired = dir.join(desired_file_name(item, media_name));
+    // 1) 已有完整文件？
+    let mut candidates = vec![desired.clone(), dir.join(format!("tg_video_{}.mp4", item.msg_id))];
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if is_legacy_random_name(&p, item.msg_id) {
+                candidates.push(p);
+            }
+        }
+    }
+    if !item.out_path.is_empty() {
+        candidates.push(PathBuf::from(&item.out_path));
+    }
+    for c in &candidates {
+        if file_len(c) == Some(total) {
+            // 队列里记着的未完成任务指向它时，它也可能是预分配的未完成文件；
+            // 只有本任务没进度记录、或它不是 out_path 本身，才算真完整。
+            let is_own_partial = !item.out_path.is_empty()
+                && c == &PathBuf::from(&item.out_path)
+                && (!item.dl_ranges.is_empty() || item.downloaded < total);
+            if !is_own_partial {
+                return DlPlan::AlreadyExists(c.clone());
+            }
+        }
+    }
+    // 2) 最终路径：续传沿用已记的 out_path（旧随机名除外，迁移到原始名）
+    let has_progress = !item.dl_ranges.is_empty() || item.downloaded > 0;
+    let mut final_path = if !item.out_path.is_empty()
+        && !is_legacy_random_name(std::path::Path::new(&item.out_path), item.msg_id)
+    {
+        PathBuf::from(&item.out_path)
+    } else {
+        desired
+    };
+    let mut part = part_path(&final_path);
+    // 3) 旧未完成文件迁移成 .part：旧随机名文件、或旧版写在最终名上的半成品
+    let legacy = if !item.out_path.is_empty() {
+        Some(PathBuf::from(&item.out_path))
+    } else {
+        None
+    };
+    if file_len(&part).is_none() {
+        if let Some(l) = &legacy {
+            if l != &final_path && file_len(l).is_some() {
+                let _ = std::fs::rename(l, &part);
+            }
+        }
+    }
+    if file_len(&part).is_none() && has_progress {
+        if let Some(len) = file_len(&final_path) {
+            if len != total {
+                let _ = std::fs::rename(&final_path, &part);
+            }
+        }
+    }
+    // 4) 最终名被同名不同大小文件占着、本任务又没进度：换确定性后缀名
+    if !has_progress && file_len(&part).is_none() {
+        if let Some(len) = file_len(&final_path) {
+            if len != total {
+                let stem = final_path
+                    .file_stem()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("video")
+                    .to_string();
+                let ext = final_path
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("mp4")
+                    .to_string();
+                for n in 0..100 {
+                    let name = if n == 0 {
+                        format!("{stem}_{}.{ext}", item.msg_id)
+                    } else {
+                        format!("{stem}_{}_{n}.{ext}", item.msg_id)
+                    };
+                    let cand = dir.join(name);
+                    match file_len(&cand) {
+                        Some(l) if l == total => return DlPlan::AlreadyExists(cand),
+                        None => {
+                            final_path = cand;
+                            part = part_path(&final_path);
+                            break;
+                        }
+                        _ => continue,
+                    }
+                }
+            }
+        }
+    }
+    DlPlan::Download { final_path, part }
+}
+
+/// 完成校验（0.10.8）：每路都到区间末尾且字节账 == total，才算下完。
+/// 只看字节数会被短块/重复计数骗过，预分配文件里的洞就是零填充坏文件。
+fn verify_complete(ranges: &[(i64, i64)], next: &[i64], downloaded: u64, total: u64) -> bool {
+    downloaded == total
+        && next.len() == ranges.len()
+        && ranges.iter().zip(next).all(|(&(_, e), &n)| n >= e)
 }
 
 const CHUNK: i64 = 512 * 1024; // grammers 默认块大小（MAX_CHUNK_SIZE），断点续传按块对齐
@@ -651,6 +798,8 @@ async fn is_authorized(shared: &Arc<Mutex<Shared>>) -> bool {
 /// 返回 Ok(()) = 下完了；Err(Paused) / Err(Cancelled) / Err(msg) = 停下了。
 enum DlOutcome {
     Done,
+    /// 保存目录已有完整文件，未重复下载
+    AlreadyExists,
     Paused,
     Cancelled,
     Failed(String),
@@ -711,34 +860,67 @@ async fn download_one(
     let Some(media) = msg.media() else {
         return DlOutcome::Failed("这条消息没有媒体文件".to_string());
     };
-    let total = match &media {
-        Media::Document(d) => d.size().unwrap_or(item.size as usize) as u64,
+    let (total, media_name) = match &media {
+        Media::Document(d) => (
+            d.size().unwrap_or(item.size as usize) as u64,
+            d.name().unwrap_or("").to_string(),
+        ),
         // 只下视频（Document），其他媒体不会走到这里；真走到了就用队列里记的大小
-        _ => item.size,
+        _ => (item.size, String::new()),
     };
     if total == 0 {
         return DlOutcome::Failed("这个视频大小是 0，下不了".to_string());
     }
-    let out_path = if item.out_path.is_empty() {
-        let cfg = shared.lock().await.config.clone();
-        make_out_path(&cfg, item.msg_id)
-    } else {
-        PathBuf::from(&item.out_path)
+    // 定最终名 + .part（0.10.8）：原始文件名保存、已有完整文件不重下、
+    // 未完成只写 .part。out_path 记最终路径，界面标题/定位都指它。
+    let cfg = shared.lock().await.config.clone();
+    let (out_path, part) = match plan_download(&cfg, item, &media_name, total) {
+        DlPlan::AlreadyExists(existing) => {
+            let mut s = shared.lock().await;
+            if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+                it.out_path = existing.to_string_lossy().to_string();
+                it.downloaded = total;
+                it.total = total;
+                if it.file_name.is_empty() {
+                    it.file_name = media_name.clone();
+                }
+            }
+            return DlOutcome::AlreadyExists;
+        }
+        DlPlan::Download { final_path, part } => (final_path, part),
     };
+    {
+        let mut s = shared.lock().await;
+        if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+            it.out_path = out_path.to_string_lossy().to_string();
+            if it.file_name.is_empty() {
+                it.file_name = media_name.clone();
+            }
+        }
+        s.save_queue();
+    }
+    let part_existed = file_len(&part).is_some();
     // ---- 分块：总块数按 512KB 切，分成 TG_DL_WORKERS 路连续区间 ----
     let total_chunks = ((total + CHUNK as u64 - 1) / CHUNK as u64).max(1) as i64;
     let workers = (TG_DL_WORKERS as i64).min(total_chunks).max(1) as usize;
     let ranges = split_ranges(total_chunks, workers);
     // ---- 每路的下一个块：优先用队列里存的 dl_ranges（断点续传）；
     // 没有就是旧的单线程数据，文件是连续前缀，已下块数 = 文件大小 / 512KB ----
-    let existing = std::fs::metadata(&out_path).map(|m| m.len() as i64).unwrap_or(0);
     let mut next_chunks: Vec<i64> = Vec::with_capacity(workers);
-    if item.dl_ranges.len() == workers {
+    if !part_existed {
+        // .part 不在，dl_ranges 记的进度没有文件支撑：全部重下。
+        // 旧版预分配最终名后文件大小==total，按文件大小推进度会把洞当下完。
+        for &(s, _) in &ranges {
+            next_chunks.push(s);
+        }
+    } else if item.dl_ranges.len() == workers {
         for (w, &(s, e)) in ranges.iter().enumerate() {
             next_chunks.push((item.dl_ranges[w] as i64).clamp(s, e));
         }
     } else {
-        let done_chunks = (existing / CHUNK).max(0);
+        // 旧单线程数据：连续前缀长度以队列记的 downloaded 为准，不看文件大小
+        // （预分配过的半成品文件大小是 total，看它等于宣布下完）。
+        let done_chunks = ((item.downloaded as i64) / CHUNK).max(0);
         for &(s, e) in &ranges {
             next_chunks.push(done_chunks.clamp(s, e));
         }
@@ -748,7 +930,7 @@ async fn download_one(
         let f = match std::fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .open(&out_path)
+            .open(&part)
         {
             Ok(f) => f,
             Err(e) => return DlOutcome::Failed(format!("打不开保存文件：{e}")),
@@ -829,7 +1011,7 @@ async fn download_one(
         let shared_w = Arc::clone(shared);
         let downloaded_w = Arc::clone(&downloaded);
         let next_shared_w = Arc::clone(&next_shared);
-        let out_w = out_path.clone();
+        let out_w = part.clone();
         let msg_id = item.msg_id;
         handles.push(tokio::spawn(async move {
             use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -870,6 +1052,14 @@ async fn download_one(
                 }
                 match iter.next().await {
                     Ok(Some(chunk)) => {
+                        // 块长必须与该块应有字节数一致，短块会留零填充洞（0.10.8）
+                        if chunk.len() as u64 != chunk_len(idx, total) {
+                            return DlOutcome::Failed(format!(
+                                "下载不完整：第 {idx} 块只有 {} 字节（应 {}）",
+                                chunk.len(),
+                                chunk_len(idx, total)
+                            ));
+                        }
                         let offset = idx as u64 * CHUNK as u64;
                         if let Err(e) = file.seek(std::io::SeekFrom::Start(offset)).await {
                             return DlOutcome::Failed(format!("定位文件失败：{e}"));
@@ -905,7 +1095,7 @@ async fn download_one(
     let mut outcome = DlOutcome::Done;
     for h in handles {
         match h.await {
-            Ok(DlOutcome::Done) => {}
+            Ok(DlOutcome::Done) | Ok(DlOutcome::AlreadyExists) => {}
             Ok(DlOutcome::Paused) => {
                 if !matches!(outcome, DlOutcome::Failed(_) | DlOutcome::Cancelled) {
                     outcome = DlOutcome::Paused;
@@ -936,18 +1126,31 @@ async fn download_one(
     let final_dl = downloaded.load(std::sync::atomic::Ordering::Relaxed);
     match &outcome {
         DlOutcome::Done => {
-            if final_dl >= total {
-                DlOutcome::Done
-            } else {
-                DlOutcome::Failed(format!("下载不完整：{final_dl}/{total}"))
+            let final_next = next_shared.lock().await.clone();
+            if !verify_complete(&ranges, &final_next, final_dl, total)
+                || file_len(&part) != Some(total)
+            {
+                return DlOutcome::Failed(format!(
+                    "下载不完整：{final_dl}/{total}，保留 .part 可重试续传"
+                ));
+            }
+            // 校验通过才把 .part 改名成最终名（0.10.8）
+            if let Ok(f) = std::fs::File::open(&part) {
+                let _ = f.sync_all();
+            }
+            if file_len(&out_path) == Some(total) {
+                let _ = std::fs::remove_file(&part);
+                return DlOutcome::AlreadyExists;
+            }
+            match std::fs::rename(&part, &out_path) {
+                Ok(()) => DlOutcome::Done,
+                Err(e) => DlOutcome::Failed(format!("改名保存文件失败：{e}（.part 还在，可重试）")),
             }
         }
-        other => match other {
-            DlOutcome::Paused => DlOutcome::Paused,
-            DlOutcome::Cancelled => DlOutcome::Cancelled,
-            DlOutcome::Failed(e) => DlOutcome::Failed(e.clone()),
-            DlOutcome::Done => DlOutcome::Done,
-        },
+        DlOutcome::Paused => DlOutcome::Paused,
+        DlOutcome::Cancelled => DlOutcome::Cancelled,
+        DlOutcome::Failed(e) => DlOutcome::Failed(e.clone()),
+        DlOutcome::AlreadyExists => DlOutcome::AlreadyExists,
     }
 }
 
@@ -976,6 +1179,15 @@ async fn pump_queue(shared: Arc<Mutex<Shared>>) {
         {
             let mut s = shared.lock().await;
             match outcome {
+                DlOutcome::AlreadyExists => {
+                    if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
+                        it.status = "已完成".to_string();
+                        it.downloaded = it.total.max(it.downloaded);
+                        it.error = "文件已存在，未重复下载".to_string();
+                        it.finish_time =
+                            Some(chrono::Local::now().format("%H:%M").to_string());
+                    }
+                }
                 DlOutcome::Done => {
                     if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
                         it.status = "已完成".to_string();
@@ -1015,7 +1227,10 @@ async fn pump_queue(shared: Arc<Mutex<Shared>>) {
                     if let Some(it) = s.queue.iter_mut().find(|i| i.msg_id == item.msg_id) {
                         it.status = "已取消".to_string();
                         if !it.out_path.is_empty() {
-                            let _ = std::fs::remove_file(&it.out_path);
+                            // 只删未完成的 .part，绝不删已完整的最终文件（0.10.8）
+                            let _ = std::fs::remove_file(part_path(std::path::Path::new(
+                                &it.out_path,
+                            )));
                         }
                         it.downloaded = 0;
                         it.out_path = String::new();
@@ -1344,6 +1559,7 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
                             date: fmt_tg_date(m.date()),
                             size,
                             text: video_display_text(m.text(), &name),
+                            file_name: name,
                         });
                     }
                     Ok(None) => break,
@@ -1457,6 +1673,7 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
                     group_id,
                     size,
                     text: video_display_text(msg.text(), &name),
+                    file_name: name,
                     date: fmt_tg_date(msg.date()),
                     status: "等待中".to_string(),
                     downloaded: 0,
@@ -1478,22 +1695,25 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
         "queue_add" => {
             {
                 let mut s = shared.lock().await;
-                let have: std::collections::HashSet<i64> =
-                    s.queue.iter().map(|i| i.msg_id).collect();
+                // 按 (group_id, msg_id) 去重：同一视频重复加入不产生第二份（0.10.8）
+                let mut have: std::collections::HashSet<(i64, i64)> =
+                    s.queue.iter().map(|i| (i.group_id, i.msg_id)).collect();
                 if let Some(videos) = req["videos"].as_array() {
                     for v in videos {
                         let Some(msg_id) = v["msg_id"].as_i64() else {
                             continue;
                         };
-                        if have.contains(&msg_id) {
+                        let gid = v["group_id"].as_i64().unwrap_or(0);
+                        if !have.insert((gid, msg_id)) {
                             continue;
                         }
                         let size = v["size"].as_u64().unwrap_or(0);
                         s.queue.push(TgQueueItem {
                             msg_id,
-                            group_id: v["group_id"].as_i64().unwrap_or(0),
+                            group_id: gid,
                             size,
                             text: v["text"].as_str().unwrap_or("").to_string(),
+                            file_name: v["file_name"].as_str().unwrap_or("").to_string(),
                             date: v["date"].as_str().unwrap_or("").to_string(),
                             status: "等待中".to_string(),
                             downloaded: 0,
@@ -1708,6 +1928,95 @@ impl Drop for TelegramBridge {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+
+    fn test_item(msg_id: i64) -> TgQueueItem {
+        TgQueueItem {
+            msg_id, group_id: 1, size: 1000, text: String::new(),
+            file_name: String::new(), date: String::new(),
+            status: "等待中".into(), downloaded: 0, total: 1000,
+            speed: 0.0, avg: 0.0, out_path: String::new(),
+            finish_time: None, error: String::new(), paused: false,
+            dl_ranges: Vec::new(),
+        }
+    }
+    fn test_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "hapcd_tgplan_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn cfg_in(dir: &PathBuf) -> TgConfig {
+        TgConfig { save_dir: dir.to_string_lossy().to_string(), ..Default::default() }
+    }
+
+    #[test]
+    fn desired_name_uses_original_no_random() {
+        let it = test_item(14989);
+        assert_eq!(desired_file_name(&it, "欧阳克.MP4"), "欧阳克.MP4");
+        assert_eq!(desired_file_name(&it, ""), "tg_video_14989.mp4");
+        assert_eq!(desired_file_name(&it, "a/b:c.mp4"), "a_b_c.mp4");
+    }
+
+    #[test]
+    fn plan_existing_complete_skips_redownload() {
+        // 用户实况：桌面已有旧随机名完整文件，再下同一条不应产生第二份
+        let dir = test_dir("exists");
+        std::fs::write(dir.join("tg_video_14989_666iii.mp4"), vec![0u8; 1000]).unwrap();
+        let it = test_item(14989);
+        match plan_download(&cfg_in(&dir), &it, "欧阳克.MP4", 1000) {
+            DlPlan::AlreadyExists(p) => {
+                assert!(p.ends_with("tg_video_14989_666iii.mp4"), "{p:?}")
+            }
+            _ => panic!("应识别已有完整文件"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plan_legacy_partial_migrates_to_part() {
+        let dir = test_dir("legacy");
+        let legacy = dir.join("tg_video_14975_mmmyyy.mp4");
+        std::fs::write(&legacy, vec![0u8; 1000]).unwrap(); // 预分配全大小半成品
+        let mut it = test_item(14975);
+        it.out_path = legacy.to_string_lossy().to_string();
+        it.downloaded = 100; // 只下了 100，文件大小是预分配的
+        it.dl_ranges = vec![0, 0, 0, 0];
+        match plan_download(&cfg_in(&dir), &it, "片子.mp4", 1000) {
+            DlPlan::Download { final_path, part } => {
+                assert!(final_path.ends_with("片子.mp4"), "{final_path:?}");
+                assert!(part.ends_with("片子.mp4.part"), "{part:?}");
+                assert!(part.exists() && !legacy.exists(), "旧半成品应迁移成 .part");
+            }
+            _ => panic!("半成品不能当已完成"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn plan_name_collision_never_overwrites() {
+        let dir = test_dir("collision");
+        std::fs::write(dir.join("欧阳克.MP4"), vec![0u8; 500]).unwrap(); // 别人的同名文件
+        let it = test_item(14989);
+        match plan_download(&cfg_in(&dir), &it, "欧阳克.MP4", 1000) {
+            DlPlan::Download { final_path, .. } => {
+                assert!(final_path.ends_with("欧阳克_14989.MP4"), "{final_path:?}")
+            }
+            _ => panic!("同名不同大小不能算已存在"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verify_complete_requires_all_ranges() {
+        let ranges = vec![(0, 10), (10, 20)];
+        assert!(verify_complete(&ranges, &[10, 20], 1000, 1000));
+        assert!(!verify_complete(&ranges, &[10, 19], 1000, 1000), "一路没到尾有洞");
+        assert!(!verify_complete(&ranges, &[10, 20], 999, 1000));
+    }
 
     #[test]
     fn bridge_status_roundtrip() {
@@ -2006,6 +2315,7 @@ mod tests {
                 group_id: 1,
                 size: 5_000_000,
                 text: "已在队列里".into(),
+                file_name: String::new(),
                 date: "".into(),
                 status: "等待中".into(),
                 downloaded: 0,

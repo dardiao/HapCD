@@ -24,23 +24,29 @@ use crate::term::sessions::{
 use crate::term::sftp::{
     LocalEntry, RemoteEntry, SftpEvent, SftpSession, TransferAnswer, TransferChoice,
     TransferDirection, TransferPhase, TransferProgress, TransferQuestion, TransferQuestionKind,
-    TransferSummary, join_remote_path, list_local_dir, remote_parent,
+    FsOp, RemoteStat, TransferSummary, join_remote_path, list_local_dir, remote_parent,
 };
 use crate::term::ssh::{
     SshAuth, SshConnect, SshConnection, SshPrompt, SshRemainder, self as term_ssh,
 };
-use crate::term::state::{FONT_SIZE, TermState, cols_rows_for};
-use crate::term::theme::{keyword_matches, palette_for, parse_hex_color, TERM_THEMES};
-use crate::term::view::{TermCanvasEvent, key_to_bytes, paste_bytes, term_canvas};
+use crate::term::state::TermState;
+use crate::term::theme::{all_themes, keyword_matches, palette_for, parse_hex_color, themes_by_dark};
+use crate::term::view::{
+    MouseButton, MouseKind, TermCanvasEvent, TermCanvasOpts, key_to_bytes, mouse_report_bytes, paste_bytes,
+    term_canvas, wheel_report_bytes,
+};
+use crate::notes::{self, Block as MdBlock, NoteMeta, Span as MdSpan};
+use crate::keychain::{self, Credential, ExpectWatcher, KeyAlgorithm, Vault};
+use crate::remote_edit;
+use crate::term_panel::{self, FindMatch, MenuEvent, MenuState, PanelEntry, PanelSort, Snippet};
 use crate::yt;
 use iced::keyboard;
-use iced::mouse;
 use serde::{Deserialize, Serialize};
-use shellrs_ssh::{ConnectionPromptReply, ConnectionSecret};
+use crate::term::ssh::{ConnectionPromptReply, ConnectionSecret};
 use iced::time::{self, milliseconds};
 use iced::widget::{
     button, center, checkbox, column, container, mouse_area, opaque, pick_list, progress_bar,
-    row, scrollable, space, stack, text, text_editor, text_input, tooltip,
+    rich_text, row, scrollable, space, stack, text, text_editor, text_input, toggler, tooltip,
 };
 use iced::{Element, Fill, Length, Size, Subscription, Task, Theme};
 use std::collections::{HashMap, HashSet};
@@ -98,8 +104,6 @@ fn clamp_sidebar_width(w: f32) -> f32 {
 }
 /// 0.9.0 新 UI：底部状态栏高。
 const STATUS_BAR_H: f32 = 27.0;
-/// 0.9.0 新 UI：底部活动面板展开高。
-const PANEL_H: f32 = 208.0;
 /// 终端页左侧主机边栏的默认宽度（0.9.2 起与工具侧栏统一：同一个
 /// sidebar_width / sidebar_collapsed 状态，见 `effective_sidebar_width`）。
 /// `term_host_sidebar` 的宽度和 `term_area_size` 里算画布尺寸用的
@@ -108,8 +112,9 @@ const PANEL_H: f32 = 208.0;
 /// 窗口级标题栏的固定高度（0.8.0：36px 全宽一行，横跨 dock + 内容区；
 /// 终端页的会话标签栏搬进这里；`term_area_size` 高度公式用它扣顶）。
 const TITLE_BAR_H: f32 = 42.0;
-/// 终端页底部状态行的固定高度（`term_area_size` 高度公式用它）。
-const TERM_STATUS_H: f32 = 18.0;
+/// 撰写窗格高 / 查找条高（0.14.0，渲染与 term_area_size 共用）。
+const COMPOSE_PANE_H: f32 = 132.0;
+const FIND_BAR_H: f32 = 34.0;
 /// 0.10.3 文件传输面板（终端页下半部）分隔条高与面板高上下限：
 /// 拖动调高、持久化到设置 sftp_panel_height；上限还受窗口高钳制
 ///（画布至少留 SFTP_PANEL_CANVAS_MIN_H，见 effective_sftp_panel_h）。
@@ -143,16 +148,8 @@ const TRAFFIC_LIGHT_INSET: f32 = 0.0;
 /// 14，只有登录表单标题写了 16。统一成下面这套数，各页外层容器和
 /// 卡片都用它，免得每页各写一套慢慢走样。功能逻辑一律不动。
 const PAGE_PADDING: f32 = 16.0;
-/// 页面主列间距（下载/Telegram/终端页本来就是 10，扩展页的 12 改过来）。
-const PAGE_SPACING: f32 = 10.0;
 /// 行内间距（四页本来就都是 8，扩展页 serve 行的 12 改过来）。
 const ROW_SPACING: f32 = 8.0;
-/// 卡片内边距（登录表单、扩展页两张卡本来就是 12）。
-const CARD_PADDING: f32 = 12.0;
-/// 页面大标题字号（Telegram/扩展页本来就是 20；f32，text().size() 只认 f32/u32）。
-const PAGE_TITLE_SIZE: f32 = 20.0;
-/// 卡片标题字号（扩展页两张卡本来就是 14，登录表单标题的 16 改过来）。
-const SECTION_TITLE_SIZE: f32 = 14.0;
 
 /// 剪贴板里的文本是不是下载链接：单行 http(s) 地址，且是视频页面或带可下载后缀。
 /// 随便一个网页链接不算（不然复制个 GitHub 链接也会弹创建任务）。照 egui 版。
@@ -223,7 +220,7 @@ fn is_sidebar_toggle_shortcut(
 }
 
 /// 0.9.0 外壳快捷键的物理键判定：物理键优先，物理键没认出来时用逻辑字符兜底
-///（与侧栏 Cmd+B 同一套规矩）。返回命中的 Code（只认 K/J/N/V/T/1-4；
+///（与侧栏 Cmd+B 同一套规矩）。返回命中的 Code（只认 K/N/V/T/S/1-5；
 /// T 是 0.9.7 新建本地终端，画布侧 is_app_shortcut_key 同步放行不双发）。
 fn shell_shortcut_code(
     key: &keyboard::Key,
@@ -232,21 +229,23 @@ fn shell_shortcut_code(
     use keyboard::key::{Code, Physical};
     if let Physical::Code(c) = physical_key {
         return match c {
-            Code::KeyK | Code::KeyJ | Code::KeyN | Code::KeyV | Code::KeyT | Code::Digit1
-            | Code::Digit2 | Code::Digit3 | Code::Digit4 => Some(c),
+            Code::KeyK | Code::KeyN | Code::KeyV | Code::KeyT | Code::KeyS
+            | Code::Digit1 | Code::Digit2 | Code::Digit3 | Code::Digit4 | Code::Digit5 | Code::Digit6 => Some(c),
             _ => None,
         };
     }
     match key.as_ref() {
         keyboard::Key::Character("k") | keyboard::Key::Character("K") => Some(Code::KeyK),
-        keyboard::Key::Character("j") | keyboard::Key::Character("J") => Some(Code::KeyJ),
         keyboard::Key::Character("n") | keyboard::Key::Character("N") => Some(Code::KeyN),
         keyboard::Key::Character("v") | keyboard::Key::Character("V") => Some(Code::KeyV),
         keyboard::Key::Character("t") | keyboard::Key::Character("T") => Some(Code::KeyT),
+        keyboard::Key::Character("s") | keyboard::Key::Character("S") => Some(Code::KeyS),
         keyboard::Key::Character("1") => Some(Code::Digit1),
         keyboard::Key::Character("2") => Some(Code::Digit2),
         keyboard::Key::Character("3") => Some(Code::Digit3),
         keyboard::Key::Character("4") => Some(Code::Digit4),
+        keyboard::Key::Character("5") => Some(Code::Digit5),
+        keyboard::Key::Character("6") => Some(Code::Digit6),
         _ => None,
     }
 }
@@ -467,7 +466,7 @@ fn cmd_key_label() -> &'static str {
 
 /// 快捷键速查表（? 弹窗的唯一数据源）：(按键, 说明)。按键里的 `{cmd}`
 /// 渲染时换成平台主修饰键名。逐项与代码里真实存在的键对齐：
-/// ⌘1/2/4 切工具、⌘3 文件传输面板开关（0.10.3），⌘K/⌘N/⌘V/⌘T/⌘J
+/// ⌘1/2/4/5 切工具、⌘3 文件传输面板开关（0.10.3），⌘K/⌘N/⌘V/⌘T/⌘S
 /// 走 shell_shortcut_code，⌘B 走
 /// is_sidebar_toggle_shortcut，Esc 关面板/速查，? 开速查。
 const SHORTCUT_ROWS: &[(&str, &str)] = &[
@@ -475,13 +474,18 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("{cmd}2", "去终端"),
     ("{cmd}3", "文件传输面板开关（终端页下半部）"),
     ("{cmd}4", "去活动"),
+    ("{cmd}5", "去笔记"),
+    ("{cmd}6", "去钥匙串"),
+    ("{cmd}S", "保存笔记（笔记页）"),
     ("{cmd}K", "命令面板（动词 dl / ssh / sftp / tg）"),
     ("{cmd}N", "新建下载"),
     ("{cmd}T", "新建本地终端"),
     ("{cmd}V", "粘贴链接直接建任务（TG 链接入 TG 队列）"),
-    ("{cmd}J", "底部活动面板开关"),
     ("{cmd}B", "折叠/展开侧栏"),
-    ("Esc", "关闭命令面板 / 本速查"),
+    ("{cmd}F", "终端查找（回滚）"),
+    ("⇧{cmd}E", "撰写窗格开关（终端页）"),
+    ("⇧{cmd}K", "清屏（终端页）"),
+    ("Esc", "关闭命令面板 / 本速查 / 右键菜单"),
     ("?", "本速查"),
 ];
 
@@ -633,6 +637,12 @@ pub fn run_gui() -> anyhow::Result<()> {
         // 标签与正文（12–13）同档，不再框大字大（见 INPUT_TEXT_SIZE）。
         .settings(iced::Settings {
             default_text_size: INPUT_TEXT_SIZE.into(),
+            // 0.10.6：内嵌 Symbols Nerd Font（子集，OFL，见
+            // assets/fonts/LICENSE-NerdFonts.txt），终端 PUA 图标
+            // 字形靠它，不再依赖用户装没装 Nerd Font（tofu 根因）。
+            fonts: vec![std::borrow::Cow::Borrowed(include_bytes!(
+                "../assets/fonts/SymbolsNerdFontMono-Regular.ttf"
+            ) as &[u8])],
             ..iced::Settings::default()
         })
         .window(window_settings())
@@ -759,10 +769,13 @@ enum Page {
     #[default]
     Tasks,
     Telegram,
-    Extensions,
     Terminal,
     /// 0.9.0：统一活动（下载/TG/SFTP 传输总览）。
     Activity,
+    /// 0.11.0：笔记（本地 Markdown，设计参考 Navop Notes 页）。
+    Notes,
+    /// 0.13.0：钥匙串（加密凭据库，设计参考 Navop 钥匙串页）。
+    Keychain,
 }
 
 /// 设置面板的导航页（0.10.0 重做：左分组导航 + 右卡片区，信息架构
@@ -780,14 +793,20 @@ enum SettingsPage {
     DownloadNotify,
     DownloadPlugins,
     DownloadAdvanced,
-    TermFont,
-    TermInteraction,
-    TermSidebar,
+    TermAppearance,
+    TermScrollback,
+    TermCopyPaste,
+    TermInputAssist,
+    TermDanger,
+    TermUiKeys,
+    TermNotify,
     TermLocal,
     Sftp,
+    SftpEditor,
     KeywordGeneral,
     KeywordRules,
     KeywordPreview,
+    NotesGeneral,
 }
 
 /// 左导航分组：(分组名, 图标, 子项)。分组标题可折叠，子项选中高亮。
@@ -808,7 +827,7 @@ const SETTINGS_GROUPS: &[(&str, Icon, &[(SettingsPage, &str)])] = &[
         &[
             (SettingsPage::DownloadGeneral, "通用"),
             (SettingsPage::DownloadNotify, "通知"),
-            (SettingsPage::DownloadPlugins, "插件嗅探"),
+            (SettingsPage::DownloadPlugins, "浏览器扩展"),
             (SettingsPage::DownloadAdvanced, "高级"),
         ],
     ),
@@ -816,13 +835,25 @@ const SETTINGS_GROUPS: &[(&str, Icon, &[(SettingsPage, &str)])] = &[
         "终端",
         Icon::Terminal,
         &[
-            (SettingsPage::TermFont, "字体配置"),
-            (SettingsPage::TermInteraction, "终端交互"),
-            (SettingsPage::TermSidebar, "侧栏功能"),
+            (SettingsPage::TermAppearance, "外观"),
+            (SettingsPage::TermScrollback, "回滚与日志"),
+            (SettingsPage::TermCopyPaste, "复制与粘贴"),
+            (SettingsPage::TermInputAssist, "输入辅助"),
+            (SettingsPage::TermDanger, "危险操作确认"),
+            (SettingsPage::TermUiKeys, "界面与按键"),
+            (SettingsPage::TermNotify, "系统通知"),
             (SettingsPage::TermLocal, "本地终端"),
         ],
     ),
-    ("SFTP", Icon::FileTransfer, &[(SettingsPage::Sftp, "文件传输")]),
+    (
+        "SFTP",
+        Icon::FileTransfer,
+        &[
+            (SettingsPage::Sftp, "文件传输"),
+            (SettingsPage::SftpEditor, "远程文件编辑器"),
+        ],
+    ),
+    ("笔记", Icon::Note, &[(SettingsPage::NotesGeneral, "笔记")]),
     (
         "关键字高亮",
         Icon::Search,
@@ -852,9 +883,10 @@ impl SettingsPage {
 /// 正常值钳在 9–24，免得格子算出天文数字。
 fn clamp_term_font_size(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 {
-        v.clamp(9.0, 24.0)
+        v.clamp(8.0, 32.0)
     } else {
-        FONT_SIZE
+        // 0.12.0 默认字号 15（Navop 同款默认）。
+        15.0
     }
 }
 
@@ -889,6 +921,8 @@ enum PickTarget {
     /// 设置页终端背景图（选文件，不是选文件夹）。
     SettingsTermBgLight,
     SettingsTermBgDark,
+    /// 设置页笔记目录（选文件夹）。
+    SettingsNotesDir,
 }
 
 /// 创建任务弹窗的表单状态（链接框是多行 text_editor，一行一个链接，照 egui 版）
@@ -939,7 +973,7 @@ struct TgUi {
     videos_loaded_for: Option<i64>, // 视频列表是哪个群的（换群要重新拉）
     videos_loading: bool,
     video_sort: TgVideoSort,
-    video_sort_desc: bool, // 排序方向：true = ▼ 降序，false = ▲ 升序
+    video_sort_desc: bool, // 排序方向：true = 降序（chevron 向下），false = 升序（向上）
     video_search: String,
     video_selected: HashSet<i64>, // 视频列表里勾中的消息 id
     queue: Vec<TgQueueItem>,
@@ -1054,6 +1088,9 @@ struct SavedHost {
     host: String,
     port: u16,
     user: String,
+    /// 0.13.0：引用的钥匙串凭据 id（空=手动填写；只存 id 不存秘密）。
+    #[serde(default)]
+    credential_id: String,
 }
 
 impl SavedHost {
@@ -1076,6 +1113,7 @@ struct SshForm {
     auth_kind: SshAuthKind,
     password: String, // 密码认证 = 登录密码；密钥认证 = 密钥口令（可空）
     key_path: String,
+    credential_id: String, // 0.13.0：选的钥匙串凭据 id，空=手动填写
 }
 
 impl Default for SshForm {
@@ -1088,6 +1126,7 @@ impl Default for SshForm {
             auth_kind: SshAuthKind::Password,
             password: String::new(),
             key_path: String::new(),
+            credential_id: String::new(),
         }
     }
 }
@@ -1109,6 +1148,57 @@ enum SftpBgResult {
     Opened(Result<Arc<SftpSession>, String>),
     Listed(Result<Vec<RemoteEntry>, String>),
     TransferDone(Result<TransferSummary, String>),
+    EditorOpened {
+        remote_path: String,
+        name: String,
+        result: Result<(String, RemoteStat), String>,
+    },
+    EditorSaved(Result<RemoteStat, String>),
+    EditorRemoteChanged,
+    ExternalReady {
+        remote_path: String,
+        name: String,
+        result: Result<(PathBuf, RemoteStat), String>,
+    },
+    ExternalUploaded {
+        remote_path: String,
+        result: Result<RemoteStat, String>,
+    },
+    ExternalRemoteChanged {
+        remote_path: String,
+        temp_path: PathBuf,
+    },
+    ImageReady(Result<PathBuf, String>),
+    CopyToDone(Result<String, String>),
+    /// 文件面板远程列目录（0.14.0）：带目录，过期结果丢弃。
+    FilesListed {
+        dir: String,
+        result: Result<Vec<RemoteEntry>, String>,
+    },
+    /// 文件面板远程操作（建/改名/删）完成。
+    FilesOpDone(Result<String, String>),
+}
+
+/// 内置远程编辑器状态（0.11.2）。
+struct RemoteEditorUi {
+    remote_path: String,
+    name: String,
+    content: text_editor::Content,
+    dirty: bool,
+    orig: RemoteStat,
+    saving: bool,
+    status: String,
+    confirm_overwrite: bool,
+}
+
+/// 外部编辑器监听项：临时文件被保存（mtime/大小变化）后自动上传。
+struct ExternalEditWatch {
+    remote_path: String,
+    temp_path: PathBuf,
+    orig: RemoteStat,
+    last_mtime: Option<std::time::SystemTime>,
+    last_size: u64,
+    uploading: bool,
 }
 
 /// SFTP 双栏面板的状态。传输不进下载任务队列（`TaskStore` 是 HTTP
@@ -1135,6 +1225,12 @@ struct SftpUi {
     question: Option<TransferQuestion>, // 等用户回答的 Conflict 等提问
     history: Vec<String>,               // 传输结果，最新的在前，最多留 8 条
     notice: String,
+    editor: Option<RemoteEditorUi>,
+    editor_loading: bool,
+    external_watches: Vec<ExternalEditWatch>,
+    external_confirm: Option<(String, PathBuf)>, // (remote, temp) 等确认覆盖
+    copy_to_open: bool,
+    copy_busy: bool,
     tx: mpsc::Sender<SftpBgResult>,
     rx: mpsc::Receiver<SftpBgResult>,
 }
@@ -1163,6 +1259,12 @@ impl Default for SftpUi {
             question: None,
             history: Vec::new(),
             notice: String::new(),
+            editor: None,
+            editor_loading: false,
+            external_watches: Vec::new(),
+            external_confirm: None,
+            copy_to_open: false,
+            copy_busy: false,
             tx,
             rx,
         }
@@ -1177,6 +1279,123 @@ fn sftp_default_local_dir() -> PathBuf {
         .filter(|p| p.is_dir())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+
+/// 终端查找（0.14.0）：查找条开着时 Some。命中在打开/输入时
+/// 按当前回滚快照算，next/prev 滚动并用选区高亮当前处。
+struct FindUi {
+    query: String,
+    matches: Vec<FindMatch>,
+    current: Option<usize>,
+}
+
+/// 撰写窗格（0.14.0，学 ShellRS）：底部多行输入，回车发送、
+/// Shift+Enter 换行、↑↓ 翻历史（~/.hapcd/compose_history）、
+/// 片段（~/.hapcd/compose_snippets.json）点选插入。
+struct ComposeUi {
+    open: bool,
+    content: text_editor::Content,
+    history: Vec<String>,
+    history_loaded: bool,
+    hist_pos: Option<usize>,
+    hist_draft: String,
+    snippets: Vec<Snippet>,
+    snippets_loaded: bool,
+    snippets_open: bool,
+    snippet_name: String,
+    status: String,
+    focused: bool,
+}
+
+impl Default for ComposeUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            content: text_editor::Content::new(),
+            history: Vec::new(),
+            history_loaded: false,
+            hist_pos: None,
+            hist_draft: String::new(),
+            snippets: Vec::new(),
+            snippets_loaded: false,
+            snippets_open: false,
+            snippet_name: String::new(),
+            status: String::new(),
+            focused: false,
+        }
+    }
+}
+
+/// 右侧文件面板（0.14.0，学 ShellRS）：本地会话浏览本地文件
+/// 系统，SSH 会话走 SFTP 远程。目录跟随开时跟终端 cwd
+/// （OSC 7）。本地/远程各记目录与前进后退栈，切会话不丢。
+struct FilesUi {
+    local_dir: PathBuf,
+    local_back: Vec<PathBuf>,
+    local_fwd: Vec<PathBuf>,
+    remote_dir: String,
+    remote_back: Vec<String>,
+    remote_fwd: Vec<String>,
+    /// 当前显示行（已过滤隐藏+排序，含 .. 由渲染层加）。
+    entries: Vec<PanelEntry>,
+    hidden_count: usize,
+    total_count: usize,
+    selected: Option<usize>,
+    error: Option<String>,
+    loading: bool,
+    sort: PanelSort,
+    descending: bool,
+    /// 行右键小菜单开在哪一行（重命名/删除/复制路径/在文件
+    /// 管理器显示）。
+    ctx_row: Option<usize>,
+    /// 新建输入：Some(true)=文件夹 Some(false)=文件。
+    new_kind: Option<bool>,
+    new_name: String,
+    rename_of: Option<String>,
+    rename_text: String,
+    delete_of: Option<(String, bool)>,
+    notice: String,
+    dragging: bool,
+    /// 面板当前绑的会话（切会话时重绑/刷新）。
+    for_session: Option<u64>,
+}
+
+impl Default for FilesUi {
+    fn default() -> Self {
+        Self {
+            local_dir: sftp_default_local_dir(),
+            local_back: Vec::new(),
+            local_fwd: Vec::new(),
+            remote_dir: String::new(),
+            remote_back: Vec::new(),
+            remote_fwd: Vec::new(),
+            entries: Vec::new(),
+            hidden_count: 0,
+            total_count: 0,
+            selected: None,
+            error: None,
+            loading: false,
+            sort: PanelSort::Name,
+            descending: false,
+            ctx_row: None,
+            new_kind: None,
+            new_name: String::new(),
+            rename_of: None,
+            rename_text: String::new(),
+            delete_of: None,
+            notice: String::new(),
+            dragging: false,
+            for_session: None,
+        }
+    }
+}
+
+/// 一路正在录制的会话（asciinema cast，0.14.0）。
+struct Recording {
+    file: std::fs::File,
+    path: PathBuf,
+    started: Instant,
 }
 
 struct TermUi {
@@ -1205,6 +1424,35 @@ struct TermUi {
     sftp: SftpUi,
     status_line: String,
     window_size: Size, // 窗口 resize 事件更新；算 PTY 尺寸的基准
+    // 0.10.6 鼠标/滚轮/闪烁状态。
+    wheel_remainder: f32, // 像素滚轮分数行余数（触控板小幅滑动累积）
+    selecting: bool,      // 左键拖选进行中
+    mouse_reported: bool, // 本次按下已上报给程序（拖动/释放跟随上报）
+    last_input: std::time::Instant, // 光标闪烁相位基准（打字后常亮一拍）
+    // ---- 0.12.0 终端设置全菜单 ----
+    typed_line: String,         // 当前键入行（建议/高危/历史）
+    history: Vec<String>,       // 命令历史（建议来源，落盘 ~/.hapcd/term-history）
+    history_loaded: bool,
+    history_seed_len: usize,    // 前 N 条是 shell 历史播种，不回写 term-history
+    confirm: Option<TermConfirm>,
+    context_menu: Option<(f32, f32)>, // 右键菜单位置
+    session_encoding: HashMap<u64, String>,
+    session_cwd: HashMap<u64, String>,
+    log_files: HashMap<u64, std::fs::File>,
+    expect_watchers: HashMap<u64, ExpectWatcher>, // 0.13.0 自动登录观察器（按会话）
+    // ---- 0.14.0 ShellRS 式终端 UX ----
+    menu_sub_transfer: bool, // 右键菜单「传输文件」子菜单展开
+    find: Option<FindUi>,
+    compose: ComposeUi,
+    files: FilesUi,
+    recordings: HashMap<u64, Recording>,
+}
+
+/// 终端确认弹窗（多行粘贴 / 高危命令）。
+enum TermConfirm {
+    MultilinePaste(String),
+    Dangerous(String, String), // 命令行, 原因
+    Compose(String, String),   // 撰写窗格待发送文本, 原因（0.14.0）
 }
 
 impl Default for TermUi {
@@ -1230,6 +1478,110 @@ impl Default for TermUi {
             // 和 run_gui() 的 window_size(1024x768) 一致，收到第一个
             // resize 事件前就用它算 PTY 尺寸。
             window_size: Size::new(1024.0, 768.0),
+            wheel_remainder: 0.0,
+            selecting: false,
+            mouse_reported: false,
+            last_input: std::time::Instant::now(),
+            typed_line: String::new(),
+            history: Vec::new(),
+            history_loaded: false,
+            history_seed_len: 0,
+            confirm: None,
+            context_menu: None,
+            session_encoding: HashMap::new(),
+            session_cwd: HashMap::new(),
+            log_files: HashMap::new(),
+            expect_watchers: HashMap::new(),
+            menu_sub_transfer: false,
+            find: None,
+            compose: ComposeUi::default(),
+            files: FilesUi::default(),
+            recordings: HashMap::new(),
+        }
+    }
+}
+
+
+
+/// 终端输出按会话编码解码为 UTF-8 字节再喂 VT 解析器。
+fn decode_term_output(encoding: &str, bytes: &[u8]) -> Vec<u8> {
+    let encoding = crate::term_logic::encoding_label(encoding).unwrap_or("UTF-8");
+    if encoding == "UTF-8" {
+        return bytes.to_vec();
+    }
+    match encoding_rs::Encoding::for_label(encoding.as_bytes()) {
+        Some(enc) => enc.decode(bytes).0.into_owned().into_bytes(),
+        None => bytes.to_vec(),
+    }
+}
+
+/// 读剪贴板图片为 PNG 字节（平台工具；iced 剪贴板只支持文本）。
+/// macOS: osascript 取 PNGf 写临时文件；Linux: wl-paste/xclip；
+/// Windows: PowerShell Get-Clipboard -Format Image 存临时文件。
+#[allow(unused_variables)]
+fn read_clipboard_image() -> Option<Vec<u8>> {
+    let tmp = std::env::temp_dir().join(format!(
+        "hapcd-clip-{}.png",
+        std::process::id()
+    ));
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "set f to open for access POSIX file \"{}\" with write permission\nset eof of f to 0\nwrite (the clipboard as «class PNGf») to f\nclose access f",
+            tmp.display()
+        );
+        let ok = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            return None;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("wl-paste")
+            .args(["--type", "image/png"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success() && !o.stdout.is_empty())
+            .or_else(|| {
+                std::process::Command::new("xclip")
+                    .args(["-selection", "clipboard", "-t", "image/png", "-o"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success() && !o.stdout.is_empty())
+            })?;
+        return Some(out.stdout);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = format!(
+            "$img = Get-Clipboard -Format Image; if ($img) {{ $img.Save('{}', [System.Drawing.Imaging.ImageFormat]::Png) }}",
+            tmp.display()
+        );
+        let ok = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            return None;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        return None;
+    }
+    #[allow(unreachable_code)]
+    {
+        let bytes = std::fs::read(&tmp).ok()?;
+        let _ = std::fs::remove_file(&tmp);
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(bytes)
         }
     }
 }
@@ -1296,7 +1648,7 @@ struct App {
     show_settings: bool,
     settings_page: SettingsPage,
     /// 左导航各分组是否折叠（与 SETTINGS_GROUPS 同序）。
-    settings_collapsed: [bool; 5],
+    settings_collapsed: [bool; 6],
     settings_draft: yt::AppSettings, // 设置弹窗里正在改的副本，改动立刻同步到仓储
     max_concurrent_text: String,
     threads_text: String,
@@ -1305,7 +1657,9 @@ struct App {
     status_line: String,
     tg: TgUi,
     term: TermUi, // 终端页（Phase 1）：本地终端 + SSH 终端
-    ext_browser: usize, // 扩展页装扩展时选的浏览器：下标对应 EXT_BROWSERS
+    notes: NotesUi, // 笔记页（0.11.0）
+    keychain: KeychainUi, // 钥匙串页（0.13.0）
+    ext_browser: usize, // 设置·下载·浏览器扩展装扩展时选的浏览器：下标对应 EXT_BROWSERS
     last_clipboard: String,  // 上次看到的剪贴板内容（变了才处理）
     last_clip_check: Instant, // 上次查剪贴板的时间（1 秒查一次）
     clipboard_pending: bool, // 正在等一次剪贴板读的结果（没回来前不重复发）
@@ -1317,14 +1671,11 @@ struct App {
     sidebar_width: f32,      // 工具侧栏宽度（拖动调宽，180–360）
     sidebar_dragging: bool,  // 正在拖侧栏右边缘
     // ---- 0.9.0 新 UI 外壳状态 ----
-    show_panel: bool,         // 底部活动面板开关（⌘J）
-    panel_tab: PanelTab,      // 底部面板当前页签
     palette_open: bool,       // ⌘K 命令面板
     palette_query: String,    // 命令面板输入
     dl_filter: DlFilter,      // 下载侧栏状态筛选
     dl_source: DlSource,      // 下载侧栏来源筛选
     task_speed_hist: HashMap<usize, std::collections::VecDeque<f64>>, // 每任务速度历史（火花线）
-    total_speed_hist: std::collections::VecDeque<f64>, // 总速度历史（状态栏火花线）
     // ---- 0.9.2 UI 补齐状态 ----
     show_shortcuts: bool,    // ? 快捷键速查弹窗
     titlebar_tuned: bool,    // 0.10.2：macOS 标题栏双击缩放已关（首个 Tick 做一次）
@@ -1360,22 +1711,95 @@ enum DlSource {
     Tg,
 }
 
-/// 0.9.0 底部活动面板页签。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum PanelTab {
-    #[default]
-    Activity,
-    Log,
-}
-
 /// 0.9.0 活动轨工具（0.10.3 起三个：文件并入终端页下半部，
-/// rail 不再有独立「文件」工具）。
+/// rail 不再有独立「文件」工具；0.11.0 加笔记为第四个）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
     Downloads,
     Terminal,
     Activity,
+    Notes,
+    Keychain,
 }
+
+/// 0.11.0 笔记页状态。笔记文件在 ~/.hapcd/notes/*.md，
+/// 存储/解析在 crate::notes，这里只管界面状态。
+struct NotesUi {
+    loaded: bool,
+    /// 已加载的笔记目录（设置改了目录，下次进笔记页重读）。
+    loaded_dir: std::path::PathBuf, // 第一次进笔记页才播种+读目录（懒加载，照终端页）
+    notes: Vec<NoteMeta>,
+    selected: Option<String>, // 当前笔记文件名（含 .md）
+    content: text_editor::Content,
+    saved_text: String, // 上次落盘/读入的全文，dirty 由它与编辑器比对
+    last_edit: Option<Instant>, // 最后一次编辑时刻（自动保存防抖）
+    source_mode: bool,  // true=源码编辑，false=预览（默认预览）
+    search: String,
+    rename_target: Option<String>, // 正在重命名的文件名（弹窗开着）
+    rename_text: String,
+    delete_target: Option<String>, // 待确认删除的文件名（弹窗开着）
+    status: String,     // 已保存 / 未保存 / 保存失败：…
+}
+
+impl NotesUi {
+    fn dirty(&self) -> bool {
+        self.selected.is_some() && self.content.text() != self.saved_text
+    }
+}
+
+
+/// 0.13.0 钥匙串页状态。vault 解锁后才有值（主密钥只在内存，
+/// 锁定/退出即丢）；凭据明文只在解锁后的内存与编辑表单里出现。
+struct KeychainUi {
+    vault: Option<Vault>,
+    search: String,
+    status: String,
+    unlock_pw: String,
+    setup_pw: String,
+    setup_pw2: String,
+    change_open: bool,
+    change_pw: String,
+    change_pw2: String,
+    form: Option<CredForm>,
+    delete_target: Option<String>,
+}
+
+impl Default for KeychainUi {
+    fn default() -> Self {
+        Self {
+            vault: None,
+            search: String::new(),
+            status: String::new(),
+            unlock_pw: String::new(),
+            setup_pw: String::new(),
+            setup_pw2: String::new(),
+            change_open: false,
+            change_pw: String::new(),
+            change_pw2: String::new(),
+            form: None,
+            delete_target: None,
+        }
+    }
+}
+
+/// 新增/编辑凭据弹窗表单（基础信息 / SSH 密钥 / 自动登录三页签）。
+struct CredForm {
+    cred: Credential,
+    is_new: bool,
+    tab: usize,
+    show_password: bool,
+    show_expect_password: bool,
+    key_alg: usize, // 0 Ed25519 / 1 ECDSA P-256 / 2 ECDSA P-384 / 3 RSA 3072
+    key_content: text_editor::Content,
+    error: String,
+}
+
+const CRED_KEY_ALGS: [(&str, KeyAlgorithm); 4] = [
+    ("Ed25519（推荐）", KeyAlgorithm::ALL[0]),
+    ("ECDSA P-256", KeyAlgorithm::ALL[1]),
+    ("ECDSA P-384", KeyAlgorithm::ALL[2]),
+    ("RSA 3072", KeyAlgorithm::ALL[3]),
+];
 
 struct PaletteItem {
     label: String,
@@ -1390,6 +1814,8 @@ enum PaletteAction {
     PauseAll,
     ResumeAll,
     Settings,
+    /// 0.14.1：打开设置并定位到指定子页（浏览器扩展嗅探迁入设置后用）。
+    OpenSettings(SettingsPage),
     Download(String),
     Ssh(String),
     Sftp(String),
@@ -1613,7 +2039,6 @@ impl iced::widget::canvas::Program<Message> for SparkProgram {
 enum Message {
     Tick,
     // ---- 0.9.0 新 UI 外壳 ----
-    ShellTogglePanel,
     ToggleSidebar,              // 折叠/展开工具侧栏（⌘B / 顶栏按钮，四工具统一）
     SidebarDragStart,           // 按下侧栏右边缘拖动手柄
     SidebarDragMove(f32),       // 拖动中：光标 x（窗口坐标）
@@ -1622,7 +2047,6 @@ enum Message {
     SftpPanelDragStart,         // 按下文件传输面板上边缘分隔条
     SftpPanelDragMove(f32),     // 拖动中：光标 y（窗口坐标）
     SftpPanelDragEnd,           // 松手：落盘面板高度
-    PanelTabSet(PanelTab),
     PaletteClose,
     PaletteInput(String),
     PaletteSubmit,
@@ -1684,6 +2108,71 @@ enum Message {
     KeywordColor(usize, String),
     KeywordEnabled(usize, bool),
     SetSftpShowHidden(bool),
+    SetSftpDirectTransfer(bool),
+    SetSftpFolderMerge(bool),
+    SetSftpFileOverwrite(bool),
+    SetSftpDefaultLocalDir(String),
+    SetSftpEditorOpenMode(String),
+    SetSftpEditorDisplay(String),
+    SetSftpExternalEditor(String),
+    SetSftpExternalAutoUpload(bool),
+    SetSftpEditorCheckRemote(bool),
+    SetSftpEditorMaxMib(u32),
+    TermOptBool(&'static str, bool),
+    TermOptF32(&'static str, f32),
+    TermOptUsize(&'static str, usize),
+    TermOptString(&'static str, String),
+    TermTestNotify,
+    TermCopyCodexConfig,
+    CustomShellAdd,
+    CustomShellRemove(usize),
+    CustomShellName(usize, String),
+    CustomShellCommand(usize, String),
+    TermContextAction(&'static str),
+    TermContextClose,
+    // ---- 0.14.0 查找 / 撰写 / 文件面板 ----
+    TermFindOpen,
+    TermFindInput(String),
+    TermFindStep(bool), // true=下一处 false=上一处
+    TermFindClose,
+    ComposeToggle,
+    ComposeEdit(text_editor::Action),
+    ComposeSend,
+    ComposeEnterKey(bool), // 订阅层回车：true=Shift+Enter 换行
+    ComposeHistoryKey(bool), // 订阅层 ↑/↓：true=上
+    ComposeCtrlC,
+    ComposeSnippetsToggle,
+    ComposeSnippetName(String),
+    ComposeSnippetSave,
+    ComposeSnippetInsert(usize),
+    ComposeSnippetDelete(usize),
+    FilesToggle,
+    FilesDragStart,
+    FilesDragMove(f32),
+    FilesSelect(usize),
+    FilesOpen(usize),
+    FilesUp,
+    FilesBack,
+    FilesForward,
+    FilesHome,
+    FilesRefresh,
+    FilesShowHidden(bool),
+    FilesFollow(bool),
+    FilesSort(PanelSort),
+    FilesCtx(usize),
+    FilesCtxAction(&'static str),
+    FilesNewKind(Option<bool>),
+    FilesNewName(String),
+    FilesNewSubmit,
+    FilesRenameText(String),
+    FilesRenameSubmit,
+    FilesRenameCancel,
+    FilesDeleteConfirm,
+    FilesDeleteCancel,
+    TermUploadPicked(Option<std::path::PathBuf>),
+    TermConfirmYes,
+    TermImagePasted(Option<Vec<u8>>),
+    TermConfirmNo,
     SettingsNewLocalTerminal, // 设置页里直接新建本地终端并切过去
     SettingsOpenSftp,         // 设置页里直接去终端页展开文件传输面板
     SettingsResetSidebarWidth, // 侧栏宽度恢复默认 232
@@ -1705,10 +2194,9 @@ enum Message {
     StartServe,
     StopServe,
     RevealFile(String),
-    // ---- 扩展页（第三阶段） ----
+    // ---- 浏览器扩展（设置·下载子页，0.14.1 迁入） ----
     ExtBrowser(usize),
     InstallExtension,
-    ExtServeAutostart(bool),
     // ---- 剪贴板监听（第三阶段） ----
     SetClipboardWatch(bool),
     ClipboardText(Option<String>),
@@ -1783,13 +2271,13 @@ enum Message {
     TermPromptCancel,
     TermPromptPassword(String),
     TermPromptSubmit,
-    TermScroll(i32), // 滚轮滚动的行数：正数 = 往上进历史，负数 = 往下回到底
     // 0.9.5 终端快速排空（约 16ms，只在终端页订阅）：只排终端事件，
     // 回显/终端回写不再等 300ms Tick。Tick 的其余职责不变。
     TermTick,
     // 画布在控件树阶段捕获的终端输入/焦点事件（0.9.5，绕开有界的
     // keyboard::listen 订阅通道，捕获即决定转发，不再按处理时刻守卫）。
     TermCanvas(TermCanvasEvent),
+    TermCanvasPane(u64, TermCanvasEvent),
     // IME Commit 的订阅兜底（画布捕获到的走 TermCanvas，捕获后订阅
     // 只收 Ignored、不会双发；画布不在树上时靠这条）。
     TermCommit(String),
@@ -1815,6 +2303,74 @@ enum Message {
     SftpAnswerRetry,     // Error 提问：重试
     SftpAnswerRestart,   // InvalidResume 提问：从头重传
     SftpAnswerCancel,    // 提问：取消整批传输
+    // ---- SFTP 远程编辑 / 跨会话复制（0.11.2）----
+    SftpRemoteOpen(usize),       // 双击远程行：目录进入，文件按默认方式打开
+    SftpEditBuiltin,             // 选中远程文件用内置编辑器打开
+    SftpEditExternal,            // 选中远程文件用外部编辑器打开
+    SftpEditorAction(text_editor::Action),
+    SftpEditorSave,              // 内置编辑器保存（上传）
+    SftpEditorSaveForce,         // 远程已变更确认后仍覆盖
+    SftpEditorClose,
+    SftpExternalUploadForce,     // 外部编辑远程已变更确认后仍上传
+    SftpExternalUploadCancel,
+    SftpCopyToOpen,              // 打开「复制到另一台服务器」选择
+    SftpCopyToSession(u64),
+    SftpCopyToCancel,
+    // ---- 笔记（0.11.0） ----
+    NoteSelect(String),        // 选一篇（文件名）；切走前未保存的先落盘
+    NoteNew,                   // 新建笔记并切到源码编辑
+    NoteRefresh,               // 重读目录（外部改过文件时）
+    NoteSearch(String),
+    NoteEdit(text_editor::Action),
+    NoteToggleSource(bool),    // true=源码 false=预览
+    NoteSave,                  // 手动保存（按钮 / ⌘S）
+    NoteAutosaveToggle(bool),
+    NoteOutlineToggle,
+    NoteOutlineJump(usize),    // 大纲点击：源码行号
+    NoteOpenLink(String),      // 预览里点链接
+    NoteRenameOpen(String),    // 打开重命名弹窗（文件名）
+    NoteRenameText(String),
+    NoteRenameSubmit,
+    NoteRenameCancel,
+    NoteDeleteOpen(String),    // 打开删除确认（文件名）
+    NoteDeleteConfirm,
+    NoteDeleteCancel,
+    // ---- 钥匙串（0.13.0） ----
+    KeychainSearch(String),
+    KeychainSetupPw(String),
+    KeychainSetupPw2(String),
+    KeychainSetupSubmit,
+    KeychainUnlockPw(String),
+    KeychainUnlockSubmit,
+    KeychainLock,
+    KeychainRefresh,
+    KeychainChangeOpen,
+    KeychainChangePw(String),
+    KeychainChangePw2(String),
+    KeychainChangeSubmit,
+    KeychainChangeCancel,
+    CredNew,
+    CredEdit(String),
+    CredDeleteOpen(String),
+    CredDeleteConfirm,
+    CredDeleteCancel,
+    CredFormCancel,
+    CredFormSave,
+    CredTab(usize),
+    CredField(&'static str, String),
+    CredAllowSync(bool),
+    CredShowPassword,
+    CredShowExpectPassword,
+    CredKeyAlg(usize),
+    CredGenerateKey,
+    CredGenerated(Result<(String, String), String>),
+    CredKeyContentEdit(text_editor::Action),
+    CredPickKeyPath,
+    CredKeyPathPicked(Option<std::path::PathBuf>),
+    TermSshCredential(String), // 新建主机弹窗选的凭据 id（空=手动填写）
+    SetNotesDir(String),
+    SetNotesDefaultView(String),
+    SetNotesCodeFont(String),
 }
 
 impl App {
@@ -1835,11 +2391,27 @@ impl App {
             show_settings: false,
             settings_page: SettingsPage::AppearanceGeneral,
             // 下载组默认折叠：用户圈定的四组先全露出来，下载设置点开分组就有。
-            settings_collapsed: [false, true, false, false, false],
+            settings_collapsed: [false, true, false, false, false, false],
             pick_target: None,
             status_line: "就绪：点“创建任务”开始下载。".to_string(),
             tg: TgUi::default(),
             term: TermUi::default(),
+            notes: NotesUi {
+                loaded: false,
+            loaded_dir: std::path::PathBuf::new(),
+                notes: Vec::new(),
+                selected: None,
+                content: text_editor::Content::new(),
+                saved_text: String::new(),
+                last_edit: None,
+                source_mode: false,
+                search: String::new(),
+                rename_target: None,
+                rename_text: String::new(),
+                delete_target: None,
+                status: "已保存".to_string(),
+            },
+            keychain: KeychainUi::default(),
             ext_browser: 0,
             last_clipboard: String::new(),
             last_clip_check: Instant::now(),
@@ -1854,14 +2426,11 @@ impl App {
                 .unwrap_or(auth.term_host_sidebar_collapsed),
             sidebar_width: clamp_sidebar_width(auth.sidebar_width),
             sidebar_dragging: false,
-            show_panel: true,
-            panel_tab: PanelTab::Activity,
             palette_open: false,
             palette_query: String::new(),
             dl_filter: DlFilter::All,
             dl_source: DlSource::All,
             task_speed_hist: HashMap::new(),
-            total_speed_hist: std::collections::VecDeque::new(),
             show_shortcuts: false,
             titlebar_tuned: false,
             sftp_panel_h: clamp_sftp_panel_height(auth.sftp_panel_height),
@@ -1879,21 +2448,41 @@ impl App {
             || self.term.prompt.is_some()
             || self.term.show_new_host
             || self.term.sftp.question.is_some()
+            || self.notes.rename_target.is_some()
+            || self.notes.delete_target.is_some()
+            || self.keychain.form.is_some()
+            || self.keychain.delete_target.is_some()
+            || self.keychain.change_open
     }
 
     /// 任一覆盖层开着：弹窗 + 命令面板 + 快捷键速查。覆盖层期间终端
     /// 画布不收键、不改焦点（见 `term_input_decision`）。
     fn overlay_open(&self) -> bool {
-        self.modal_open() || self.palette_open || self.show_shortcuts
+        self.modal_open() || self.palette_open || self.show_shortcuts || self.term.confirm.is_some()
     }
 
-    /// 画布此刻是否接受终端输入（捕获时刻判定，view 时算好传给画布）。
+    /// 画布此刻是否接受事件（捕获时刻判定，view 时算好传给画布）。
+    /// 0.14.2：不再要求 focused——旧口径把 focused 也算进
+    /// accept_input，画布失焦后连鼠标按下都被 early-return，
+    /// 点画布/右键永远叫不回焦点（录制停止后终端假死，用户
+    /// 2026-12-25 报：空心光标、右键无反应、打不了字）。
+    /// 键盘/IME 仍由画布的 focused 标志单独把关（view.rs），
+    /// 鼠标按下则负责把焦点叫回来。
     fn term_accept_input(&self) -> bool {
-        term_input_decision(
-            self.page == Page::Terminal,
-            self.overlay_open(),
-            self.term.focused,
-        ) == TermInputDecision::Forward
+        self.page == Page::Terminal && !self.overlay_open()
+    }
+
+    /// 覆盖层/菜单动作结束后把键盘焦点还给终端（终端页、无覆盖层、
+    /// 查找条没开时）。撰写窗格编辑器正聚焦时不抢（它自己的关闭
+    /// 路径负责还焦点）。
+    fn term_refocus(&mut self) {
+        if self.page == Page::Terminal
+            && !self.overlay_open()
+            && self.term.find.is_none()
+            && !(self.term.compose.open && self.term.compose.focused)
+        {
+            self.term_set_focused(true);
+        }
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1902,7 +2491,7 @@ impl App {
             // 键盘订阅收窄（0.9.5）：终端按键由画布在控件树阶段捕获
             // publish，不再走这条有界通道（容量 100、try_send 静默丢弃，
             // 快打/洪流时丢字）。这里只留应用级键：命令修饰键组合
-            // （⌘K/⌘J/⌘N/⌘V/⌘T/⌘B/⌘1-4，画布对这些不捕获、专程放行）、
+            // （⌘K/⌘N/⌘V/⌘T/⌘B/⌘1-5，画布对这些不捕获、专程放行）、
             // Esc（关面板/速查）、?（开速查）。文本输入框有焦点时按键被
             // 输入框捕获、到不了这里（listen 只发 Ignored），原生粘贴/
             // 输入不受影响；画布捕获的键同样不会再到这里，不双发。
@@ -1958,6 +2547,46 @@ impl App {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
                     iced::mouse::Button::Left,
                 )) => Some(Message::GlobalMouseRelease),
+                _ => None,
+            }));
+        }
+        if self.term.files.dragging {
+            subs.push(iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::FilesDragMove(position.x))
+                }
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::GlobalMouseRelease),
+                _ => None,
+            }));
+        }
+        // 撰写窗格回车/↑↓：编辑器 Action 分不清 Shift+Enter，
+        // 订阅层看修饰键判定（只收被控件捕获的，画布聚焦时
+        // compose.focused 为假、处理处忽略，不抢终端键）。
+        if self.term.compose.open && self.page == Page::Terminal {
+            subs.push(iced::event::listen_with(|event, status, _id| match (event, status) {
+                (
+                    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                        key,
+                        modifiers,
+                        ..
+                    }),
+                    iced::event::Status::Captured,
+                ) if !modifiers.command() && !modifiers.control() && !modifiers.alt() => {
+                    match key {
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) => {
+                            Some(Message::ComposeEnterKey(modifiers.shift()))
+                        }
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowUp) => {
+                            Some(Message::ComposeHistoryKey(true))
+                        }
+                        iced::keyboard::Key::Named(iced::keyboard::key::Named::ArrowDown) => {
+                            Some(Message::ComposeHistoryKey(false))
+                        }
+                        _ => None,
+                    }
+                }
                 _ => None,
             }));
         }
@@ -2045,8 +2674,22 @@ impl App {
     fn apply_term_appearance(&mut self) {
         let dark = self.is_dark();
         let auth = &self.store.auth;
-        let id = if dark { &auth.term_theme_dark } else { &auth.term_theme_light };
+        let id = if auth.term_theme_mode != "follow" {
+            &auth.term_theme_mode
+        } else if dark {
+            &auth.term_theme_dark
+        } else {
+            &auth.term_theme_light
+        };
         let palette = palette_for(id, dark);
+        let display = crate::term::state::TermDisplayOpts {
+            line_numbers: auth.term_line_numbers,
+            timestamps: auth.term_timestamps,
+            same_text_highlight: auth.term_same_text_highlight,
+            cursor_blink: auth.term_cursor_blink,
+        };
+        let scrollback = crate::term_logic::clamp_scrollback(auth.term_scrollback);
+        let line_height = crate::term_logic::clamp_line_height(auth.term_line_height);
         let rules = if auth.keyword_highlight_enabled {
             auth.keyword_rules.clone()
         } else {
@@ -2055,6 +2698,15 @@ impl App {
         for session in self.term.sessions.sessions.iter_mut() {
             session.term.set_palette(palette);
             session.term.set_keyword_rules(rules.clone());
+            if session.term.display_opts() != display {
+                session.term.set_display_opts(display);
+            }
+            if session.term.scrollback() != scrollback {
+                session.term.set_scrollback(scrollback);
+            }
+            if (session.term.line_height() - line_height).abs() > f32::EPSILON {
+                session.term.set_line_height(line_height);
+            }
         }
     }
 
@@ -2136,11 +2788,18 @@ impl App {
                 // 就别再让它占着状态行，换回“就绪”。
                 let serve_ok = *self.store.serve_ok.lock().unwrap();
                 if let Some(last) = self.store.log.lock().unwrap().last() {
-                    let stale_sniff =
-                        serve_ok && last.starts_with("正在启动嗅探服务");
+                    // 0.10.6：“正在启动嗅探服务…”在服务连上后是过时
+                    // 的，换回“就绪”。0.14.3：“8472 端口已被占用”
+                    // 不再进状态栏（复用现成服务是正常路径，看着像
+                    // 故障；嗅探状态在设置·下载·浏览器扩展卡里看），
+                    // 只留在活动日志里。
+                    let stale_sniff = last.starts_with("8472 端口已被占用")
+                        || (serve_ok && last.starts_with("正在启动嗅探服务"));
                     if !stale_sniff {
                         self.status_line = last.clone();
-                    } else if self.status_line.starts_with("正在启动嗅探服务") {
+                    } else if self.status_line.starts_with("正在启动嗅探服务")
+                        || self.status_line.starts_with("8472 端口已被占用")
+                    {
                         self.status_line = "就绪".to_string();
                     }
                 }
@@ -2150,29 +2809,39 @@ impl App {
                 // 终端事件 0.9.5 起走 16ms 快速通道（TermTick，只在终端页
                 // 订阅），不再等 Tick；SFTP 事件仍在 Tick 里读。SSH 提问
                 // 通道只有 8 个位置，不及时读会堵住连接，不管在哪个页都读。
-                if self.page == Page::Terminal {
+                if self.page == Page::Terminal
+                    || self.term.sftp.editor.is_some()
+                    || !self.term.sftp.external_watches.is_empty()
+                {
                     self.sftp_poll();
+                    self.sftp_poll_external();
                 }
                 self.term_poll_prompts();
+                // 笔记自动保存（0.11.0）：停笔约 800ms 后落盘，
+                // Tick 300ms 节拍问一次防抖判定。
+                if self.store.auth.notes_autosave
+                    && self.notes.dirty()
+                    && notes::autosave_due(
+                        self.notes.last_edit,
+                        Instant::now(),
+                        Duration::from_millis(800),
+                    )
+                {
+                    self.notes_save();
+                }
                 // 跟随系统外观时每秒复查系统明暗（0.10.5），变了
                 // theme()/view 换色、终端配色跟上（无变化时空操作）。
                 self.refresh_system_dark(false);
                 self.apply_term_appearance();
-                // 0.9.0：速度历史采样（任务行与状态栏火花线；300ms 一点，留 24 点）。
+                // 0.9.0：速度历史采样（任务行火花线；300ms 一点，留 24 点）。
                 {
                     let tasks = self.store.tasks.lock().unwrap();
-                    let mut total = 0f64;
                     for t in tasks.iter() {
-                        total += t.speed_bps;
                         let hist = self.task_speed_hist.entry(t.id).or_default();
                         hist.push_back(t.speed_bps);
                         while hist.len() > 24 {
                             hist.pop_front();
                         }
-                    }
-                    self.total_speed_hist.push_back(total);
-                    while self.total_speed_hist.len() > 24 {
-                        self.total_speed_hist.pop_front();
                     }
                 }
                 // 0.10.2：首个 Tick 关掉 macOS 原生标题栏双击缩放
@@ -2195,11 +2864,25 @@ impl App {
             }
             Message::TermTick => {
                 // 终端快速排空：只排终端事件（带单帧预算），其余维护
-                // 仍归 300ms Tick。
+                // 仍归 300ms Tick。OSC 52 复制请求顺带写剪贴板。
                 if self.page == Page::Terminal {
-                    self.term_poll_events();
+                    if let Some(text) = self.term_poll_events() {
+                        return iced::clipboard::write(text);
+                    }
                 }
                 Task::none()
+            }
+            Message::TermCanvasPane(pane_id, event) => {
+                // 事件来自哪个会话画布，活动会话就切到哪个。
+                if self.term.sessions.active_id != Some(pane_id)
+                    && self.term.sessions.get(pane_id).is_some()
+                {
+                    self.term_focus_leave_active();
+                    self.term.sessions.switch(pane_id);
+                    self.term.typed_line.clear();
+                    self.term_focus_new_active();
+                }
+                return self.update(Message::TermCanvas(event));
             }
             Message::TermCanvas(event) => {
                 // 画布捕获即决定（捕获时刻已判过焦点/覆盖层/页面），这里
@@ -2207,7 +2890,51 @@ impl App {
                 // 已打的键。应用级快捷键画布不捕获、走 TermKey，不双发。
                 match event {
                     TermCanvasEvent::Focus(focused) => {
-                        self.term.focused = focused;
+                        if focused {
+                            self.term.compose.focused = false;
+                        }
+                        self.term_set_focused(focused);
+                    }
+                    TermCanvasEvent::Mouse {
+                        kind,
+                        col,
+                        row,
+                        button,
+                        modifiers,
+                        clicks,
+                        auto_copy,
+                    } => {
+                        // 0.14.2：点画布即聚焦（任何键按下），失焦
+                        // 后点回来立刻能打字。
+                        if kind == MouseKind::Press {
+                            self.term.compose.focused = false;
+                            self.term_set_focused(true);
+                        }
+                        // 0.14.0 菜单状态机：只有左键按下（点画布=
+                        // 菜单外）关菜单；Move/Drag/Release 一律
+                        // 保持——旧代码任何 Mouse 事件都清菜单，
+                        // 鼠标一动菜单就消失（用户 0.13.1 后报）。
+                        if kind == MouseKind::Press && button == MouseButton::Left {
+                            self.term_menu_event(MenuEvent::LeftPressOutside);
+                        } else if kind == MouseKind::Release && button == MouseButton::Right {
+                            self.term_menu_event(MenuEvent::RightRelease);
+                        } else {
+                            self.term_menu_event(MenuEvent::Move);
+                        }
+                        if let Some(text) =
+                            self.term_mouse(kind, col, row, button, modifiers, clicks, auto_copy)
+                        {
+                            return iced::clipboard::write(text);
+                        }
+                    }
+                    TermCanvasEvent::Wheel {
+                        lines,
+                        col,
+                        row,
+                        modifiers,
+                    } => {
+                        self.term_menu_event(MenuEvent::Wheel);
+                        self.term_wheel(lines, col, row, modifiers);
                     }
                     TermCanvasEvent::Key {
                         key,
@@ -2215,20 +2942,44 @@ impl App {
                         text,
                         ..
                     } => {
-                        if let Some(session) = self.term.sessions.active() {
-                            let mode = session.term.mode();
-                            if let Some(bytes) =
-                                key_to_bytes(&key, modifiers, text.as_deref(), mode)
-                            {
-                                let _ = session.handle.input.send(bytes);
-                                if session.term.display_offset() > 0 {
-                                    session.term.scroll_to_bottom();
-                                }
-                            }
+                        if self.term.context_menu.is_some()
+                            && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                        {
+                            self.term_menu_event(MenuEvent::Escape);
+                        } else if self.term.confirm.is_some()
+                            && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                        {
+                            return self.update(Message::TermConfirmNo);
+                        } else {
+                            self.term_handle_key(&key, modifiers, text.as_deref());
                         }
                     }
                     TermCanvasEvent::Commit(text) => {
+                        self.term.typed_line.push_str(&text);
                         self.term_send_text(&text);
+                    }
+                    TermCanvasEvent::MiddlePaste => {
+                        self.term.compose.focused = false;
+                        self.term_set_focused(true);
+                        if self.store.auth.term_middle_paste {
+                            return iced::clipboard::read()
+                                .map(Message::TermPasteClipboard);
+                        }
+                    }
+                    TermCanvasEvent::ContextMenu { x, y } => {
+                        // 右键开菜单前先聚焦：菜单动作后焦点在终端。
+                        self.term.compose.focused = false;
+                        self.term_set_focused(true);
+                        if self.store.auth.term_right_paste {
+                            return iced::clipboard::read()
+                                .map(Message::TermPasteClipboard);
+                        }
+                        self.term_menu_event(MenuEvent::RightPress { x, y });
+                    }
+                    TermCanvasEvent::WheelArrows(bytes) => {
+                        if self.store.auth.term_wheel_arrows {
+                            self.term_send_bytes(bytes);
+                        }
                     }
                 }
                 Task::none()
@@ -2237,14 +2988,14 @@ impl App {
                 // 订阅兜底路径没有捕获时刻判定，按当前状态判：只有终端
                 // 聚焦且无覆盖层时才转发（文本框的 Commit 被输入框捕获、
                 // 到不了这里）。
-                if self.term_accept_input() {
+                if term_input_decision(
+                    self.page == Page::Terminal,
+                    self.overlay_open(),
+                    self.term.focused,
+                ) == TermInputDecision::Forward
+                {
                     self.term_send_text(&text);
                 }
-                Task::none()
-            }
-            Message::ShellTogglePanel => {
-                self.show_panel = !self.show_panel;
-                self.term_apply_size();
                 Task::none()
             }
             Message::ToggleSidebar => {
@@ -2283,6 +3034,10 @@ impl App {
                     self.persist_sftp_panel_height();
                     self.term_apply_size();
                 }
+                if self.term.files.dragging {
+                    self.term.files.dragging = false;
+                    self.term_apply_size();
+                }
                 Task::none()
             }
             Message::SftpPanelDragStart => {
@@ -2291,14 +3046,10 @@ impl App {
             }
             Message::SftpPanelDragMove(y) => {
                 if self.sftp_panel_dragging {
-                    // 面板底边在状态行上方：窗口高 − 光标 y − 面板下方
-                    // 固定占用（页内间距+状态行+下 padding+状态栏，
-                    // 活动面板展开再加 PANEL_H）− 分隔条半高。
-                    let below = PAGE_SPACING
-                        + TERM_STATUS_H
-                        + PAGE_PADDING
-                        + STATUS_BAR_H
-                        + if self.show_panel { PANEL_H } else { 0.0 };
+                    // 面板底边在状态栏上方：窗口高 − 光标 y − 面板下方
+                    // 固定占用（下 padding+状态栏）
+                    // − 分隔条半高。
+                    let below = PAGE_PADDING + STATUS_BAR_H;
                     let h = self.term.window_size.height - y - below
                         - SFTP_PANEL_HANDLE_H / 2.0;
                     self.sftp_panel_h = clamp_sftp_panel_height(h);
@@ -2314,14 +3065,9 @@ impl App {
                 }
                 Task::none()
             }
-            Message::PanelTabSet(tab) => {
-                self.panel_tab = tab;
-                self.show_panel = true;
-                self.term_apply_size();
-                Task::none()
-            }
             Message::PaletteClose => {
                 self.palette_open = false;
+                self.term_refocus();
                 Task::none()
             }
             Message::PaletteInput(q) => {
@@ -2359,24 +3105,52 @@ impl App {
                 Task::none()
             }
             Message::TermPasteClipboard(text) => {
-                // 终端页 ⌘V：按会话当前模式编码粘贴（0.9.5）——程序开了
-                // bracketed paste 就包标记、滤 ESC、换行归一 LF，多行
-                // 粘贴不再逐行执行；没开保持换行转 CR，但同样滤 ESC。
-                if let Some(text) = text {
-                    if !text.is_empty() {
-                        if let Some(session) = self.term.sessions.active() {
-                            let bytes = paste_bytes(&text, session.term.mode());
-                            let _ = session.handle.input.send(bytes);
-                            if session.term.display_offset() > 0 {
-                                session.term.scroll_to_bottom();
-                            }
+                match text {
+                    Some(text) if !text.is_empty() => {
+                        if self.store.auth.term_multiline_paste_confirm
+                            && crate::term_logic::is_multiline_paste(&text)
+                        {
+                            self.term.confirm =
+                                Some(TermConfirm::MultilinePaste(text));
+                        } else {
+                            self.term_paste_text(&text);
                         }
+                        Task::none()
+                    }
+                    _ => {
+                        // 剪贴板无文本：粘贴图片上传（SSH 会话）。
+                        let is_ssh = self
+                            .term
+                            .sessions
+                            .active_id
+                            .map(|id| self.term.ssh_extras.contains_key(&id))
+                            .unwrap_or(false);
+                        if self.store.auth.term_paste_image_upload && is_ssh {
+                            Task::perform(
+                                async { read_clipboard_image() },
+                                Message::TermImagePasted,
+                            )
+                        } else {
+                            Task::none()
+                        }
+                    }
+                }
+            }
+            Message::TermImagePasted(bytes) => {
+                match bytes {
+                    Some(bytes) if !bytes.is_empty() => {
+                        self.term_upload_pasted_image(bytes);
+                    }
+                    _ => {
+                        self.term.status_line =
+                            "剪贴板里没有图片（或系统工具不可用）。".to_string();
                     }
                 }
                 Task::none()
             }
             Message::HideShortcuts => {
                 self.show_shortcuts = false;
+                self.term_refocus();
                 Task::none()
             }
             Message::SetDensity(v) => {
@@ -2389,17 +3163,23 @@ impl App {
                 Task::none()
             }
             Message::Nav(page) => {
+                if page != Page::Terminal && self.page == Page::Terminal {
+                    self.term_set_focused(false);
+                }
                 self.page = page;
                 if page == Page::Telegram {
                     self.tg_ensure_bridge();
                 }
+                if page == Page::Notes {
+                    self.notes_ensure();
+                }
                 if page == Page::Terminal {
-                    self.term.focused = true;
                     // 照 Telegram 桥的懒启动：第一次点开才读 hosts.json、
                     // 起本地终端；之后切回来不再重起。
                     self.term_ensure_hosts();
                     self.term_ensure_local();
                     self.term_apply_size();
+                    self.term_set_focused(true);
                 }
                 Task::none()
             }
@@ -2464,6 +3244,7 @@ impl App {
             }
             Message::HideCreate => {
                 self.show_create = false;
+                self.term_refocus();
                 Task::none()
             }
             Message::CreateUrlsAction(action) => {
@@ -2568,6 +3349,10 @@ impl App {
                             self.settings_draft.term_bg_dark = s;
                             self.apply_settings();
                         }
+                        Some(PickTarget::SettingsNotesDir) => {
+                            self.settings_draft.notes_dir = s;
+                            self.apply_settings();
+                        }
                         Some(PickTarget::TgSaveDir) => {
                             self.tg.save_dir = s.clone();
                             self.tg_send(serde_json::json!({
@@ -2592,6 +3377,7 @@ impl App {
             }
             Message::HideSettings => {
                 self.show_settings = false;
+                self.term_refocus();
                 Task::none()
             }
             Message::SettingsPage(page) => {
@@ -2602,6 +3388,322 @@ impl App {
                 if let Some(slot) = self.settings_collapsed.get_mut(i) {
                     *slot = !*slot;
                 }
+                Task::none()
+            }
+            Message::KeychainSearch(v) => {
+                self.keychain.search = v;
+                Task::none()
+            }
+            Message::KeychainSetupPw(v) => {
+                self.keychain.setup_pw = v;
+                Task::none()
+            }
+            Message::KeychainSetupPw2(v) => {
+                self.keychain.setup_pw2 = v;
+                Task::none()
+            }
+            Message::KeychainSetupSubmit => {
+                let pw = std::mem::take(&mut self.keychain.setup_pw);
+                let pw2 = std::mem::take(&mut self.keychain.setup_pw2);
+                if pw.chars().count() < 8 {
+                    self.keychain.status = "主密码至少 8 位。".to_string();
+                } else if pw != pw2 {
+                    self.keychain.status = "两次输入的主密码不一致。".to_string();
+                } else {
+                    match Vault::create(&pw) {
+                        Ok(vault) => {
+                            self.keychain.vault = Some(vault);
+                            self.keychain.status =
+                                "钥匙串已启用并解锁。主密码忘记无法恢复，请妥善保管。".to_string();
+                        }
+                        Err(e) => self.keychain.status = format!("启用失败：{e}"),
+                    }
+                }
+                Task::none()
+            }
+            Message::KeychainUnlockPw(v) => {
+                self.keychain.unlock_pw = v;
+                Task::none()
+            }
+            Message::KeychainUnlockSubmit => {
+                let pw = std::mem::take(&mut self.keychain.unlock_pw);
+                match Vault::unlock(&pw) {
+                    Ok(vault) => {
+                        self.keychain.vault = Some(vault);
+                        self.keychain.status = "钥匙串已解锁。".to_string();
+                    }
+                    Err(e) => self.keychain.status = format!("解锁失败：{e}"),
+                }
+                Task::none()
+            }
+            Message::KeychainLock => {
+                // 锁定 = 丢弃内存里的主密钥与凭据明文（Zeroizing 清理）。
+                self.keychain.vault = None;
+                self.keychain.form = None;
+                self.keychain.status = "钥匙串已锁定。".to_string();
+                Task::none()
+            }
+            Message::KeychainRefresh => {
+                self.keychain.status = if self.keychain.vault.is_some() {
+                    "已刷新（凭据在内存中，落盘即时加密保存）。".to_string()
+                } else if keychain::vault_exists() {
+                    "钥匙串已锁定，解锁后查看凭据。".to_string()
+                } else {
+                    "尚未设置主密码。".to_string()
+                };
+                Task::none()
+            }
+            Message::KeychainChangeOpen => {
+                self.keychain.change_open = true;
+                self.keychain.change_pw.clear();
+                self.keychain.change_pw2.clear();
+                Task::none()
+            }
+            Message::KeychainChangePw(v) => {
+                self.keychain.change_pw = v;
+                Task::none()
+            }
+            Message::KeychainChangePw2(v) => {
+                self.keychain.change_pw2 = v;
+                Task::none()
+            }
+            Message::KeychainChangeCancel => {
+                self.keychain.change_open = false;
+                self.keychain.change_pw.clear();
+                self.keychain.change_pw2.clear();
+                Task::none()
+            }
+            Message::KeychainChangeSubmit => {
+                let pw = std::mem::take(&mut self.keychain.change_pw);
+                let pw2 = std::mem::take(&mut self.keychain.change_pw2);
+                if pw.chars().count() < 8 {
+                    self.keychain.status = "新主密码至少 8 位。".to_string();
+                } else if pw != pw2 {
+                    self.keychain.status = "两次输入的新主密码不一致。".to_string();
+                } else if let Some(vault) = &mut self.keychain.vault {
+                    match vault.change_password(&pw) {
+                        Ok(()) => {
+                            self.keychain.change_open = false;
+                            self.keychain.status = "主密码已修改，凭据已用新主密码重新加密。".to_string();
+                        }
+                        Err(e) => self.keychain.status = format!("修改失败：{e}"),
+                    }
+                }
+                Task::none()
+            }
+            Message::CredNew => {
+                if self.keychain.vault.is_some() {
+                    self.keychain.form = Some(CredForm {
+                        cred: Credential::new(),
+                        is_new: true,
+                        tab: 0,
+                        show_password: false,
+                        show_expect_password: false,
+                        key_alg: 0,
+                        key_content: text_editor::Content::new(),
+                        error: String::new(),
+                    });
+                }
+                Task::none()
+            }
+            Message::CredEdit(id) => {
+                if let Some(cred) = self
+                    .keychain
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.credentials().iter().find(|c| c.id == id).cloned())
+                {
+                    let key_content = text_editor::Content::with_text(&cred.key_content);
+                    self.keychain.form = Some(CredForm {
+                        cred,
+                        is_new: false,
+                        tab: 0,
+                        show_password: false,
+                        show_expect_password: false,
+                        key_alg: 0,
+                        key_content,
+                        error: String::new(),
+                    });
+                }
+                Task::none()
+            }
+            Message::CredDeleteOpen(id) => {
+                self.keychain.delete_target = Some(id);
+                Task::none()
+            }
+            Message::CredDeleteCancel => {
+                self.keychain.delete_target = None;
+                Task::none()
+            }
+            Message::CredDeleteConfirm => {
+                if let Some(id) = self.keychain.delete_target.take() {
+                    if let Some(vault) = &mut self.keychain.vault {
+                        match vault.remove(&id) {
+                            Ok(()) => {
+                                // 引用它的已保存主机改回手动填写。
+                                let mut changed = false;
+                                for h in &mut self.term.hosts {
+                                    if h.credential_id == id {
+                                        h.credential_id.clear();
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    self.term_save_hosts();
+                                }
+                                if self.term.ssh_form.credential_id == id {
+                                    self.term.ssh_form.credential_id.clear();
+                                }
+                                self.keychain.status = "凭据已删除。".to_string();
+                            }
+                            Err(e) => self.keychain.status = format!("删除失败：{e}"),
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::CredFormCancel => {
+                self.keychain.form = None;
+                Task::none()
+            }
+            Message::CredFormSave => {
+                let mut error = String::new();
+                if let Some(form) = &mut self.keychain.form {
+                    form.cred.key_content = form.key_content.text();
+                    if form.cred.name.trim().is_empty() {
+                        error = "名称不能为空。".to_string();
+                    } else if let Err(e) = keychain::validate_expect(&form.cred) {
+                        error = e;
+                        form.tab = 2;
+                    }
+                    form.error = error.clone();
+                }
+                if error.is_empty() {
+                    if let Some(form) = self.keychain.form.take() {
+                        if let Some(vault) = &mut self.keychain.vault {
+                            match vault.upsert(form.cred) {
+                                Ok(()) => {
+                                    self.keychain.status = "凭据已加密保存。".to_string()
+                                }
+                                Err(e) => {
+                                    self.keychain.status = format!("保存失败：{e}")
+                                }
+                            }
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::CredTab(idx) => {
+                if let Some(form) = &mut self.keychain.form {
+                    form.tab = idx.min(2);
+                }
+                Task::none()
+            }
+            Message::CredField(name, v) => {
+                if let Some(form) = &mut self.keychain.form {
+                    let c = &mut form.cred;
+                    match name {
+                        "name" => c.name = v,
+                        "username" => c.username = v,
+                        "password" => c.password = v,
+                        "key_username" => c.key_username = v,
+                        "key_path" => c.key_path = v,
+                        "key_passphrase" => c.key_passphrase = v,
+                        "expect_username" => c.expect_username = v,
+                        "expect_username_send" => c.expect_username_send = v,
+                        "expect_password" => c.expect_password = v,
+                        "expect_password_send" => c.expect_password_send = v,
+                        _ => {}
+                    }
+                }
+                Task::none()
+            }
+            Message::CredAllowSync(v) => {
+                if let Some(form) = &mut self.keychain.form {
+                    form.cred.allow_sync = v;
+                }
+                Task::none()
+            }
+            Message::CredShowPassword => {
+                if let Some(form) = &mut self.keychain.form {
+                    form.show_password = !form.show_password;
+                }
+                Task::none()
+            }
+            Message::CredShowExpectPassword => {
+                if let Some(form) = &mut self.keychain.form {
+                    form.show_expect_password = !form.show_expect_password;
+                }
+                Task::none()
+            }
+            Message::CredKeyAlg(idx) => {
+                if let Some(form) = &mut self.keychain.form {
+                    form.key_alg = idx.min(3);
+                }
+                Task::none()
+            }
+            Message::CredGenerateKey => {
+                // RSA 3072 生成要数秒，放后台任务不卡界面。
+                if let Some(form) = &mut self.keychain.form {
+                    form.error = "正在生成密钥…".to_string();
+                    let alg = CRED_KEY_ALGS[form.key_alg.min(3)].1;
+                    Task::perform(
+                        async move { keychain::generate_keypair(alg) },
+                        Message::CredGenerated,
+                    )
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CredGenerated(result) => {
+                let mut task = Task::none();
+                if let Some(form) = &mut self.keychain.form {
+                    match result {
+                        Ok((private, public)) => {
+                            form.key_content = text_editor::Content::with_text(&private);
+                            form.cred.key_content = private;
+                            form.error = "密钥已生成，私钥已填入表单，公钥已复制到剪贴板。保存凭据后私钥加密落盘。".to_string();
+                            task = iced::clipboard::write(public);
+                        }
+                        Err(e) => form.error = format!("生成密钥失败：{e}"),
+                    }
+                }
+                task
+            }
+            Message::CredKeyContentEdit(action) => {
+                if let Some(form) = &mut self.keychain.form {
+                    form.key_content.perform(action);
+                }
+                Task::none()
+            }
+            Message::CredPickKeyPath => Task::perform(
+                rfd::AsyncFileDialog::new().pick_file(),
+                |h| Message::CredKeyPathPicked(h.map(|h| h.path().to_path_buf())),
+            ),
+            Message::CredKeyPathPicked(path) => {
+                if let (Some(p), Some(form)) = (path, &mut self.keychain.form) {
+                    form.cred.key_path = p.to_string_lossy().to_string();
+                }
+                Task::none()
+            }
+            Message::TermSshCredential(id) => {
+                self.term.ssh_form.credential_id = id;
+                Task::none()
+            }
+            Message::SetNotesDir(v) => {
+                self.settings_draft.notes_dir = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetNotesDefaultView(v) => {
+                self.settings_draft.notes_default_view = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetNotesCodeFont(v) => {
+                self.settings_draft.notes_code_font = v;
+                self.apply_settings();
                 Task::none()
             }
             Message::SetLanguage(v) => {
@@ -2635,6 +3737,498 @@ impl App {
                     self.settings_draft.term_theme_light = id;
                 }
                 self.apply_settings();
+                Task::none()
+            }
+            Message::TermOptBool(key, v) => {
+                let d = &mut self.settings_draft;
+                match key {
+                    "cursor_blink" => d.term_cursor_blink = v,
+                    "same_text" => d.term_same_text_highlight = v,
+                    "line_numbers" => d.term_line_numbers = v,
+                    "timestamps" => d.term_timestamps = v,
+                    "auto_log" => d.term_auto_log = v,
+                    "auto_copy" => d.term_auto_copy = v,
+                    "middle_paste" => d.term_middle_paste = v,
+                    "right_paste" => d.term_right_paste = v,
+                    "paste_image" => d.term_paste_image_upload = v,
+                    "path_sync" => d.term_path_sync = v,
+                    "autocomplete" => d.term_cmd_autocomplete = v,
+                    "suggestion_popup" => d.term_suggestion_popup = v,
+                    "record_history" => d.term_record_typed_history = v,
+                    "multiline_confirm" => d.term_multiline_paste_confirm = v,
+                    "dangerous_confirm" => d.term_dangerous_confirm = v,
+                    "wheel_arrows" => d.term_wheel_arrows = v,
+                    "notify_sound" => d.term_notify_sound = v,
+                    _ => {}
+                }
+                self.apply_settings();
+                Task::none()
+            }
+            Message::TermOptF32(key, v) => {
+                match key {
+                    "line_height" => {
+                        self.settings_draft.term_line_height =
+                            crate::term_logic::clamp_line_height(v)
+                    }
+                    "suggestion_opacity" => {
+                        self.settings_draft.term_suggestion_opacity =
+                            crate::term_logic::clamp_opacity(v)
+                    }
+                    _ => {}
+                }
+                self.apply_settings();
+                Task::none()
+            }
+            Message::TermOptUsize(key, v) => {
+                if key == "scrollback" {
+                    self.settings_draft.term_scrollback =
+                        crate::term_logic::clamp_scrollback(v);
+                }
+                self.apply_settings();
+                Task::none()
+            }
+            Message::TermOptString(key, v) => {
+                let d = &mut self.settings_draft;
+                match key {
+                    "theme_mode" => d.term_theme_mode = v,
+                    "encoding" => {
+                        if crate::term_logic::is_valid_encoding(&v) {
+                            d.term_encoding = v;
+                        }
+                    }
+                    "notify_timing" => d.term_notify_timing = v,
+                    "default_shell" => d.term_default_shell = v,
+                    _ => {}
+                }
+                self.apply_settings();
+                Task::none()
+            }
+            Message::TermTestNotify => {
+                self.term_system_notify("HapCD 测试通知", "终端系统通知工作正常。", true);
+                Task::none()
+            }
+            Message::TermCopyCodexConfig => {
+                return iced::clipboard::write(
+                    "[tui]\nnotifications = true\nnotification_method = \"osc9\"\nnotification_condition = \"always\"\n"
+                        .to_string(),
+                );
+            }
+            Message::CustomShellAdd => {
+                self.settings_draft.term_custom_shells.push(yt::CustomShell {
+                    name: String::new(),
+                    command: String::new(),
+                });
+                self.apply_settings();
+                Task::none()
+            }
+            Message::CustomShellRemove(i) => {
+                if i < self.settings_draft.term_custom_shells.len() {
+                    self.settings_draft.term_custom_shells.remove(i);
+                    self.apply_settings();
+                }
+                Task::none()
+            }
+            Message::CustomShellName(i, v) => {
+                if let Some(c) = self.settings_draft.term_custom_shells.get_mut(i) {
+                    c.name = v;
+                    self.apply_settings();
+                }
+                Task::none()
+            }
+            Message::CustomShellCommand(i, v) => {
+                if let Some(c) = self.settings_draft.term_custom_shells.get_mut(i) {
+                    c.command = crate::term_logic::resolve_app_executable(&v);
+                    self.apply_settings();
+                }
+                Task::none()
+            }
+            Message::TermContextClose => {
+                self.term_menu_event(MenuEvent::LeftPressOutside);
+                // 点菜单外关菜单：那一下点在画布上，焦点回终端。
+                self.term.compose.focused = false;
+                self.term_set_focused(true);
+                Task::none()
+            }
+            Message::TermContextAction(action) => {
+                // 子菜单展开不关菜单，其余条目点击即关。
+                if action == "transfer" {
+                    self.term.menu_sub_transfer = !self.term.menu_sub_transfer;
+                    return Task::none();
+                }
+                self.term_menu_event(MenuEvent::ItemClick);
+                // 0.14.2：菜单动作后焦点回终端（查找/撰写/上传
+                // 自己转移焦点，文件面板在 FilesToggle 里还）。
+                // 旧代码动作后不还焦点，点菜单项时画布先收到
+                // 画布外左键按下发 Focus(false)，之后 accept_input
+                // 又挡住点画布 refocus，终端假死。
+                if !matches!(action, "find" | "compose" | "upload") {
+                    self.term.compose.focused = false;
+                    self.term_set_focused(true);
+                }
+                match action {
+                    "copy" => {
+                        if let Some(session) = self.term.sessions.active() {
+                            if let Some(text) = session.term.selection_text() {
+                                return iced::clipboard::write(text);
+                            }
+                        }
+                    }
+                    "paste" => {
+                        return iced::clipboard::read().map(Message::TermPasteClipboard);
+                    }
+                    "select_all" => {
+                        if let Some(session) = self.term.sessions.active() {
+                            let (cols, rows) = (session.term.cols(), session.term.rows());
+                            session.term.selection_start(0, 0, 0);
+                            session
+                                .term
+                                .selection_update(cols.saturating_sub(1) as usize, rows.saturating_sub(1) as usize);
+                        }
+                    }
+                    "clear" => self.term_send_bytes(vec![0x0c]),
+                    "find" => return self.update(Message::TermFindOpen),
+                    "record" => self.term_toggle_recording(),
+                    "compose" => return self.update(Message::ComposeToggle),
+                    "files" => return self.update(Message::FilesToggle),
+                    "upload" => {
+                        // 上传文件到当前远程目录（选文件后走 SFTP）。
+                        return Task::perform(
+                            rfd::AsyncFileDialog::new().pick_file(),
+                            |picked| {
+                                Message::TermUploadPicked(
+                                    picked.map(|f| f.path().to_path_buf()),
+                                )
+                            },
+                        );
+                    }
+                    "download" => self.files_download_selected(),
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::TermUploadPicked(path) => {
+                if let Some(local) = path {
+                    self.files_upload_path(local);
+                }
+                self.term_refocus();
+                Task::none()
+            }
+            // ---- 0.14.0 查找 ----
+            Message::TermFindOpen => {
+                self.term.find = Some(FindUi {
+                    query: String::new(),
+                    matches: Vec::new(),
+                    current: None,
+                });
+                iced::widget::operation::focus(iced::widget::Id::new("term-find-input"))
+            }
+            Message::TermFindInput(q) => {
+                self.term_find_refresh(q);
+                Task::none()
+            }
+            Message::TermFindStep(forward) => {
+                self.term_find_step(forward);
+                Task::none()
+            }
+            Message::TermFindClose => {
+                self.term.find = None;
+                if let Some(session) = self.term.sessions.active() {
+                    session.term.selection_clear();
+                    session.term.scroll_to_bottom();
+                }
+                self.term_set_focused(true);
+                Task::none()
+            }
+            // ---- 0.14.0 撰写窗格 ----
+            Message::ComposeToggle => {
+                self.term.compose.open = !self.term.compose.open;
+                if self.term.compose.open {
+                    self.term.compose.focused = true;
+                    self.compose_ensure_loaded();
+                    self.term_apply_size();
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        "compose-input",
+                    ));
+                }
+                self.term.compose.focused = false;
+                self.term_apply_size();
+                self.term_set_focused(true);
+                Task::none()
+            }
+            Message::ComposeEdit(action) => {
+                self.compose_edit(action);
+                Task::none()
+            }
+            Message::ComposeSend => {
+                self.compose_send();
+                Task::none()
+            }
+            Message::ComposeEnterKey(shift) => {
+                if self.term.compose.open && self.term.compose.focused {
+                    if shift {
+                        self.term
+                            .compose
+                            .content
+                            .perform(text_editor::Action::Edit(text_editor::Edit::Enter));
+                    } else {
+                        self.compose_send();
+                    }
+                }
+                Task::none()
+            }
+            Message::ComposeHistoryKey(up) => {
+                if self.term.compose.open && self.term.compose.focused {
+                    self.compose_history_key(up);
+                }
+                Task::none()
+            }
+            Message::ComposeCtrlC => {
+                self.term_send_bytes(vec![0x03]);
+                Task::none()
+            }
+            Message::ComposeSnippetsToggle => {
+                self.compose_ensure_loaded();
+                self.term.compose.snippets_open = !self.term.compose.snippets_open;
+                Task::none()
+            }
+            Message::ComposeSnippetName(v) => {
+                self.term.compose.snippet_name = v;
+                Task::none()
+            }
+            Message::ComposeSnippetSave => {
+                self.compose_snippet_save();
+                Task::none()
+            }
+            Message::ComposeSnippetInsert(i) => {
+                if let Some(snippet) = self.term.compose.snippets.get(i).cloned() {
+                    let cur = self.term.compose.content.text();
+                    let text = if cur.trim().is_empty() {
+                        snippet.text.clone()
+                    } else {
+                        format!("{cur}\n{}", snippet.text)
+                    };
+                    self.term.compose.content = text_editor::Content::with_text(&text);
+                    self.term.compose.hist_pos = None;
+                    self.term.compose.status = format!("已插入片段「{}」", snippet.name);
+                }
+                Task::none()
+            }
+            Message::ComposeSnippetDelete(i) => {
+                if i < self.term.compose.snippets.len() {
+                    self.term.compose.snippets.remove(i);
+                    self.compose_save_snippets();
+                }
+                Task::none()
+            }
+            // ---- 0.14.0 文件面板 ----
+            Message::FilesToggle => {
+                let mut auth = self.store.auth.clone();
+                auth.files_panel_open = !auth.files_panel_open;
+                self.store.set_auth(auth);
+                self.settings_draft.files_panel_open = self.store.auth.files_panel_open;
+                if self.store.auth.files_panel_open {
+                    self.files_rebind();
+                }
+                self.term_apply_size();
+                // 开关按钮在画布外，点它画布已失焦；开关后焦点
+                // 回终端（要操作面板再点面板即可）。
+                self.term.compose.focused = false;
+                self.term_set_focused(true);
+                Task::none()
+            }
+            Message::FilesDragStart => {
+                self.term.files.dragging = true;
+                Task::none()
+            }
+            Message::FilesDragMove(x) => {
+                if self.term.files.dragging {
+                    // 面板贴右边缘：宽 = 窗口宽 - 光标 x - 右 padding。
+                    let w = (self.term.window_size.width - x - PAGE_PADDING)
+                        .clamp(220.0, 520.0);
+                    let mut auth = self.store.auth.clone();
+                    auth.files_panel_width = w;
+                    self.store.set_auth(auth);
+                    self.settings_draft.files_panel_width = w;
+                    self.term_apply_size();
+                }
+                Task::none()
+            }
+            Message::FilesSelect(i) => {
+                self.term.files.selected = Some(i);
+                self.term.files.ctx_row = None;
+                Task::none()
+            }
+            Message::FilesOpen(i) => {
+                self.files_open(i);
+                Task::none()
+            }
+            Message::FilesUp => {
+                self.files_navigate_up();
+                Task::none()
+            }
+            Message::FilesBack => {
+                self.files_history_nav(true);
+                Task::none()
+            }
+            Message::FilesForward => {
+                self.files_history_nav(false);
+                Task::none()
+            }
+            Message::FilesHome => {
+                self.files_go_home();
+                Task::none()
+            }
+            Message::FilesRefresh => {
+                self.files_refresh();
+                Task::none()
+            }
+            Message::FilesShowHidden(show) => {
+                let mut auth = self.store.auth.clone();
+                auth.sftp_show_hidden = show;
+                self.store.set_auth(auth);
+                self.settings_draft.sftp_show_hidden = show;
+                self.files_refresh();
+                self.sftp_refresh_local();
+                Task::none()
+            }
+            Message::FilesFollow(follow) => {
+                let mut auth = self.store.auth.clone();
+                auth.files_follow_cwd = follow;
+                self.store.set_auth(auth);
+                self.settings_draft.files_follow_cwd = follow;
+                if follow {
+                    self.files_follow_now();
+                }
+                Task::none()
+            }
+            Message::FilesSort(sort) => {
+                if self.term.files.sort == sort {
+                    self.term.files.descending = !self.term.files.descending;
+                } else {
+                    self.term.files.sort = sort;
+                    self.term.files.descending = sort == PanelSort::Size;
+                }
+                self.files_resort();
+                Task::none()
+            }
+            Message::FilesCtx(i) => {
+                self.term.files.selected = Some(i);
+                self.term.files.ctx_row =
+                    if self.term.files.ctx_row == Some(i) { None } else { Some(i) };
+                Task::none()
+            }
+            Message::FilesCtxAction(action) => {
+                self.term.files.ctx_row = None;
+                match action {
+                    "rename" => {
+                        if let Some(entry) = self.files_selected_entry() {
+                            self.term.files.rename_text = entry.name.clone();
+                            self.term.files.rename_of = Some(entry.name);
+                        }
+                        Task::none()
+                    }
+                    "delete" => {
+                        if let Some(entry) = self.files_selected_entry() {
+                            self.term.files.delete_of = Some((entry.name, entry.is_dir));
+                        }
+                        Task::none()
+                    }
+                    "copy_path" => {
+                        if let Some(path) = self.files_selected_path() {
+                            return iced::clipboard::write(path);
+                        }
+                        Task::none()
+                    }
+                    "reveal" => {
+                        if let Some(path) = self.files_selected_path() {
+                            reveal_in_file_manager(std::path::Path::new(&path));
+                        }
+                        Task::none()
+                    }
+                    "open" => {
+                        if let Some(i) = self.term.files.selected {
+                            self.files_open(i);
+                        }
+                        Task::none()
+                    }
+                    _ => Task::none(),
+                }
+            }
+            Message::FilesNewKind(kind) => {
+                self.term.files.new_kind = kind;
+                self.term.files.new_name.clear();
+                Task::none()
+            }
+            Message::FilesNewName(v) => {
+                self.term.files.new_name = v;
+                Task::none()
+            }
+            Message::FilesNewSubmit => {
+                self.files_new_submit();
+                Task::none()
+            }
+            Message::FilesRenameText(v) => {
+                self.term.files.rename_text = v;
+                Task::none()
+            }
+            Message::FilesRenameSubmit => {
+                self.files_rename_submit();
+                Task::none()
+            }
+            Message::FilesRenameCancel => {
+                self.term.files.rename_of = None;
+                Task::none()
+            }
+            Message::FilesDeleteConfirm => {
+                self.files_delete_confirm();
+                Task::none()
+            }
+            Message::FilesDeleteCancel => {
+                self.term.files.delete_of = None;
+                Task::none()
+            }
+            Message::TermConfirmYes => {
+                let was_compose =
+                    matches!(self.term.confirm, Some(TermConfirm::Compose(..)));
+                match self.term.confirm.take() {
+                    Some(TermConfirm::MultilinePaste(text)) => {
+                        self.term_paste_text(&text);
+                    }
+                    Some(TermConfirm::Dangerous(line, _)) => {
+                        self.term_record_history(&line);
+                        self.term_send_bytes(vec![b'\r']);
+                        self.term.typed_line.clear();
+                    }
+                    Some(TermConfirm::Compose(text, _)) => {
+                        self.compose_do_send(&text);
+                    }
+                    None => {}
+                }
+                if was_compose && self.term.compose.open {
+                    self.term.compose.focused = true;
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        "compose-input",
+                    ));
+                }
+                self.term_refocus();
+                Task::none()
+            }
+            Message::TermConfirmNo => {
+                // 高危取消：Ctrl+U 清掉已键入行；多行粘贴取消：什么都不发。
+                if matches!(self.term.confirm, Some(TermConfirm::Dangerous(..))) {
+                    self.term_send_bytes(vec![0x15]);
+                    self.term.typed_line.clear();
+                }
+                let was_compose =
+                    matches!(self.term.confirm, Some(TermConfirm::Compose(..)));
+                self.term.confirm = None;
+                if was_compose && self.term.compose.open {
+                    self.term.compose.focused = true;
+                    return iced::widget::operation::focus(iced::widget::Id::new(
+                        "compose-input",
+                    ));
+                }
+                self.term_refocus();
                 Task::none()
             }
             Message::SetTermFontFamily(v) => {
@@ -2716,6 +4310,59 @@ impl App {
                 if self.term.sftp.connected {
                     self.sftp_spawn_list();
                 }
+                Task::none()
+            }
+            Message::SetSftpDirectTransfer(v) => {
+                self.settings_draft.sftp_direct_transfer = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetSftpFolderMerge(v) => {
+                self.settings_draft.sftp_folder_merge = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetSftpFileOverwrite(v) => {
+                self.settings_draft.sftp_file_overwrite = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetSftpDefaultLocalDir(v) => {
+                self.settings_draft.sftp_default_local_dir = v;
+                self.apply_settings();
+                // 立刻按新默认目录切本地栏（不存在回退家目录+提示）。
+                self.sftp_apply_default_local_dir();
+                Task::none()
+            }
+            Message::SetSftpEditorOpenMode(v) => {
+                self.settings_draft.sftp_editor_open_mode = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetSftpEditorDisplay(v) => {
+                self.settings_draft.sftp_editor_display = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetSftpExternalEditor(v) => {
+                self.settings_draft.sftp_external_editor =
+                    if v == "无偏好" { String::new() } else { v };
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetSftpExternalAutoUpload(v) => {
+                self.settings_draft.sftp_external_auto_upload = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetSftpEditorCheckRemote(v) => {
+                self.settings_draft.sftp_editor_check_remote = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetSftpEditorMaxMib(v) => {
+                self.settings_draft.sftp_editor_max_mib = v.clamp(1, 1024);
+                self.apply_settings();
                 Task::none()
             }
             Message::SettingsNewLocalTerminal => {
@@ -2841,19 +4488,13 @@ impl App {
                 reveal_in_file_manager(std::path::Path::new(&path));
                 Task::none()
             }
-            // ---- 扩展页（第三阶段） ----
+            // ---- 浏览器扩展（设置·下载子页，0.14.1 迁入） ----
             Message::ExtBrowser(idx) => {
                 self.ext_browser = idx;
                 Task::none()
             }
             Message::InstallExtension => {
                 self.install_extension();
-                Task::none()
-            }
-            Message::ExtServeAutostart(v) => {
-                let mut auth = self.store.auth.clone();
-                auth.serve_autostart = v;
-                self.store.set_auth(auth);
                 Task::none()
             }
             // ---- 剪贴板监听（第三阶段） ----
@@ -3198,7 +4839,7 @@ impl App {
                 if self.term.sftp_panel_open {
                     self.sftp_rebind_if_needed();
                 } else {
-                    self.term.focused = true;
+                    self.term_set_focused(true);
                 }
                 self.term_apply_size();
                 Task::none()
@@ -3206,8 +4847,15 @@ impl App {
             Message::TermNewLocal => {
                 // 只新增一个本地终端，不关已有的（0.3.0 多会话）。
                 // spawn 失败（没有 PTY / 没有 shell）时报中文错。
+                self.term_focus_leave_active();
                 let (cols, rows) = self.term_size();
-                let spawned = match self.term.sessions.spawn_local(cols as u32, rows as u32) {
+                let shell = self.term_default_shell_cmd();
+                let spawned = match self.term.sessions.spawn_local_with(
+                    cols as u32,
+                    rows as u32,
+                    shell.as_deref(),
+                    None,
+                ) {
                     Ok(_) => {
                         self.term.status_line = "已新建本地终端".to_string();
                         true
@@ -3225,15 +4873,22 @@ impl App {
                 }
                 self.term_apply_size();
                 if spawned {
-                    self.term.focused = true;
+                    self.term_focus_new_active();
                     self.term_tabs_scroll_one_tab()
                 } else {
+                    // 没建成：焦点还给原活动会话。
+                    self.term_focus_new_active();
                     Task::none()
                 }
             }
             Message::TermSessionSwitch(id) => {
-                self.term.sessions.switch(id);
-                self.term.focused = true;
+                self.term.context_menu = None;
+                if self.term.sessions.active_id != Some(id) {
+                    self.term_focus_leave_active();
+                }
+                if self.term.sessions.switch(id) {
+                    self.term_focus_new_active();
+                }
                 // 刚切出来的会话按当前窗口尺寸对齐一次格子（窗口可能
                 // 在别的页签时变过，虽然 resize 事件一般已经对齐过）。
                 let (cols, rows) = self.term_size();
@@ -3258,9 +4913,12 @@ impl App {
                     self.sftp_shutdown();
                     self.sftp_maybe_open();
                 }
+                self.term.find = None;
+                self.files_rebind();
                 Task::none()
             }
             Message::TermSessionClose(id) => {
+                self.term.context_menu = None;
                 self.term_close_session(id);
                 Task::none()
             }
@@ -3356,6 +5014,7 @@ impl App {
                     self.term.ssh_form.host = h.host;
                     self.term.ssh_form.port = h.port.to_string();
                     self.term.ssh_form.user = h.user;
+                    self.term.ssh_form.credential_id = h.credential_id;
                     self.term_ssh_connect();
                     self.term_tabs_scroll_one_tab()
                 } else {
@@ -3395,23 +5054,45 @@ impl App {
                 ]));
                 Task::none()
             }
-            Message::TermScroll(delta) => {
-                // 滚轮只滚当前选中的会话（canvas 包在 mouse_area 里，
-                // 看得见的那个才收得到滚轮事件；0.10.3 面板开着时
-                // 画布在上半部照常可见，滚轮照常滚历史）。
-                if delta != 0 {
-                    if let Some(term) = self.term.sessions.active_term() {
-                        term.scroll_lines(delta);
-                    }
-                }
-                Task::none()
-            }
             Message::TermKey(key, modifiers, physical_key) => {
                 // Cmd+B（macOS）/ Ctrl+B（Windows/Linux）先拦下来收放
                 // 主机边栏，不往终端里发字符；只在终端页、没有任何弹窗
                 // 打开时才响应。文本输入框有焦点时按键本来就被输入框
                 // 吃掉、到不了这里（和下面转发给终端同一套机制），所以
                 // 在搜索框 / 新建主机弹窗里按 Cmd+B 不会误触发。
+                if self.term.context_menu.is_some()
+                    && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                {
+                    self.term_menu_event(MenuEvent::Escape);
+                    return Task::none();
+                }
+                // 0.14.0：Esc 先关查找条；⌘F 查找、⇧⌘E 撰写窗格、
+                // ⇧⌘K 清屏（⌘K 仍是命令面板）。只在终端页。
+                if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                    && self.term.find.is_some()
+                {
+                    return self.update(Message::TermFindClose);
+                }
+                if self.page == Page::Terminal
+                    && modifiers.command()
+                    && !modifiers.alt()
+                    && !self.modal_open()
+                {
+                    use keyboard::key::{Code, Physical};
+                    match physical_key {
+                        Physical::Code(Code::KeyF) if !modifiers.shift() => {
+                            return self.update(Message::TermFindOpen);
+                        }
+                        Physical::Code(Code::KeyE) if modifiers.shift() => {
+                            return self.update(Message::ComposeToggle);
+                        }
+                        Physical::Code(Code::KeyK) if modifiers.shift() => {
+                            self.term_send_bytes(vec![0x0c]);
+                            return Task::none();
+                        }
+                        _ => {}
+                    }
+                }
                 let modal_open = self.modal_open();
                 // 守卫收窄（0.9.5）：这条订阅路径只剩应用级键。命令面板
                 // 开着时只吞其专属键（Esc 关面板，其余应用快捷键不穿透
@@ -3421,6 +5102,7 @@ impl App {
                 if self.palette_open {
                     if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
                         self.palette_open = false;
+                        self.term_refocus();
                     }
                     return Task::none();
                 }
@@ -3431,10 +5113,11 @@ impl App {
                         || is_help_key(&key, modifiers, physical_key)
                     {
                         self.show_shortcuts = false;
+                        self.term_refocus();
                     }
                     return Task::none();
                 }
-                // ⌘K/⌘J/⌘N/⌘V/⌘T/⌘1-4：阻塞弹窗（SSH 提问/SFTP 提问）开着时不响应。
+                // ⌘K/⌘N/⌘V/⌘T/⌘S/⌘1-5：阻塞弹窗（SSH 提问/SFTP 提问）开着时不响应。
                 // 焦点守卫靠 keyboard::listen() 的 Ignored 语义：文本输入框
                 // （含 text_editor）有焦点时按键被输入框吃掉、到不了这里，
                 // 所以 ⌘V 在搜索框/TG 登录字段/新建表单里仍是原生粘贴，
@@ -3443,6 +5126,9 @@ impl App {
                 if !blocking && modifiers.command() && !modifiers.alt() {
                     use keyboard::key::Code;
                     let code = shell_shortcut_code(&key, physical_key);
+                    if code.is_some() {
+                        self.term.context_menu = None;
+                    }
                     match code {
                         Some(Code::KeyK) => {
                             self.palette_open = true;
@@ -3450,11 +5136,6 @@ impl App {
                             return iced::widget::operation::focus(
                                 iced::widget::Id::new("palette-input"),
                             );
-                        }
-                        Some(Code::KeyJ) => {
-                            self.show_panel = !self.show_panel;
-                            self.term_apply_size();
-                            return Task::none();
                         }
                         Some(Code::KeyN) => {
                             self.create_form = CreateForm::fresh(&self.store.auth);
@@ -3470,10 +5151,25 @@ impl App {
                                 return Task::none();
                             }
                             self.page = Page::Terminal;
-                            self.term.focused = true;
                             self.term_ensure_hosts();
                             self.term_apply_size();
                             return self.update(Message::TermNewLocal);
+                        }
+                        Some(Code::KeyC) => {
+                            // ⌘C（macOS）复制终端选区；无选区不做事
+                            //（绝不发 SIGINT）。非 macOS Ctrl+C 已在
+                            // 画布捕获进 shell，到不了这里。
+                            if self.page == Page::Terminal && self.term.focused {
+                                if let Some(text) = self
+                                    .term
+                                    .sessions
+                                    .active()
+                                    .and_then(|s| s.term.selection_text())
+                                {
+                                    return iced::clipboard::write(text);
+                                }
+                            }
+                            return Task::none();
                         }
                         Some(Code::KeyV) => {
                             // 弹窗开着时粘贴归表单（焦点不在输入框时也不抢）。
@@ -3485,22 +5181,24 @@ impl App {
                             // 点过面板画布已失焦，走建任务分类）；
                             // 其余页面读剪贴板分类建任务。
                             if self.page == Page::Terminal && self.term.focused {
-                                self.term.focused = true;
                                 return iced::clipboard::read()
                                     .map(Message::TermPasteClipboard);
                             }
                             return iced::clipboard::read().map(Message::PasteClipboard);
                         }
                         Some(Code::Digit1) => {
+                            if self.page == Page::Terminal {
+                                self.term_set_focused(false);
+                            }
                             self.page = Page::Tasks;
                             return Task::none();
                         }
                         Some(Code::Digit2) => {
                             self.page = Page::Terminal;
-                            self.term.focused = true;
                             self.term_ensure_hosts();
                             self.term_ensure_local();
                             self.term_apply_size();
+                            self.term_set_focused(true);
                             return Task::none();
                         }
                         Some(Code::Digit3) => {
@@ -3515,7 +5213,33 @@ impl App {
                             return Task::none();
                         }
                         Some(Code::Digit4) => {
+                            if self.page == Page::Terminal {
+                                self.term_set_focused(false);
+                            }
                             self.page = Page::Activity;
+                            return Task::none();
+                        }
+                        Some(Code::Digit5) => {
+                            if self.page == Page::Terminal {
+                                self.term_set_focused(false);
+                            }
+                            self.page = Page::Notes;
+                            self.notes_ensure();
+                            return Task::none();
+                        }
+                        Some(Code::Digit6) => {
+                            if self.page == Page::Terminal {
+                                self.term_set_focused(false);
+                            }
+                            self.page = Page::Keychain;
+                            return Task::none();
+                        }
+                        Some(Code::KeyS) => {
+                            // ⌘S 保存笔记（只在笔记页；终端里 Ctrl+S
+                            // 是 XOFF 流控，画布已放行到这里也不能抢）。
+                            if self.page == Page::Notes && !modal_open {
+                                self.notes_save();
+                            }
                             return Task::none();
                         }
                         _ => {}
@@ -3525,7 +5249,11 @@ impl App {
                 //（终端里 ? 要正常打进 shell；输入框聚焦时按键到不了这里）。
                 if !blocking
                     && !modal_open
-                    && !self.term_accept_input()
+                    && term_input_decision(
+                        self.page == Page::Terminal,
+                        self.overlay_open(),
+                        self.term.focused,
+                    ) != TermInputDecision::Forward
                     && is_help_key(&key, modifiers, physical_key)
                 {
                     self.show_shortcuts = true;
@@ -3617,9 +5345,10 @@ impl App {
                         if let Ok(path) =
                             join_remote_path(&self.term.sftp.remote_dir.clone(), &name)
                         {
-                            self.term.sftp.remote_dir = path;
+                            self.term.sftp.remote_dir = path.clone();
                             self.term.sftp.remote_selected = None;
                             self.sftp_spawn_list();
+                            self.term_path_sync_cd(&path);
                         }
                     }
                 }
@@ -3628,9 +5357,10 @@ impl App {
             Message::SftpRemoteUp => {
                 if let Ok(parent) = remote_parent(&self.term.sftp.remote_dir.clone()) {
                     if parent != self.term.sftp.remote_dir {
-                        self.term.sftp.remote_dir = parent;
+                        self.term.sftp.remote_dir = parent.clone();
                         self.term.sftp.remote_selected = None;
                         self.sftp_spawn_list();
+                        self.term_path_sync_cd(&parent);
                     }
                 }
                 Task::none()
@@ -3674,7 +5404,334 @@ impl App {
                 self.sftp_answer_question(TransferChoice::Cancel);
                 Task::none()
             }
+            Message::SftpRemoteOpen(i) => {
+                self.term.sftp.remote_selected = Some(i);
+                self.sftp_remote_open_selected();
+                Task::none()
+            }
+            Message::SftpEditBuiltin => {
+                self.sftp_edit_selected(false);
+                Task::none()
+            }
+            Message::SftpEditExternal => {
+                self.sftp_edit_selected(true);
+                Task::none()
+            }
+            Message::SftpEditorAction(action) => {
+                if let Some(editor) = &mut self.term.sftp.editor {
+                    let is_edit = action.is_edit();
+                    editor.content.perform(action);
+                    if is_edit {
+                        editor.dirty = true;
+                        editor.status = "未保存".to_string();
+                    }
+                }
+                Task::none()
+            }
+            Message::SftpEditorSave => {
+                self.sftp_editor_save(false);
+                Task::none()
+            }
+            Message::SftpEditorSaveForce => {
+                self.sftp_editor_save(true);
+                Task::none()
+            }
+            Message::SftpEditorClose => {
+                self.term.sftp.editor = None;
+                Task::none()
+            }
+            Message::SftpExternalUploadForce => {
+                if let Some((remote, temp)) = self.term.sftp.external_confirm.take() {
+                    self.sftp_external_upload(&remote, &temp, true);
+                }
+                Task::none()
+            }
+            Message::SftpExternalUploadCancel => {
+                self.term.sftp.external_confirm = None;
+                self.term.sftp.notice = "已取消上传，远程文件未改动。".to_string();
+                Task::none()
+            }
+            Message::SftpCopyToOpen => {
+                self.term.sftp.copy_to_open = true;
+                Task::none()
+            }
+            Message::SftpCopyToCancel => {
+                self.term.sftp.copy_to_open = false;
+                Task::none()
+            }
+            Message::SftpCopyToSession(id) => {
+                self.term.sftp.copy_to_open = false;
+                self.sftp_copy_to_session(id);
+                Task::none()
+            }
+            // ---- 笔记（0.11.0） ----
+            Message::NoteSelect(file) => {
+                self.notes_select(&file);
+                Task::none()
+            }
+            Message::NoteNew => {
+                self.notes_flush();
+                match notes::create_note(&self.notes_dir_path()) {
+                    Ok(file) => {
+                        self.notes_reload();
+                        self.notes_select(&file);
+                        self.notes.source_mode = true;
+                    }
+                    Err(e) => self.notes.status = format!("新建失败：{e}"),
+                }
+                Task::none()
+            }
+            Message::NoteRefresh => {
+                self.notes_flush();
+                self.notes_reload();
+                // 当前笔记被外部删掉时切到第一篇（或空态）。
+                if let Some(sel) = self.notes.selected.clone() {
+                    if !self.notes.notes.iter().any(|n| n.file_name == sel) {
+                        self.notes.selected = None;
+                        if let Some(first) = self.notes.notes.first().map(|n| n.file_name.clone())
+                        {
+                            self.notes_select(&first);
+                        } else {
+                            self.notes.content = text_editor::Content::new();
+                            self.notes.saved_text = String::new();
+                        }
+                    } else {
+                        // 外部改过内容：重新读入（本地未保存的已在上面落盘）。
+                        self.notes_select(&sel);
+                    }
+                }
+                Task::none()
+            }
+            Message::NoteSearch(q) => {
+                self.notes.search = q;
+                Task::none()
+            }
+            Message::NoteEdit(action) => {
+                let is_edit = matches!(action, text_editor::Action::Edit(_));
+                self.notes.content.perform(action);
+                if is_edit {
+                    self.notes.last_edit = Some(Instant::now());
+                    self.notes.status = if self.store.auth.notes_autosave {
+                        "未保存".to_string()
+                    } else {
+                        "未保存（点保存或 ⌘S）".to_string()
+                    };
+                }
+                Task::none()
+            }
+            Message::NoteToggleSource(source) => {
+                self.notes.source_mode = source;
+                Task::none()
+            }
+            Message::NoteSave => {
+                self.notes_save();
+                Task::none()
+            }
+            Message::NoteAutosaveToggle(on) => {
+                let mut auth = self.store.auth.clone();
+                auth.notes_autosave = on;
+                self.store.set_auth(auth);
+                if on {
+                    // 打开自动保存时把手头未保存的立刻落盘。
+                    self.notes_flush();
+                }
+                Task::none()
+            }
+            Message::NoteOutlineToggle => {
+                let mut auth = self.store.auth.clone();
+                auth.notes_outline_open = !auth.notes_outline_open;
+                self.store.set_auth(auth);
+                Task::none()
+            }
+            Message::NoteOutlineJump(line) => self.notes_outline_jump(line),
+            Message::NoteOpenLink(url) => {
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    open_dir(std::path::Path::new(&url));
+                }
+                Task::none()
+            }
+            Message::NoteRenameOpen(file) => {
+                self.notes.rename_text = self
+                    .notes
+                    .notes
+                    .iter()
+                    .find(|n| n.file_name == file)
+                    .map(|n| n.title.clone())
+                    .unwrap_or_default();
+                self.notes.rename_target = Some(file);
+                iced::widget::operation::focus(iced::widget::Id::new("note-rename-input"))
+            }
+            Message::NoteRenameText(t) => {
+                self.notes.rename_text = t;
+                Task::none()
+            }
+            Message::NoteRenameSubmit => {
+                if let Some(old) = self.notes.rename_target.take() {
+                    self.notes_flush();
+                    match notes::rename_note(&self.notes_dir_path(), &old, &self.notes.rename_text) {
+                        Ok(new_file) => {
+                            let was_selected = self.notes.selected.as_deref() == Some(&old);
+                            self.notes_reload();
+                            if was_selected {
+                                self.notes.selected = Some(new_file);
+                            }
+                            self.notes.status = "已保存".to_string();
+                        }
+                        Err(e) => self.notes.status = e,
+                    }
+                }
+                Task::none()
+            }
+            Message::NoteRenameCancel => {
+                self.notes.rename_target = None;
+                Task::none()
+            }
+            Message::NoteDeleteOpen(file) => {
+                self.notes.delete_target = Some(file);
+                Task::none()
+            }
+            Message::NoteDeleteConfirm => {
+                if let Some(file) = self.notes.delete_target.take() {
+                    match notes::delete_note(&self.notes_dir_path(), &file) {
+                        Ok(()) => {
+                            let was_selected = self.notes.selected.as_deref() == Some(&file);
+                            self.notes_reload();
+                            if was_selected {
+                                self.notes.selected = None;
+                                self.notes.content = text_editor::Content::new();
+                                self.notes.saved_text = String::new();
+                                self.notes.last_edit = None;
+                                if let Some(first) =
+                                    self.notes.notes.first().map(|n| n.file_name.clone())
+                                {
+                                    self.notes_select(&first);
+                                }
+                            }
+                            self.notes.status = "已保存".to_string();
+                        }
+                        Err(e) => self.notes.status = format!("删除失败：{e}"),
+                    }
+                }
+                Task::none()
+            }
+            Message::NoteDeleteCancel => {
+                self.notes.delete_target = None;
+                Task::none()
+            }
         }
+    }
+
+    // ---- 笔记（0.11.0）helper ----
+
+    /// 第一次进笔记页：播种欢迎笔记 + 读目录 + 选第一篇。
+    fn notes_dir_path(&self) -> std::path::PathBuf {
+        notes::notes_dir_from(&self.store.auth.notes_dir)
+    }
+
+    fn notes_ensure(&mut self) {
+        let dir = self.notes_dir_path();
+        if self.notes.loaded && self.notes.loaded_dir == dir {
+            return;
+        }
+        if self.notes.loaded {
+            // 设置里换了笔记目录：旧目录未保存先落盘，再整页重读。
+            self.notes_flush();
+            self.notes.selected = None;
+            self.notes.saved_text.clear();
+            self.notes.content = text_editor::Content::new();
+        }
+        self.notes.loaded = true;
+        self.notes.loaded_dir = dir;
+        // 首次打开（或换目录后）按设置里的默认视图。
+        self.notes.source_mode = self.store.auth.notes_default_view == "source";
+        let _ = notes::ensure_seed(&self.notes_dir_path());
+        self.notes_reload();
+        if self.notes.selected.is_none() {
+            if let Some(first) = self.notes.notes.first().map(|n| n.file_name.clone()) {
+                self.notes_select(&first);
+            }
+        }
+    }
+
+    fn notes_reload(&mut self) {
+        self.notes.notes = notes::list_notes(&self.notes_dir_path());
+    }
+
+    /// 切到一篇笔记：当前未保存的先落盘（不弹确认，照任务书
+    /// 口径），再读入新笔记。
+    fn notes_select(&mut self, file: &str) {
+        if self.notes.selected.as_deref() != Some(file) {
+            self.notes_flush();
+        }
+        match notes::load_note(&self.notes_dir_path(), file) {
+            Ok(text) => {
+                self.notes.selected = Some(file.to_string());
+                self.notes.content = text_editor::Content::with_text(&text);
+                self.notes.saved_text = text;
+                self.notes.last_edit = None;
+                self.notes.status = "已保存".to_string();
+            }
+            Err(e) => {
+                self.notes.status = format!("打开失败：{e}");
+                self.notes_reload();
+            }
+        }
+    }
+
+    /// 把编辑器内容原子落盘并更新状态。没选笔记/没脏时空操作。
+    fn notes_save(&mut self) {
+        let Some(file) = self.notes.selected.clone() else {
+            return;
+        };
+        let text = self.notes.content.text();
+        if text == self.notes.saved_text {
+            self.notes.status = "已保存".to_string();
+            return;
+        }
+        self.notes.status = "保存中…".to_string();
+        match notes::save_note_atomic(&self.notes_dir_path().join(&file), &text) {
+            Ok(()) => {
+                self.notes.saved_text = text;
+                self.notes.last_edit = None;
+                self.notes.status = "已保存".to_string();
+                self.notes_reload();
+            }
+            Err(e) => self.notes.status = format!("保存失败：{e}"),
+        }
+    }
+
+    /// 有未保存改动就落盘（切笔记/新建/刷新/重命名前调用）。
+    fn notes_flush(&mut self) {
+        if self.notes.dirty() {
+            self.notes_save();
+        }
+    }
+
+    /// 大纲点击：源码模式把光标移到标题行；预览模式按块高估算
+    /// 滚动位置（标题块之前的块高累加，估算口径与渲染一致）。
+    fn notes_outline_jump(&mut self, line: usize) -> Task<Message> {
+        if self.notes.source_mode {
+            self.notes.content.move_to(text_editor::Cursor {
+                position: text_editor::Position { line, column: 0 },
+                selection: None,
+            });
+            return Task::none();
+        }
+        let blocks = notes::parse_markdown(&self.notes.content.text());
+        let mut y = 0.0f32;
+        for block in &blocks {
+            if block.line() >= line {
+                break;
+            }
+            y += md_block_height(block);
+        }
+        iced::widget::operation::scroll_to(
+            iced::widget::Id::new("notes-preview"),
+            scrollable::AbsoluteOffset {
+                x: Some(0.0),
+                y: Some(y),
+            },
+        )
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -3695,6 +5752,14 @@ impl App {
             modal(base, self.term_prompt_dialog(), Message::TermPromptCancel)
         } else if self.term.sftp.question.is_some() {
             modal(base, self.sftp_question_dialog(), Message::SftpAnswerCancel)
+        } else if self.term.sftp.external_confirm.is_some() {
+            modal(base, self.sftp_external_confirm_dialog(), Message::SftpExternalUploadCancel)
+        } else if self.term.sftp.copy_to_open {
+            modal(base, self.sftp_copy_to_dialog(), Message::SftpCopyToCancel)
+        } else if self.term.sftp.editor.is_some()
+            && self.store.auth.sftp_editor_display == "floating"
+        {
+            modal(base, self.sftp_editor_view(), Message::SftpEditorClose)
         } else if self.palette_open {
             modal(base, self.palette_dialog(), Message::PaletteClose)
         } else if self.show_shortcuts {
@@ -3705,6 +5770,16 @@ impl App {
             modal(base, self.create_dialog(), Message::HideCreate)
         } else if self.show_settings {
             modal(base, self.settings_dialog(), Message::HideSettings)
+        } else if self.notes.rename_target.is_some() {
+            modal(base, self.note_rename_dialog(), Message::NoteRenameCancel)
+        } else if self.notes.delete_target.is_some() {
+            modal(base, self.note_delete_dialog(), Message::NoteDeleteCancel)
+        } else if self.keychain.form.is_some() {
+            modal(base, self.cred_form_dialog(), Message::CredFormCancel)
+        } else if self.keychain.delete_target.is_some() {
+            modal(base, self.cred_delete_dialog(), Message::CredDeleteCancel)
+        } else if self.keychain.change_open {
+            modal(base, self.keychain_change_dialog(), Message::KeychainChangeCancel)
         } else {
             base
         }
@@ -3715,13 +5790,15 @@ impl App {
         density_from_setting(&self.store.auth.density)
     }
 
-    /// 当前工具（活动轨三项，0.10.3）：下载（含 Telegram/扩展）/
-    /// 终端（文件传输面板在终端页下半部）/ 活动。
+    /// 当前工具（活动轨四项，0.11.0）：下载（含 Telegram）/
+    /// 终端（文件传输面板在终端页下半部）/ 活动 / 笔记。
     fn tool(&self) -> Tool {
         match self.page {
-            Page::Tasks | Page::Telegram | Page::Extensions => Tool::Downloads,
+            Page::Tasks | Page::Telegram => Tool::Downloads,
             Page::Terminal => Tool::Terminal,
             Page::Activity => Tool::Activity,
+            Page::Notes => Tool::Notes,
+            Page::Keychain => Tool::Keychain,
         }
     }
 
@@ -3847,6 +5924,20 @@ impl App {
                     None,
                     Message::Nav(Page::Activity),
                 ),
+                rail_btn(
+                    Icon::Note,
+                    format!("笔记 {}5", cmd_key_label()),
+                    tool == Tool::Notes,
+                    None,
+                    Message::Nav(Page::Notes),
+                ),
+                rail_btn(
+                    Icon::Key,
+                    format!("钥匙串 {}6", cmd_key_label()),
+                    tool == Tool::Keychain,
+                    None,
+                    Message::Nav(Page::Keychain),
+                ),
                 space::vertical(),
                 tip(
                     button(
@@ -3907,7 +5998,8 @@ impl App {
         }
         match self.tool() {
             Tool::Downloads | Tool::Activity => self.sidebar_frame(self.downloads_sidebar()),
-            Tool::Terminal => container(text(""))
+            Tool::Notes => self.sidebar_frame(self.notes_sidebar()),
+            Tool::Terminal | Tool::Keychain => container(text(""))
                 .width(Length::Fixed(0.0))
                 .height(Fill)
                 .into(),
@@ -3973,27 +6065,6 @@ impl App {
                 item("HTTP 直链", http_n, self.dl_source == DlSource::Http, Message::DlSourceSet(DlSource::Http)),
                 item("Telegram", tg_n, self.page == Page::Telegram, Message::DlSourceSet(DlSource::Tg)),
                 item("视频提取", yt_n, self.dl_source == DlSource::Yt, Message::DlSourceSet(DlSource::Yt)),
-                space::vertical(),
-                container(
-                    column![
-                        text(format!(
-                            "全局限速 {}",
-                            if self.store.auth.global_limit.parse::<f64>().unwrap_or(0.0) > 0.0 {
-                                fmt_speed(self.store.auth.global_limit.parse::<f64>().unwrap_or(0.0) * 1024.0)
-                            } else {
-                                "不限速".to_string()
-                            }
-                        ))
-                        .size(11.5),
-                        text("浏览器扩展：嗅探网页视频与链接").size(11),
-                        button(text("打开扩展页").size(11.5))
-                            .padding([4, 8])
-                            .style(button::text)
-                            .on_press(Message::Nav(Page::Extensions)),
-                    ]
-                    .spacing(4),
-                )
-                .padding([12, 12]),
             ]
             .spacing(2)
             .height(Fill),
@@ -4052,19 +6123,17 @@ impl App {
         .into()
     }
 
-    /// 工作区：标签栏 + 工具栏 + 中心 + 底部面板。
+    /// 工作区：标签栏 + 工具栏 + 中心。
     fn workspace(&self) -> Element<'_, Message> {
         let tool = self.tool();
         let mut col = column![].spacing(0).height(Fill);
-        // 终端工具的会话标签在标题栏里，工作区不再重复标签栏。
-        if tool != Tool::Terminal {
+        // 终端工具的会话标签在标题栏里，工作区不再重复标签栏；
+        // 笔记页自带顶栏（源码/预览/自动保存/大纲），同样不重复。
+        if tool != Tool::Terminal && tool != Tool::Notes && tool != Tool::Keychain {
             col = col.push(self.workspace_tabbar());
             col = col.push(self.workspace_toolbar());
         }
         col = col.push(row![self.main()].spacing(0).height(Fill));
-        if self.show_panel {
-            col = col.push(self.bottom_panel());
-        }
         container(col).width(Fill).height(Fill).into()
     }
 
@@ -4072,9 +6141,10 @@ impl App {
         let (label, sub) = match self.page {
             Page::Tasks => ("全部任务", "下载"),
             Page::Telegram => ("Telegram", "频道与视频"),
-            Page::Extensions => ("浏览器扩展", "嗅探"),
             Page::Activity => ("统一队列", "活动"),
             Page::Terminal => ("终端", ""),
+            Page::Notes => ("笔记", "Markdown"),
+            Page::Keychain => ("钥匙串", "凭据"),
         };
         container(
             row![
@@ -4091,8 +6161,6 @@ impl App {
                         }
                     }),
                 space::horizontal(),
-                // 0.10.4：右上「活动面板」按钮去除（用户标注）；
-                // ⌘J 快捷键、底部面板本身与状态栏提示保留。
             ]
             .spacing(6)
             .align_y(iced::alignment::Vertical::Center),
@@ -4150,60 +6218,8 @@ impl App {
         }
     }
 
-    /// 底部活动面板：统一活动 / 日志 两页签。
-    fn bottom_panel(&self) -> Element<'_, Message> {
-        let tab_btn = |label: &str, tab: PanelTab| -> Element<'_, Message> {
-            let btn = button(text(label.to_string()).size(11.5))
-                .padding([4, 10])
-                .on_press(Message::PanelTabSet(tab));
-            if self.panel_tab == tab {
-                btn.style(button::primary).into()
-            } else {
-                btn.style(button::text).into()
-            }
-        };
-        let body: Element<'_, Message> = match self.panel_tab {
-            PanelTab::Activity => self.activity_rows(true),
-            PanelTab::Log => {
-                let log = self.store.log.lock().unwrap();
-                let mut col = column![].spacing(2);
-                for line in log.iter().rev().take(60) {
-                    col = col.push(text(line.clone()).size(11));
-                }
-                scrollable(col).height(Fill).into()
-            }
-        };
-        container(
-            column![
-                row![
-                    tab_btn("活动", PanelTab::Activity),
-                    tab_btn("日志", PanelTab::Log),
-                    space::horizontal(),
-                    button(text("收起 ⌘J").size(11))
-                        .padding([4, 8])
-                        .style(button::text)
-                        .on_press(Message::ShellTogglePanel),
-                ]
-                .spacing(4)
-                .align_y(iced::alignment::Vertical::Center),
-                body,
-            ]
-            .spacing(4),
-        )
-        .width(Fill)
-        .height(Length::Fixed(PANEL_H))
-        .padding([6, 10])
-        .style(|theme: &Theme| {
-            container::Style {
-                background: Some(iced::Background::Color(theme.extended_palette().background.weak.color)),
-                ..Default::default()
-            }
-        })
-        .into()
-    }
-
-    /// 统一活动行：HTTP 任务 + TG 队列 + SFTP 进度同列（compact=面板用，false=活动页用）。
-    fn activity_rows(&self, compact: bool) -> Element<'_, Message> {
+    /// 统一活动行：HTTP 任务 + TG 队列 + SFTP 进度同列（活动页用）。
+    fn activity_rows(&self) -> Element<'_, Message> {
         let tasks = self.store.tasks.lock().unwrap();
         let mut col = column![].spacing(density_metrics(self.density()).list_spacing);
         let mut any = false;
@@ -4266,7 +6282,6 @@ impl App {
         if !any {
             col = col.push(text("暂无进行中的传输。新建下载、TG 入队或 SFTP 传输后会出现在这里。").size(12));
         }
-        let _ = compact;
         scrollable(col).height(Fill).into()
     }
 
@@ -4275,7 +6290,7 @@ impl App {
             column![
                 text("统一传输队列").size(16),
                 text("HTTP、Telegram 与 SFTP 的进行中传输同列一表；已完成任务在下载页查看。").size(12),
-                self.activity_rows(false),
+                self.activity_rows(),
             ]
             .spacing(10),
         )
@@ -4285,30 +6300,892 @@ impl App {
         .into()
     }
 
-    /// 底部状态栏：引擎状态、总速度火花线、计数、快捷键提示、版本。
+    /// 笔记侧栏（0.11.0）：标题 + 新建/刷新纯图标键 + 搜索 + 列表。
+    /// 设计参考 Navop Notes 左列，代码自写。
+    fn notes_sidebar(&self) -> Element<'_, Message> {
+        let icon_btn = |ic: Icon, tip_str: &'static str, msg: Message| -> Element<'_, Message> {
+            tip_text(
+                button(container(icon(ic, 15.0)).padding(2))
+                    .padding([4, 6])
+                    .style(button::text)
+                    .on_press(msg),
+                tip_str,
+            )
+        };
+        let q = self.notes.search.trim().to_lowercase();
+        let mut list = column![].spacing(2);
+        let mut shown = 0usize;
+        for n in &self.notes.notes {
+            if !q.is_empty()
+                && !n.title.to_lowercase().contains(&q)
+                && !n.file_name.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            shown += 1;
+            let active = self.notes.selected.as_deref() == Some(&n.file_name);
+            let mut row_items = row![
+                icon(Icon::Note, 14.0),
+                text(truncate_name(&n.title)).size(12.5),
+                space::horizontal(),
+            ]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center);
+            if active {
+                row_items = row_items
+                    .push(icon_btn(
+                        Icon::Pencil,
+                        "重命名",
+                        Message::NoteRenameOpen(n.file_name.clone()),
+                    ))
+                    .push(icon_btn(
+                        Icon::Trash,
+                        "删除",
+                        Message::NoteDeleteOpen(n.file_name.clone()),
+                    ));
+            }
+            list = list.push(
+                button(row_items)
+                    .width(Fill)
+                    .padding([7, 10])
+                    .style(nav_style(active))
+                    .on_press(Message::NoteSelect(n.file_name.clone())),
+            );
+        }
+        if shown == 0 {
+            list = list.push(
+                container(text(if self.notes.notes.is_empty() {
+                    "还没有笔记，点右上角 ＋ 新建。"
+                } else {
+                    "没有匹配的笔记。"
+                }).size(12))
+                .padding([10, 10]),
+            );
+        }
+        container(
+            column![
+                row![
+                    text("笔记").size(13),
+                    space::horizontal(),
+                    icon_btn(Icon::Plus, "新建笔记", Message::NoteNew),
+                    icon_btn(Icon::Refresh, "刷新", Message::NoteRefresh),
+                ]
+                .spacing(2)
+                .align_y(iced::alignment::Vertical::Center),
+                text_input("搜索笔记…", &self.notes.search)
+                    .on_input(Message::NoteSearch)
+                    .padding(INPUT_PADDING),
+                scrollable(list).height(Fill),
+                text(format!("共 {} 篇 · {}", self.notes.notes.len(), self.notes_dir_path().display())).size(11),
+            ]
+            .spacing(8)
+            .height(Fill),
+        )
+        .width(Fill)
+        .height(Fill)
+        .padding([12, 12])
+        .style(|theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(
+                theme.extended_palette().background.weak.color,
+            )),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    /// 笔记页（0.11.0）：顶栏（预览/源码分段 + 保存状态 +
+    /// 自动保存开关 + 保存 + 大纲键）+ 编辑/预览区 + 大纲面板。
+    fn notes_page(&self) -> Element<'_, Message> {
+        let dirty = self.notes.dirty();
+        let seg = |label: &'static str, active: bool, msg: Message| -> Element<'_, Message> {
+            let btn = button(text(label).size(12)).padding([5, 12]).on_press(msg);
+            if active {
+                btn.style(button::primary).into()
+            } else {
+                btn.style(ghost_style).into()
+            }
+        };
+        let header = container(
+            row![
+                seg("所见即所得", !self.notes.source_mode, Message::NoteToggleSource(false)),
+                seg("源码", self.notes.source_mode, Message::NoteToggleSource(true)),
+                text(&self.notes.status).size(12),
+                space::horizontal(),
+                toggler(self.store.auth.notes_autosave)
+                    .label("自动保存")
+                    .size(16)
+                    .text_size(12)
+                    .on_toggle(Message::NoteAutosaveToggle),
+                button(text("保存").size(12))
+                    .padding([5, 12])
+                    .style(ghost_style)
+                    .on_press_maybe(dirty.then_some(Message::NoteSave)),
+                tip_text(
+                    button(container(icon(Icon::Outline, 16.0)).padding(2))
+                        .padding([4, 6])
+                        .style(if self.store.auth.notes_outline_open {
+                            button::primary
+                        } else {
+                            button::text
+                        })
+                        .on_press(Message::NoteOutlineToggle),
+                    "大纲",
+                ),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .padding([8, 12])
+        .style(|theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(
+                theme.extended_palette().background.weak.color,
+            )),
+            ..Default::default()
+        });
+        let body: Element<'_, Message> = if self.notes.selected.is_none() {
+            center(
+                column![
+                    text("还没有打开的笔记").size(14),
+                    button(
+                        row![icon(Icon::Plus, 13.0), text("新建笔记").size(12.5)]
+                            .spacing(5)
+                            .align_y(iced::alignment::Vertical::Center),
+                    )
+                    .padding([6, 12])
+                    .style(button::primary)
+                    .on_press(Message::NoteNew),
+                ]
+                .spacing(10)
+                .align_x(iced::alignment::Horizontal::Center),
+            )
+            .width(Fill)
+            .height(Fill)
+            .into()
+        } else if self.notes.source_mode {
+            container(
+                text_editor(&self.notes.content)
+                    .font(mono_font_named(&self.store.auth.notes_code_font))
+                    .on_action(Message::NoteEdit)
+                    .placeholder("用 Markdown 写点什么…")
+                    .height(Fill)
+                    .padding([10, 12]),
+            )
+            .width(Fill)
+            .height(Fill)
+            .padding([8, 8])
+            .into()
+        } else {
+            self.notes_preview()
+        };
+        let mut main_row = row![body].spacing(0).height(Fill);
+        if self.store.auth.notes_outline_open {
+            main_row = main_row.push(self.notes_outline_panel());
+        }
+        column![header, main_row].spacing(0).height(Fill).into()
+    }
+
+    /// 笔记预览：自写 Markdown 块渲染（标题/段落/列表/引用/
+    /// 代码块/分隔线 + 行内粗斜码链接）。
+    fn notes_preview(&self) -> Element<'_, Message> {
+        let blocks = notes::parse_markdown(&self.notes.content.text());
+        let mut col = column![].spacing(MD_BLOCK_SPACING);
+        if blocks.is_empty() {
+            col = col.push(text("（空笔记，点「源码」开始写）").size(13));
+        }
+        for block in &blocks {
+            col = col.push(md_block_element(block, mono_font_named(&self.store.auth.notes_code_font)));
+        }
+        // 双击预览切到源码编辑（所见即所得是渲染预览，
+        // 不是原地编辑；链接单击照常打开）。
+        mouse_area(
+            scrollable(container(col).width(Fill).padding([14, 18]))
+                .id(iced::widget::Id::new("notes-preview"))
+                .width(Fill)
+                .height(Fill),
+        )
+        .on_double_click(Message::NoteToggleSource(true))
+        .into()
+    }
+
+    /// 大纲面板（0.11.0）：标题按级别缩进，点一条跳过去；
+    /// 无标题显示「暂无标题」（照 Navop 空态文案）。
+    fn notes_outline_panel(&self) -> Element<'_, Message> {
+        let items = notes::outline(&self.notes.content.text());
+        let mut list = column![].spacing(1);
+        if items.is_empty() {
+            list = list.push(container(text("暂无标题").size(12)).padding([8, 10]));
+        }
+        for item in &items {
+            list = list.push(
+                button(
+                    text(truncate_name(&item.text))
+                        .size(if item.level <= 1 { 12.5 } else { 12.0 }),
+                )
+                .width(Fill)
+                .padding([5, 10 + (item.level.saturating_sub(1) as u16) * 12])
+                .style(button::text)
+                .on_press(Message::NoteOutlineJump(item.line)),
+            );
+        }
+        container(
+            column![
+                text("大纲").size(13),
+                scrollable(list).height(Fill),
+            ]
+            .spacing(8)
+            .height(Fill),
+        )
+        .width(Length::Fixed(200.0))
+        .height(Fill)
+        .padding([12, 10])
+        .style(|theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(
+                theme.extended_palette().background.weak.color,
+            )),
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn note_rename_dialog(&self) -> Element<'_, Message> {
+        container(
+            column![
+                text("重命名笔记").size(14),
+                text_input("笔记标题", &self.notes.rename_text)
+                    .id(iced::widget::Id::new("note-rename-input"))
+                    .on_input(Message::NoteRenameText)
+                    .on_submit(Message::NoteRenameSubmit)
+                    .padding(INPUT_PADDING),
+                row![
+                    space::horizontal(),
+                    button(text("取消").size(12))
+                        .padding([6, 12])
+                        .style(ghost_style)
+                        .on_press(Message::NoteRenameCancel),
+                    button(text("确定").size(12))
+                        .padding([6, 12])
+                        .style(button::primary)
+                        .on_press(Message::NoteRenameSubmit),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fixed(360.0))
+        .padding(14)
+        .style(container::rounded_box)
+        .into()
+    }
+
+    fn note_delete_dialog(&self) -> Element<'_, Message> {
+        let title = self
+            .notes
+            .delete_target
+            .as_ref()
+            .and_then(|f| {
+                self.notes
+                    .notes
+                    .iter()
+                    .find(|n| &n.file_name == f)
+                    .map(|n| n.title.clone())
+            })
+            .unwrap_or_default();
+        container(
+            column![
+                text("删除笔记").size(14),
+                text(format!("确定删除「{title}」？文件会从 ~/.hapcd/notes 里删掉，不能恢复。"))
+                    .size(12.5),
+                row![
+                    space::horizontal(),
+                    button(text("取消").size(12))
+                        .padding([6, 12])
+                        .style(ghost_style)
+                        .on_press(Message::NoteDeleteCancel),
+                    button(text("删除").size(12))
+                        .padding([6, 12])
+                        .style(button::danger)
+                        .on_press(Message::NoteDeleteConfirm),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fixed(380.0))
+        .padding(14)
+        .style(container::rounded_box)
+        .into()
+    }
+
+    /// 钥匙串页（0.13.0）：未设置主密码→设置表单；已锁定→解锁表单；
+    /// 已解锁→凭据列表。设计参考 Navop 钥匙串页，代码自写。
+    fn keychain_page(&self) -> Element<'_, Message> {
+        let unlocked = self.keychain.vault.is_some();
+        let count = self
+            .keychain
+            .vault
+            .as_ref()
+            .map(|v| v.credentials().len())
+            .unwrap_or(0);
+        let header = container(
+            row![
+                button(
+                    row![icon(Icon::Plus, 13.0), text("新建凭据").size(12.5)]
+                        .spacing(5)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([6, 12])
+                .style(button::primary)
+                .on_press_maybe(unlocked.then_some(Message::CredNew)),
+                button(
+                    row![icon(Icon::Refresh, 13.0), text("刷新").size(12.5)]
+                        .spacing(5)
+                        .align_y(iced::alignment::Vertical::Center),
+                )
+                .padding([6, 12])
+                .style(ghost_style)
+                .on_press(Message::KeychainRefresh),
+                space::horizontal(),
+                text_input("按名称、类型或用户名搜索", &self.keychain.search)
+                    .on_input(Message::KeychainSearch)
+                    .padding(INPUT_PADDING)
+                    .width(Length::Fixed(320.0)),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .width(Fill)
+        .padding([8, 12]);
+        let badge = container(
+            text(if unlocked { "已解锁" } else { "已锁定" }).size(11),
+        )
+        .padding([2, 8])
+        .style(move |theme: &Theme| {
+            let p = theme.palette();
+            container::Style {
+                background: Some(iced::Background::Color(if unlocked {
+                    p.success
+                } else {
+                    p.danger
+                })),
+                text_color: Some(iced::Color::WHITE),
+                border: iced::Border {
+                    radius: 999.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        });
+        let mut title_row = row![
+            text("钥匙串").size(18),
+            badge,
+            space::horizontal(),
+            text(format!("{count} 条凭据")).size(12),
+        ]
+        .spacing(10)
+        .align_y(iced::alignment::Vertical::Center);
+        if unlocked {
+            title_row = title_row.push(
+                button(text("修改主密码").size(12))
+                    .padding([5, 10])
+                    .style(ghost_style)
+                    .on_press(Message::KeychainChangeOpen),
+            );
+            title_row = title_row.push(
+                button(text("锁定").size(12))
+                    .padding([5, 10])
+                    .style(ghost_style)
+                    .on_press(Message::KeychainLock),
+            );
+        }
+        let mut col = column![
+            header,
+            container(
+                column![
+                    title_row,
+                    text("敏感字段使用主密钥加密保存（Argon2id + XChaCha20-Poly1305），仅在打开单条凭据进行编辑时解密。")
+                        .size(12),
+                ]
+                .spacing(6),
+            )
+            .padding([4, 12]),
+        ]
+        .spacing(4)
+        .height(Fill);
+        if !self.keychain.status.is_empty() {
+            col = col.push(
+                container(text(&self.keychain.status).size(12.5)).padding([2, 12]),
+            );
+        }
+        let body: Element<'_, Message> = if !keychain::vault_exists() && !unlocked {
+            // 首次使用：设置主密码。
+            center(
+                container(
+                    column![
+                        text("设置钥匙串").size(16),
+                        text("保存可供连接复用的用户名、密码、私钥和终端自动登录规则。先设置主密码：它用来加密全部凭据，忘记主密码将无法恢复（没有找回通道）。")
+                            .size(12.5),
+                        text_input("主密码（至少 8 位）", &self.keychain.setup_pw)
+                            .on_input(Message::KeychainSetupPw)
+                            .on_submit(Message::KeychainSetupSubmit)
+                            .secure(true)
+                            .padding(INPUT_PADDING),
+                        text_input("再输一次主密码", &self.keychain.setup_pw2)
+                            .on_input(Message::KeychainSetupPw2)
+                            .on_submit(Message::KeychainSetupSubmit)
+                            .secure(true)
+                            .padding(INPUT_PADDING),
+                        button(text("设置主密码并启用").size(13))
+                            .padding([7, 14])
+                            .style(button::primary)
+                            .on_press(Message::KeychainSetupSubmit),
+                    ]
+                    .spacing(10),
+                )
+                .width(Length::Fixed(440.0))
+                .padding(16)
+                .style(container::rounded_box),
+            )
+            .width(Fill)
+            .height(Fill)
+            .into()
+        } else if !unlocked {
+            center(
+                container(
+                    column![
+                        text("钥匙串已锁定").size(16),
+                        text("输入主密码解锁。锁定状态下凭据不可见、也不能用于连接。")
+                            .size(12.5),
+                        text_input("主密码", &self.keychain.unlock_pw)
+                            .on_input(Message::KeychainUnlockPw)
+                            .on_submit(Message::KeychainUnlockSubmit)
+                            .secure(true)
+                            .padding(INPUT_PADDING),
+                        button(text("解锁").size(13))
+                            .padding([7, 14])
+                            .style(button::primary)
+                            .on_press(Message::KeychainUnlockSubmit),
+                    ]
+                    .spacing(10),
+                )
+                .width(Length::Fixed(400.0))
+                .padding(16)
+                .style(container::rounded_box),
+            )
+            .width(Fill)
+            .height(Fill)
+            .into()
+        } else {
+            let vault = self.keychain.vault.as_ref().expect("unlocked");
+            let q = self.keychain.search.trim();
+            let mut list = column![].spacing(6);
+            let mut shown = 0usize;
+            for cred in vault.credentials() {
+                if !q.is_empty() && !cred.search_matches(q) {
+                    continue;
+                }
+                shown += 1;
+                let mut badges = row![].spacing(6);
+                if cred.has_password() {
+                    badges = badges.push(cred_badge("密码"));
+                }
+                if cred.has_key() {
+                    badges = badges.push(cred_badge("密钥"));
+                }
+                if cred.has_expect() {
+                    badges = badges.push(cred_badge("自动登录"));
+                }
+                let user = cred.effective_username();
+                list = list.push(
+                    container(
+                        row![
+                            icon(Icon::Key, 18.0),
+                            column![
+                                text(if cred.name.trim().is_empty() {
+                                    "（未命名凭据）".to_string()
+                                } else {
+                                    cred.name.clone()
+                                })
+                                .size(13.5),
+                                text(if user.is_empty() {
+                                    "无用户名".to_string()
+                                } else {
+                                    user.to_string()
+                                })
+                                .size(11.5),
+                            ]
+                            .spacing(2),
+                            badges,
+                            space::horizontal(),
+                            tip_text(
+                                button(container(icon(Icon::Pencil, 15.0)).padding(2))
+                                    .padding([4, 6])
+                                    .style(button::text)
+                                    .on_press(Message::CredEdit(cred.id.clone())),
+                                "编辑这条凭据",
+                            ),
+                            tip_text(
+                                button(container(icon(Icon::Trash, 15.0)).padding(2))
+                                    .padding([4, 6])
+                                    .style(button::text)
+                                    .on_press(Message::CredDeleteOpen(cred.id.clone())),
+                                "删除这条凭据",
+                            ),
+                        ]
+                        .spacing(10)
+                        .align_y(iced::alignment::Vertical::Center),
+                    )
+                    .width(Fill)
+                    .padding([10, 12])
+                    .style(container::rounded_box),
+                );
+            }
+            if shown == 0 {
+                list = list.push(
+                    center(
+                        column![
+                            text(if count == 0 { "设置钥匙串" } else { "没有匹配的凭据" })
+                                .size(15),
+                            text("保存可供连接复用的用户名、密码、私钥和终端自动登录规则。")
+                                .size(12.5),
+                            button(
+                                row![icon(Icon::Plus, 13.0), text("新建凭据").size(12.5)]
+                                    .spacing(5)
+                                    .align_y(iced::alignment::Vertical::Center),
+                            )
+                            .padding([6, 12])
+                            .style(button::primary)
+                            .on_press(Message::CredNew),
+                        ]
+                        .spacing(10)
+                        .align_x(iced::alignment::Horizontal::Center),
+                    )
+                    .width(Fill)
+                    .padding([40, 0]),
+                );
+            }
+            scrollable(container(list).width(Fill).padding([8, 12]))
+                .width(Fill)
+                .height(Fill)
+                .into()
+        };
+        col = col.push(body);
+        col.into()
+    }
+
+    fn keychain_change_dialog(&self) -> Element<'_, Message> {
+        container(
+            column![
+                text("修改主密码").size(15),
+                text("改完后全部凭据用新主密码重新加密；旧主密码立即失效，忘记新主密码无法恢复。")
+                    .size(12.5),
+                text_input("新主密码（至少 8 位）", &self.keychain.change_pw)
+                    .on_input(Message::KeychainChangePw)
+                    .on_submit(Message::KeychainChangeSubmit)
+                    .secure(true)
+                    .padding(INPUT_PADDING),
+                text_input("再输一次新主密码", &self.keychain.change_pw2)
+                    .on_input(Message::KeychainChangePw2)
+                    .on_submit(Message::KeychainChangeSubmit)
+                    .secure(true)
+                    .padding(INPUT_PADDING),
+                row![
+                    space::horizontal(),
+                    button(text("取消").size(12))
+                        .padding([6, 12])
+                        .style(ghost_style)
+                        .on_press(Message::KeychainChangeCancel),
+                    button(text("确定").size(12))
+                        .padding([6, 12])
+                        .style(button::primary)
+                        .on_press(Message::KeychainChangeSubmit),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fixed(420.0))
+        .padding(16)
+        .style(container::rounded_box)
+        .into()
+    }
+
+    fn cred_delete_dialog(&self) -> Element<'_, Message> {
+        let name = self
+            .keychain
+            .delete_target
+            .as_ref()
+            .and_then(|id| {
+                self.keychain
+                    .vault
+                    .as_ref()
+                    .and_then(|v| v.credentials().iter().find(|c| &c.id == id))
+                    .map(|c| c.name.clone())
+            })
+            .unwrap_or_default();
+        container(
+            column![
+                text("删除凭据").size(15),
+                text(format!(
+                    "确定删除凭据「{name}」？引用它的已保存主机将改回手动填写，不能恢复。"
+                ))
+                .size(12.5),
+                row![
+                    space::horizontal(),
+                    button(text("取消").size(12))
+                        .padding([6, 12])
+                        .style(ghost_style)
+                        .on_press(Message::CredDeleteCancel),
+                    button(text("删除").size(12))
+                        .padding([6, 12])
+                        .style(button::danger)
+                        .on_press(Message::CredDeleteConfirm),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fixed(400.0))
+        .padding(16)
+        .style(container::rounded_box)
+        .into()
+    }
+
+    /// 新增/编辑凭据弹窗：基础信息 / SSH 密钥 / 自动登录三页签
+    ///（照 Navop 形态，代码自写）。
+    fn cred_form_dialog(&self) -> Element<'_, Message> {
+        let Some(form) = &self.keychain.form else {
+            return container(text("")).into();
+        };
+        let c = &form.cred;
+        let tab_btn = |label: &'static str, idx: usize| -> Element<'_, Message> {
+            let btn = button(text(label).size(13)).padding([6, 14]).on_press(Message::CredTab(idx));
+            if form.tab == idx {
+                btn.style(button::primary).into()
+            } else {
+                btn.style(ghost_style).into()
+            }
+        };
+        let field = |label: &'static str,
+                     placeholder: &'static str,
+                     value: &str,
+                     name: &'static str|
+         -> Element<'_, Message> {
+            column![
+                text(label).size(12.5),
+                text_input(placeholder, value)
+                    .on_input(move |v| Message::CredField(name, v))
+                    .padding(INPUT_PADDING),
+            ]
+            .spacing(4)
+            .into()
+        };
+        let secret_field = |label: &'static str,
+                            placeholder: &'static str,
+                            value: &str,
+                            name: &'static str,
+                            shown: bool,
+                            toggle: Message|
+         -> Element<'_, Message> {
+            column![
+                text(label).size(12.5),
+                row![
+                    text_input(placeholder, value)
+                        .on_input(move |v| Message::CredField(name, v))
+                        .secure(!shown)
+                        .padding(INPUT_PADDING)
+                        .width(Fill),
+                    button(text(if shown { "隐藏" } else { "显示" }).size(12))
+                        .padding([6, 10])
+                        .style(ghost_style)
+                        .on_press(toggle),
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            ]
+            .spacing(4)
+            .into()
+        };
+        let body: Element<'_, Message> = match form.tab {
+            1 => {
+                let alg_labels: Vec<&'static str> =
+                    CRED_KEY_ALGS.iter().map(|(l, _)| *l).collect();
+                column![
+                    text("SSH 私钥").size(13.5),
+                    text("保存本机私钥路径，或加密保存私钥内容。连接时私钥内容优先于路径。")
+                        .size(12),
+                    row![
+                        column![
+                            text("生成 SSH 密钥").size(12.5),
+                            text("先选择算法，再生成一对密钥：私钥自动填入下方表单，公钥复制到剪贴板。")
+                                .size(11.5),
+                        ]
+                        .spacing(2),
+                        space::horizontal(),
+                        pick_list(
+                            alg_labels,
+                            Some(CRED_KEY_ALGS[form.key_alg.min(3)].0),
+                            |label| {
+                                let idx = CRED_KEY_ALGS
+                                    .iter()
+                                    .position(|(l, _)| *l == label)
+                                    .unwrap_or(0);
+                                Message::CredKeyAlg(idx)
+                            },
+                        )
+                        .padding(INPUT_PADDING),
+                        button(text("生成").size(12.5))
+                            .padding([6, 12])
+                            .style(ghost_style)
+                            .on_press(Message::CredGenerateKey),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::alignment::Vertical::Center),
+                    field("用户名", "可选用户名", &c.key_username, "key_username"),
+                    text("密钥登录还需要一个用户名；留空时，需要在连接里单独填写用户名。")
+                        .size(11.5),
+                    column![
+                        text("私钥路径").size(12.5),
+                        row![
+                            text_input("例如：~/.ssh/id_ed25519（仅本机使用）", &c.key_path)
+                                .on_input(|v| Message::CredField("key_path", v))
+                                .padding(INPUT_PADDING)
+                                .width(Fill),
+                            tip_text(
+                                button(container(icon(Icon::FileTransfer, 15.0)).padding(2))
+                                    .padding([4, 6])
+                                    .style(button::text)
+                                    .on_press(Message::CredPickKeyPath),
+                                "选择私钥文件",
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(iced::alignment::Vertical::Center),
+                    ]
+                    .spacing(4),
+                    column![
+                        text("私钥内容").size(12.5),
+                        container(
+                            text_editor(&form.key_content)
+                                .on_action(Message::CredKeyContentEdit)
+                                .placeholder("可选，粘贴 PEM/OpenSSH 私钥内容")
+                                .height(Length::Fixed(130.0))
+                                .padding([8, 10]),
+                        )
+                        .style(container::rounded_box),
+                    ]
+                    .spacing(4),
+                    secret_field(
+                        "私钥密码",
+                        "可选，私钥有口令时填写",
+                        &c.key_passphrase,
+                        "key_passphrase",
+                        form.show_password,
+                        Message::CredShowPassword,
+                    ),
+                ]
+                .spacing(10)
+                .into()
+            }
+            2 => column![
+                text("自动登录（Expect）").size(13.5),
+                text("仅对引用此凭据的 SSH 连接生效，不参与 SSH 协议认证。自动应答终端里等待输入的提示：通道打开后的设备登录提示，以及会话中途命令行工具的提示（例如 git 的 Username/Password 提示）。密码提示只紧跟在用户名提示之后应答；sudo、su 等单独出现的密码提示不会自动填入。")
+                    .size(12),
+                field("用户名 Expect", r"例如：(?i)(?:login|username)\s*:", &c.expect_username, "expect_username"),
+                field("用户名发送", "留空时使用运行时用户名", &c.expect_username_send, "expect_username_send"),
+                field("密码 Expect", r"例如：(?i)password\s*:", &c.expect_password, "expect_password"),
+                secret_field(
+                    "密码发送",
+                    "留空时使用运行时密码",
+                    &c.expect_password_send,
+                    "expect_password_send",
+                    form.show_expect_password,
+                    Message::CredShowExpectPassword,
+                ),
+            ]
+            .spacing(10)
+            .into(),
+            _ => column![
+                field("名称", "例如：生产环境账号", &c.name, "name"),
+                field("用户名", "可选用户名", &c.username, "username"),
+                text("使用 SSH 密钥登录时需要用户名；只用密码连接时可以留空。").size(11.5),
+                secret_field(
+                    "密码",
+                    "可选密码",
+                    &c.password,
+                    "password",
+                    form.show_password,
+                    Message::CredShowPassword,
+                ),
+                row![
+                    column![
+                        text("允许同步").size(12.5),
+                        text("将此凭据加入端到端加密同步。HapCD 同步尚未接入，此开关目前仅记录偏好，不会上传任何数据。")
+                            .size(11.5),
+                    ]
+                    .spacing(2),
+                    space::horizontal(),
+                    toggler(c.allow_sync)
+                        .size(16)
+                        .on_toggle(Message::CredAllowSync),
+                ]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center),
+            ]
+            .spacing(10)
+            .into(),
+        };
+        let mut col = column![
+            text(if form.is_new { "新增凭据" } else { "编辑凭据" }).size(16),
+            row![tab_btn("基础信息", 0), tab_btn("SSH 密钥", 1), tab_btn("自动登录", 2)]
+                .spacing(6),
+            scrollable(body).height(Length::Fixed(430.0)),
+        ]
+        .spacing(12);
+        if !form.error.is_empty() {
+            col = col.push(text(&form.error).size(12.5).style(|theme: &Theme| {
+                text::Style {
+                    color: Some(theme.palette().danger),
+                }
+            }));
+        }
+        col = col.push(
+            row![
+                space::horizontal(),
+                button(text("取消").size(12.5))
+                    .padding([7, 14])
+                    .style(ghost_style)
+                    .on_press(Message::CredFormCancel),
+                button(text("保存").size(12.5))
+                    .padding([7, 14])
+                    .style(button::primary)
+                    .on_press(Message::CredFormSave),
+            ]
+            .spacing(8),
+        );
+        container(col)
+            .width(Length::Fixed(640.0))
+            .padding(16)
+            .style(container::rounded_box)
+            .into()
+    }
+
+    /// 底部状态栏（0.14.3 精简）：嗅探服务状态 + 当前页状态提示
+    /// （终端页是会话状态，如“本地终端运行中”；其余页是全局日志
+    /// 状态行）+ 快捷键提示 + 版本。原中段的总速度/下载中/失败/
+    /// SSH 会话计数按用户标注去除。
     fn status_bar(&self) -> Element<'_, Message> {
-        let tasks = self.store.tasks.lock().unwrap();
-        let (total_speed, downloading_n) = downloading_speed(&tasks);
-        let failed_n = tasks.iter().filter(|t| !t.deleted && t.status == "失败").count();
-        drop(tasks);
         let serve_ok = *self.store.serve_ok.lock().unwrap();
-        let ssh_n = self.term.sessions.sessions.len();
-        let hist: Vec<f64> = self.total_speed_hist.iter().copied().collect();
+        let page_status: &str = match self.page {
+            Page::Terminal => &self.term.status_line,
+            _ => &self.status_line,
+        };
         container(
             row![
                 text(if serve_ok { "● 嗅探服务运行中" } else { "○ 嗅探服务未启动" }).size(11),
-                text(format!("↓ {}", fmt_speed(total_speed))).size(11),
-                sparkline(hist, 18.0),
-                text(format!("下载中 {downloading_n}")).size(11),
-                button(text(format!("失败 {failed_n}")).size(11))
-                    .padding([2, 6])
-                    .style(button::text)
-                    .on_press(Message::DlFilterSet(DlFilter::Error)),
-                text(format!("SSH 会话 {ssh_n}")).size(11),
+                text(page_status).size(11),
                 space::horizontal(),
-                text(&self.status_line).size(11),
-                space::horizontal(),
-                text("⌘K 命令 · ⌘J 面板 · ⌘1/2/4 工具 · ⌘3 文件").size(11),
+                text("⌘K 命令 · ⌘1/2/4/5/6 工具 · ⌘3 文件").size(11),
                 text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11),
             ]
             .spacing(12)
@@ -4438,11 +7315,13 @@ impl App {
         push_act("去终端", "⌘2", PaletteAction::GoPage(Page::Terminal));
         push_act("文件传输面板", "⌘3", PaletteAction::OpenSftpPanel);
         push_act("去活动", "⌘4", PaletteAction::GoPage(Page::Activity));
+        push_act("去笔记", "⌘5", PaletteAction::GoPage(Page::Notes));
+        push_act("去钥匙串", "⌘6", PaletteAction::GoPage(Page::Keychain));
         push_act("去 Telegram", "tg", PaletteAction::GoPage(Page::Telegram));
         push_act("全部暂停", "下载", PaletteAction::PauseAll);
         push_act("全部继续", "下载", PaletteAction::ResumeAll);
         push_act("打开设置", "设置", PaletteAction::Settings);
-        push_act("浏览器扩展", "嗅探", PaletteAction::GoPage(Page::Extensions));
+        push_act("浏览器扩展", "嗅探 · 设置", PaletteAction::OpenSettings(SettingsPage::DownloadPlugins));
         items.truncate(9);
         items
     }
@@ -4467,6 +7346,9 @@ impl App {
                 if *p == Page::Telegram {
                     self.tg_ensure_bridge();
                 }
+                if *p == Page::Notes {
+                    self.notes_ensure();
+                }
                 if *p == Page::Terminal {
                     self.term_ensure_hosts();
                     self.term_ensure_local();
@@ -4483,6 +7365,17 @@ impl App {
             }
             PaletteAction::Settings => {
                 self.settings_draft = self.store.auth.clone();
+                self.show_settings = true;
+            }
+            PaletteAction::OpenSettings(page) => {
+                self.settings_draft = self.store.auth.clone();
+                self.settings_page = *page;
+                // 下载分组若被折叠，先展开，免得定位到的子项藏起来。
+                if let Some(i) = SETTINGS_GROUPS.iter().position(|(g, _, _)| *g == "下载") {
+                    if let Some(slot) = self.settings_collapsed.get_mut(i) {
+                        *slot = false;
+                    }
+                }
                 self.show_settings = true;
             }
             PaletteAction::Download(url) => {
@@ -4618,9 +7511,10 @@ impl App {
         match self.page {
             Page::Tasks => self.download_page(),
             Page::Telegram => self.telegram_page(),
-            Page::Extensions => self.extensions_page(),
             Page::Terminal => self.terminal_page(),
             Page::Activity => self.activity_page(),
+            Page::Notes => self.notes_page(),
+            Page::Keychain => self.keychain_page(),
         }
     }
 
@@ -4661,7 +7555,7 @@ impl App {
             row![
                 text("名称").size(11).width(Length::FillPortion(5)),
                 text("进度").size(11).width(Length::FillPortion(4)),
-                text("大小").size(11).width(Length::FillPortion(2)),
+                text("大小").size(11).width(Length::Fixed(128.0)),
                 text("剩余").size(11).width(Length::FillPortion(2)),
                 text("操作").size(11).width(Length::FillPortion(4)),
             ]
@@ -4677,10 +7571,6 @@ impl App {
                         text("这里还没有任务").size(14),
                         text("点左上角「新建下载」粘贴链接，或按 ⌘K 输入 dl <链接>，也可以直接 ⌘V 粘贴链接。")
                             .size(12),
-                        button(row![icon(Icon::Plus, 13.0), text("新建下载").size(12.5)].spacing(5).align_y(iced::alignment::Vertical::Center))
-                            .padding([6, 12])
-                            .style(button::primary)
-                            .on_press(Message::ShowCreate),
                     ]
                     .spacing(8),
                 )
@@ -4781,12 +7671,10 @@ impl App {
                 ]
                 .spacing(3)
                 .width(Length::FillPortion(4)),
-                column![
-                    text(human_size(t.downloaded)).size(11),
-                    text(format!("/ {}", human_size(t.total))).size(10.5),
-                ]
-                .spacing(1)
-                .width(Length::FillPortion(2)),
+                // 0.14.4：大小列只显示实际已下载容量，单值一行，列加宽。
+                text(human_size(t.downloaded))
+                    .size(11)
+                    .width(Length::Fixed(128.0)),
                 column![text(eta_text(t)).size(11), sparkline(hist, 14.0)]
                     .spacing(2)
                     .width(Length::FillPortion(2)),
@@ -5001,20 +7889,28 @@ impl App {
     /// 点“连接”时调（连上之前就记，失败了下次也能一点重连）。
     /// 已记过的同名主机：新名字非空就把名字补上（弹窗里填了名字，
     /// 老 hosts.json 那条原来没名字），再写盘。
-    fn term_remember_host(&mut self, name: String, host: String, port: u16, user: String) {
+    fn term_remember_host(&mut self, name: String, host: String, port: u16, user: String, credential_id: String) {
         if let Some(existing) = self
             .term
             .hosts
             .iter_mut()
             .find(|h| h.host == host && h.port == port && h.user == user)
         {
+            let mut changed = false;
             if !name.trim().is_empty() && existing.name != name {
                 existing.name = name;
+                changed = true;
+            }
+            if existing.credential_id != credential_id {
+                existing.credential_id = credential_id;
+                changed = true;
+            }
+            if changed {
                 self.term_save_hosts();
             }
             return;
         }
-        self.term.hosts.push(SavedHost { name, host, port, user });
+        self.term.hosts.push(SavedHost { name, host, port, user, credential_id });
         self.term_save_hosts();
     }
 
@@ -5025,7 +7921,12 @@ impl App {
             return;
         }
         let (cols, rows) = self.term_size();
-        match self.term.sessions.spawn_local(cols as u32, rows as u32) {
+        let shell = self.term_default_shell_cmd();
+        match self
+            .term
+            .sessions
+            .spawn_local_with(cols as u32, rows as u32, shell.as_deref(), None)
+        {
             Ok(_) => {
                 self.apply_term_appearance();
                 self.term.status_line = "本地终端运行中".to_string();
@@ -5052,6 +7953,10 @@ impl App {
         if self.term.sftp.for_session == Some(id) {
             self.sftp_shutdown();
         }
+        self.term.session_encoding.remove(&id);
+        self.term.session_cwd.remove(&id);
+        self.term.log_files.remove(&id);
+        self.term.recordings.remove(&id);
         if self.term.prompt_session == Some(id) {
             self.term.prompt = None;
             self.term.prompt_session = None;
@@ -5124,10 +8029,7 @@ impl App {
         let avail = self.term.window_size.height
             - TITLE_BAR_H
             - STATUS_BAR_H
-            - if self.show_panel { PANEL_H } else { 0.0 }
-            - TERM_STATUS_H
             - 32.0
-            - 10.0
             - SFTP_PANEL_HANDLE_H
             - SFTP_PANEL_CANVAS_MIN_H;
         self.sftp_panel_h.min(avail.max(SFTP_PANEL_MIN_H))
@@ -5143,13 +8045,14 @@ impl App {
         self.term.sftp_panel_open = true;
         self.sftp_rebind_if_needed();
         self.term_apply_size();
+        self.term_set_focused(true);
     }
 
     /// 面板开着且 SFTP 绑的不是当前活动会话时重绑（切会话/新建
     /// 会话/新连 SSH 后调用）：先断开旧的，再对当前会话试着开；
     /// 当前是本地会话或没连上时只留门提示，不报错。
     fn sftp_rebind_if_needed(&mut self) {
-        if !self.term.sftp_panel_open {
+        if !self.term.sftp_panel_open && !self.store.auth.files_panel_open {
             return;
         }
         if self.term.sftp.for_session != self.term.sessions.active_id {
@@ -5188,29 +8091,1355 @@ impl App {
             - MAIN_SIDEBAR_W
             - 32.0
             - self.effective_sidebar_width()
-            - 8.0)
+            - 8.0
+            // 0.14.0 右侧文件面板（含拖动手柄与间距）。
+            - if self.store.auth.files_panel_open {
+                self.store.auth.files_panel_width.clamp(220.0, 520.0) + 22.0
+            } else {
+                0.0
+            })
             .max(100.0);
         let h = (self.term.window_size.height
             - TITLE_BAR_H
             - STATUS_BAR_H
-            - if self.show_panel { PANEL_H } else { 0.0 }
-            - TERM_STATUS_H
             - 32.0
-            - 10.0
             // 0.10.3：文件面板展开时画布只占上半部，扣面板高 +
             // 分隔条（与 terminal_page 布局同一个 effective 数）。
             - if self.term.sftp_panel_open {
                 self.effective_sftp_panel_h() + SFTP_PANEL_HANDLE_H
             } else {
                 0.0
-            })
+            }
+            // 0.14.0 撰写窗格高（与渲染同一常量）+ 查找条。
+            - if self.term.compose.open { COMPOSE_PANE_H } else { 0.0 }
+            - if self.term.find.is_some() { FIND_BAR_H } else { 0.0 })
             .max(60.0);
         Size::new(w, h)
     }
 
     /// 主区能放下的格子数（和渲染用的 cell_size 同一套数学）。
     fn term_size(&self) -> (u16, u16) {
-        cols_rows_for(self.term_area_size(), self.term_font_size())
+        let mut area = self.term_area_size();
+        // 行号/时间戳槽占左侧宽度，格子数相应减少。
+        if self.store.auth.term_line_numbers || self.store.auth.term_timestamps {
+            area.width = (area.width - 92.0).max(100.0);
+        }
+        crate::term::state::cols_rows_for_with(
+            area,
+            self.term_font_size(),
+            crate::term_logic::clamp_line_height(self.store.auth.term_line_height),
+        )
+    }
+
+    /// 终端焦点变化（0.10.6）：程序开了焦点上报（DECSET 1004）就发
+    /// CSI I / CSI O。所有改 focused 的路径都走这里，避免漏发。
+    fn term_set_focused(&mut self, focused: bool) {
+        if self.term.focused == focused {
+            return;
+        }
+        self.term.focused = focused;
+        if let Some(session) = self.term.sessions.active() {
+            Self::term_send_focus(session, focused);
+        }
+    }
+
+    /// 给指定会话发焦点上报（切会话时旧会话发 O、新会话发 I，
+    /// focused 布尔本身不变也要发，所以和 term_set_focused 分开）。
+    fn term_send_focus(session: &TermSession, focused: bool) {
+        if session
+            .term
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::FOCUS_IN_OUT)
+        {
+            let bytes: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            let _ = session.handle.input.send(bytes.to_vec());
+        }
+    }
+
+    /// 活动会话即将换人（切标签/新建/新连 SSH）前：旧活动会话若
+    /// 正聚焦，先给它发焦点离开。换完后调 term_focus_new_active。
+    fn term_focus_leave_active(&mut self) {
+        if self.term.focused {
+            if let Some(session) = self.term.sessions.active() {
+                Self::term_send_focus(session, false);
+            }
+        }
+    }
+
+    /// 活动会话已换人且终端页聚焦：给新活动会话发焦点进入。
+    fn term_focus_new_active(&mut self) {
+        self.term.focused = true;
+        if let Some(session) = self.term.sessions.active() {
+            Self::term_send_focus(session, true);
+        }
+    }
+
+
+    /// 右键菜单状态机入口（0.14.0）：所有开/关都走 term_panel
+    /// 的迁移表，Move/右键松开不关菜单。
+    fn term_menu_event(&mut self, event: MenuEvent) {
+        let state = match self.term.context_menu {
+            Some((x, y)) => MenuState::Open { x, y },
+            None => MenuState::Closed,
+        };
+        match term_panel::menu_transition(state, event) {
+            MenuState::Open { x, y } => self.term.context_menu = Some((x, y)),
+            MenuState::Closed => {
+                self.term.context_menu = None;
+                self.term.menu_sub_transfer = false;
+            }
+        }
+    }
+
+    // ---- 0.14.0 查找 ----
+    fn term_find_refresh(&mut self, query: String) {
+        let lines = self
+            .term
+            .sessions
+            .active()
+            .map(|s| s.term.all_lines())
+            .unwrap_or_default();
+        let matches = term_panel::find_matches(&lines, &query);
+        if let Some(find) = &mut self.term.find {
+            find.query = query;
+            find.current = if matches.is_empty() { None } else { Some(0) };
+            find.matches = matches;
+        }
+        self.term_find_jump();
+    }
+
+    fn term_find_step(&mut self, forward: bool) {
+        // 输出可能已变：步进前按当前回滚重算命中，保持下标语义。
+        let (query, current) = match &self.term.find {
+            Some(f) => (f.query.clone(), f.current),
+            None => return,
+        };
+        let lines = self
+            .term
+            .sessions
+            .active()
+            .map(|s| s.term.all_lines())
+            .unwrap_or_default();
+        let matches = term_panel::find_matches(&lines, &query);
+        let next = term_panel::find_step(matches.len(), current, forward);
+        if let Some(find) = &mut self.term.find {
+            find.matches = matches;
+            find.current = next;
+        }
+        self.term_find_jump();
+    }
+
+    fn term_find_jump(&mut self) {
+        let hit = self
+            .term
+            .find
+            .as_ref()
+            .and_then(|f| f.current.and_then(|i| f.matches.get(i).copied()));
+        if let (Some(hit), Some(session)) = (hit, self.term.sessions.active()) {
+            session.term.scroll_to_abs_line(hit.line);
+            session.term.select_abs_range(hit.line, hit.col, hit.len);
+        }
+    }
+
+    // ---- 0.14.0 录制 ----
+    fn term_toggle_recording(&mut self) {
+        let Some(session) = self.term.sessions.active() else {
+            return;
+        };
+        let (id, name, cols, rows) =
+            (session.id, session.name.clone(), session.term.cols(), session.term.rows());
+        if let Some(rec) = self.term.recordings.remove(&id) {
+            self.term.status_line = format!("录制已停止：{}", rec.path.display());
+            return;
+        }
+        let dir = crate::yt::data_dir().join("recordings");
+        if std::fs::create_dir_all(&dir).is_err() {
+            self.term.status_line = "录制失败：建不了 ~/.hapcd/recordings".to_string();
+            return;
+        }
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let path = dir.join(term_panel::recording_file_name(&name, &stamp));
+        match std::fs::File::create(&path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let _ = writeln!(file, "{}", term_panel::cast_header(cols, rows, ts, &name));
+                self.term.recordings.insert(
+                    id,
+                    Recording { file, path: path.clone(), started: Instant::now() },
+                );
+                self.term.status_line =
+                    format!("正在录制（asciinema cast）：{}", path.display());
+            }
+            Err(e) => {
+                self.term.status_line = format!("录制失败：{e}");
+            }
+        }
+    }
+
+    fn term_record_output(&mut self, id: u64, bytes: &[u8]) {
+        if let Some(rec) = self.term.recordings.get_mut(&id) {
+            use std::io::Write;
+            let elapsed = rec.started.elapsed().as_secs_f64();
+            let _ = writeln!(rec.file, "{}", term_panel::cast_output_event(elapsed, bytes));
+        }
+    }
+
+    // ---- 0.14.0 撰写窗格 ----
+    fn compose_history_path() -> PathBuf {
+        crate::yt::data_dir().join("compose_history")
+    }
+    fn compose_snippets_path() -> PathBuf {
+        crate::yt::data_dir().join("compose_snippets.json")
+    }
+
+    fn compose_ensure_loaded(&mut self) {
+        if !self.term.compose.history_loaded {
+            self.term.compose.history_loaded = true;
+            if let Ok(text) = std::fs::read_to_string(Self::compose_history_path()) {
+                self.term.compose.history = term_panel::compose_history_decode(&text);
+            }
+        }
+        if !self.term.compose.snippets_loaded {
+            self.term.compose.snippets_loaded = true;
+            if let Ok(text) = std::fs::read_to_string(Self::compose_snippets_path()) {
+                if let Ok(snippets) = serde_json::from_str::<Vec<Snippet>>(&text) {
+                    self.term.compose.snippets = snippets;
+                }
+            }
+        }
+    }
+
+    fn compose_save_history(&self) {
+        let path = Self::compose_history_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &path,
+            term_panel::compose_history_encode(&self.term.compose.history),
+        );
+    }
+
+    fn compose_save_snippets(&self) {
+        let path = Self::compose_snippets_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&self.term.compose.snippets) {
+            let _ = std::fs::write(&path, text);
+        }
+    }
+
+    fn compose_edit(&mut self, action: text_editor::Action) {
+        // 回车/↑↓ 由订阅层按修饰键判定（ComposeEnterKey /
+        // ComposeHistoryKey），编辑器自身的 Enter 动作忽略，
+        // 免得 Shift+Enter 与 Enter 分不清。
+        if matches!(
+            action,
+            text_editor::Action::Edit(text_editor::Edit::Enter)
+        ) {
+            return;
+        }
+        self.term.compose.focused = true;
+        self.term.compose.content.perform(action);
+        self.term.compose.hist_pos = None;
+    }
+
+    fn compose_history_key(&mut self, up: bool) {
+        self.compose_ensure_loaded();
+        let current = self.term.compose.content.text();
+        let compose = &mut self.term.compose;
+        if let Some(text) = term_panel::compose_history_nav(
+            &compose.history.clone(),
+            &mut compose.hist_pos,
+            &mut compose.hist_draft,
+            &current,
+            up,
+        ) {
+            compose.content = text_editor::Content::with_text(&text);
+        }
+    }
+
+    fn compose_send(&mut self) {
+        let text = self.term.compose.content.text();
+        let text = text.trim_end_matches(['\r', '\n']).to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        // 危险/多行确认与终端键入同一套设置。
+        if self.store.auth.term_dangerous_confirm {
+            for line in text.lines() {
+                if let Some(reason) = crate::term_logic::dangerous_command(line) {
+                    self.term.confirm =
+                        Some(TermConfirm::Compose(text, reason.to_string()));
+                    return;
+                }
+            }
+        }
+        if self.store.auth.term_multiline_paste_confirm && text.lines().count() > 1 {
+            self.term.confirm = Some(TermConfirm::Compose(
+                text,
+                "多行命令确认：发送后逐行执行。".to_string(),
+            ));
+            return;
+        }
+        self.compose_do_send(&text);
+    }
+
+    fn compose_do_send(&mut self, text: &str) {
+        self.compose_ensure_loaded();
+        if term_panel::compose_history_push(&mut self.term.compose.history, text) {
+            self.compose_save_history();
+        }
+        self.term_record_history(text);
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(b'\r');
+        self.term_send_bytes(bytes);
+        self.term.compose.content = text_editor::Content::new();
+        self.term.compose.hist_pos = None;
+        self.term.compose.status = "已发送".to_string();
+    }
+
+    fn compose_snippet_save(&mut self) {
+        self.compose_ensure_loaded();
+        let name = if self.term.compose.snippet_name.trim().is_empty() {
+            // 没填名：用内容首行前 16 字当名字。
+            let first = self
+                .term
+                .compose
+                .content
+                .text()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            first.chars().take(16).collect::<String>()
+        } else {
+            self.term.compose.snippet_name.trim().to_string()
+        };
+        let text = self.term.compose.content.text();
+        if term_panel::snippet_save(&mut self.term.compose.snippets, &name, &text) {
+            self.compose_save_snippets();
+            self.term.compose.snippet_name.clear();
+            self.term.compose.status = format!("片段「{name}」已保存");
+        } else {
+            self.term.compose.status = "片段保存失败：先写点内容".to_string();
+        }
+    }
+
+    // ---- 0.14.0 文件面板 ----
+    fn files_is_remote(&self) -> bool {
+        self.term
+            .sessions
+            .active_id
+            .and_then(|id| self.term.sessions.get(id))
+            .is_some_and(|s| s.kind == TermSessionKind::Ssh)
+    }
+
+    fn files_selected_entry(&self) -> Option<PanelEntry> {
+        self.term
+            .files
+            .selected
+            .and_then(|i| self.term.files.entries.get(i).cloned())
+    }
+
+    fn files_selected_path(&self) -> Option<String> {
+        let entry = self.files_selected_entry()?;
+        if self.files_is_remote() {
+            join_remote_path(&self.term.files.remote_dir, &entry.name).ok()
+        } else {
+            Some(
+                self.term
+                    .files
+                    .local_dir
+                    .join(&entry.name)
+                    .display()
+                    .to_string(),
+            )
+        }
+    }
+
+    /// 面板打开/切会话时重绑：SSH 会话确保 SFTP 已开，目录跟随
+    /// 时切到终端 cwd，否则远程家目录/本地当前目录刷新。
+    fn files_rebind(&mut self) {
+        if !self.store.auth.files_panel_open {
+            return;
+        }
+        self.term.files.for_session = self.term.sessions.active_id;
+        if self.files_is_remote() {
+            // SFTP 跟活动 SSH 会话走（与下半部传输面板同一路）。
+            if self.term.sftp.for_session != self.term.sessions.active_id {
+                self.sftp_shutdown();
+            }
+            self.sftp_maybe_open();
+            if self.term.files.remote_dir.is_empty() && !self.term.sftp.home.is_empty() {
+                self.term.files.remote_dir = self.term.sftp.home.clone();
+            }
+        }
+        self.files_follow_now();
+        self.files_refresh();
+    }
+
+    fn files_follow_now(&mut self) {
+        if !self.store.auth.files_panel_open || !self.store.auth.files_follow_cwd {
+            return;
+        }
+        let Some(id) = self.term.sessions.active_id else { return };
+        let cwd = self.term.session_cwd.get(&id).cloned();
+        if self.files_is_remote() {
+            if let Some(target) = term_panel::follow_target(
+                true,
+                &self.term.files.remote_dir.clone(),
+                cwd.as_deref(),
+            ) {
+                self.term.files.remote_dir = target;
+                self.files_refresh();
+            }
+        } else if let Some(target) = term_panel::follow_target(
+            true,
+            &self.term.files.local_dir.display().to_string(),
+            cwd.as_deref(),
+        ) {
+            let path = PathBuf::from(target);
+            if path.is_dir() {
+                self.term.files.local_dir = path;
+                self.files_refresh();
+            }
+        }
+    }
+
+    fn files_refresh(&mut self) {
+        self.term.files.ctx_row = None;
+        if self.files_is_remote() {
+            let Some(session) = self.term.sftp.session.clone() else {
+                self.term.files.entries.clear();
+                self.term.files.error = Some(
+                    if self.term.sftp.opening {
+                        "SFTP 正在打开…".to_string()
+                    } else {
+                        "SFTP 未连接（等 SSH 连上后自动打开）".to_string()
+                    },
+                );
+                return;
+            };
+            if self.term.files.remote_dir.is_empty() {
+                if !self.term.sftp.home.is_empty() {
+                    self.term.files.remote_dir = self.term.sftp.home.clone();
+                } else {
+                    self.term.files.error = Some("SFTP 正在打开…".to_string());
+                    return;
+                }
+            }
+            self.term.files.loading = true;
+            self.term.files.error = None;
+            let dir = self.term.files.remote_dir.clone();
+            let tx = self.term.sftp.tx.clone();
+            std::thread::spawn(move || {
+                let result = session.list_dir(&dir);
+                let _ = tx.send(SftpBgResult::FilesListed { dir, result });
+            });
+        } else {
+            match list_local_dir(&self.term.files.local_dir) {
+                Ok(entries) => {
+                    let all: Vec<PanelEntry> = entries
+                        .into_iter()
+                        .map(|e| PanelEntry { name: e.name, is_dir: e.is_dir, size: e.size })
+                        .collect();
+                    self.files_apply_entries(all);
+                    self.term.files.error = None;
+                }
+                Err(e) => {
+                    self.term.files.entries.clear();
+                    self.term.files.error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn files_apply_entries(&mut self, all: Vec<PanelEntry>) {
+        self.term.files.total_count = all.len();
+        let (shown, hidden) = term_panel::panel_entries(
+            &all,
+            self.store.auth.sftp_show_hidden,
+            self.term.files.sort,
+            self.term.files.descending,
+        );
+        self.term.files.entries = shown;
+        self.term.files.hidden_count = hidden;
+        if self
+            .term
+            .files
+            .selected
+            .is_some_and(|i| i >= self.term.files.entries.len())
+        {
+            self.term.files.selected = None;
+        }
+    }
+
+    fn files_resort(&mut self) {
+        // 已显示行重排（隐藏行不在手边，计数不变）。
+        let all = self.term.files.entries.clone();
+        let (shown, _) = term_panel::panel_entries(
+            &all,
+            true,
+            self.term.files.sort,
+            self.term.files.descending,
+        );
+        self.term.files.entries = shown;
+        self.term.files.selected = None;
+    }
+
+    fn files_navigate_local(&mut self, dir: PathBuf, push_history: bool) {
+        if push_history && dir != self.term.files.local_dir {
+            let cur = self.term.files.local_dir.clone();
+            self.term.files.local_back.push(cur);
+            self.term.files.local_fwd.clear();
+        }
+        self.term.files.local_dir = dir;
+        self.term.files.selected = None;
+        self.files_refresh();
+    }
+
+    fn files_navigate_remote(&mut self, dir: String, push_history: bool) {
+        if push_history && dir != self.term.files.remote_dir {
+            let cur = self.term.files.remote_dir.clone();
+            if !cur.is_empty() {
+                self.term.files.remote_back.push(cur);
+            }
+            self.term.files.remote_fwd.clear();
+        }
+        self.term.files.remote_dir = dir;
+        self.term.files.selected = None;
+        self.files_refresh();
+    }
+
+    fn files_open(&mut self, i: usize) {
+        let Some(entry) = self.term.files.entries.get(i).cloned() else { return };
+        self.term.files.selected = Some(i);
+        if entry.is_dir {
+            if self.files_is_remote() {
+                if let Ok(dir) = join_remote_path(&self.term.files.remote_dir.clone(), &entry.name) {
+                    self.files_navigate_remote(dir, true);
+                }
+            } else {
+                let dir = self.term.files.local_dir.join(&entry.name);
+                self.files_navigate_local(dir, true);
+            }
+            return;
+        }
+        // 文件：本地系统默认打开；远程走既有编辑/预览路径
+        // （把选中同步给 SFTP 状态再复用 sftp_remote_open_selected
+        // 前先对齐目录与条目）。
+        if self.files_is_remote() {
+            self.term.sftp.remote_dir = self.term.files.remote_dir.clone();
+            if let Some(session) = self.term.sftp.session.clone() {
+                let dir = self.term.files.remote_dir.clone();
+                let tx = self.term.sftp.tx.clone();
+                std::thread::spawn(move || {
+                    let result = session.list_dir(&dir);
+                    let _ = tx.send(SftpBgResult::Listed(result));
+                });
+            }
+            self.term.files.notice =
+                "远程文件请在下半部文件传输面板双击打开编辑（⌘3）".to_string();
+            self.term.sftp_panel_open = true;
+            self.term_apply_size();
+        } else {
+            let path = self.term.files.local_dir.join(&entry.name);
+            match remote_edit::open_external("", &path) {
+                Ok(()) => {
+                    self.term.files.notice = format!("已打开 {}", entry.name);
+                }
+                Err(e) => self.term.files.notice = e,
+            }
+        }
+    }
+
+    fn files_navigate_up(&mut self) {
+        if self.files_is_remote() {
+            if let Ok(parent) = remote_parent(&self.term.files.remote_dir.clone()) {
+                if parent != self.term.files.remote_dir {
+                    self.files_navigate_remote(parent, true);
+                }
+            }
+        } else if let Some(parent) =
+            self.term.files.local_dir.parent().map(|p| p.to_path_buf())
+        {
+            self.files_navigate_local(parent, true);
+        }
+    }
+
+    fn files_history_nav(&mut self, back: bool) {
+        if self.files_is_remote() {
+            let target = if back {
+                self.term.files.remote_back.pop()
+            } else {
+                self.term.files.remote_fwd.pop()
+            };
+            if let Some(dir) = target {
+                let cur = self.term.files.remote_dir.clone();
+                if back {
+                    self.term.files.remote_fwd.push(cur);
+                } else {
+                    self.term.files.remote_back.push(cur);
+                }
+                self.files_navigate_remote(dir, false);
+            }
+        } else {
+            let target = if back {
+                self.term.files.local_back.pop()
+            } else {
+                self.term.files.local_fwd.pop()
+            };
+            if let Some(dir) = target {
+                let cur = self.term.files.local_dir.clone();
+                if back {
+                    self.term.files.local_fwd.push(cur);
+                } else {
+                    self.term.files.local_back.push(cur);
+                }
+                self.files_navigate_local(dir, false);
+            }
+        }
+    }
+
+    fn files_go_home(&mut self) {
+        if self.files_is_remote() {
+            let home = if self.term.sftp.home.is_empty() {
+                "/".to_string()
+            } else {
+                self.term.sftp.home.clone()
+            };
+            self.files_navigate_remote(home, true);
+        } else {
+            self.files_navigate_local(sftp_default_local_dir(), true);
+        }
+    }
+
+    fn files_new_submit(&mut self) {
+        let Some(is_dir) = self.term.files.new_kind else { return };
+        let name = self.term.files.new_name.trim().to_string();
+        if !term_panel::valid_new_name(&name) {
+            self.term.files.notice = "名字不合法（不能为空、不能含 / ）".to_string();
+            return;
+        }
+        self.term.files.new_kind = None;
+        self.term.files.new_name.clear();
+        if self.files_is_remote() {
+            let Some(session) = self.term.sftp.session.clone() else {
+                self.term.files.notice = "SFTP 未连接".to_string();
+                return;
+            };
+            let Ok(path) = join_remote_path(&self.term.files.remote_dir.clone(), &name)
+            else {
+                return;
+            };
+            let tx = self.term.sftp.tx.clone();
+            std::thread::spawn(move || {
+                let result = if is_dir {
+                    session.fs_op(FsOp::Mkdir(path))
+                } else {
+                    session.write_file(&path, Vec::new()).map(|_| ())
+                }
+                .map(|_| format!("已新建 {name}"));
+                let _ = tx.send(SftpBgResult::FilesOpDone(result));
+            });
+        } else {
+            let path = self.term.files.local_dir.join(&name);
+            let result = if is_dir {
+                std::fs::create_dir(&path)
+            } else if path.exists() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "已存在",
+                ))
+            } else {
+                std::fs::File::create(&path).map(|_| ())
+            };
+            self.term.files.notice = match result {
+                Ok(()) => format!("已新建 {name}"),
+                Err(e) => format!("新建失败：{e}"),
+            };
+            self.files_refresh();
+        }
+    }
+
+    fn files_rename_submit(&mut self) {
+        let Some(old) = self.term.files.rename_of.take() else { return };
+        let new = self.term.files.rename_text.trim().to_string();
+        if !term_panel::valid_new_name(&new) || new == old {
+            self.term.files.notice = "新名字不合法或与原名相同".to_string();
+            return;
+        }
+        if self.files_is_remote() {
+            let Some(session) = self.term.sftp.session.clone() else { return };
+            let dir = self.term.files.remote_dir.clone();
+            let (Ok(from), Ok(to)) = (
+                join_remote_path(&dir, &old),
+                join_remote_path(&dir, &new),
+            ) else {
+                return;
+            };
+            let tx = self.term.sftp.tx.clone();
+            std::thread::spawn(move || {
+                let result = session
+                    .fs_op(FsOp::Rename(from, to))
+                    .map(|_| format!("已重命名为 {new}"));
+                let _ = tx.send(SftpBgResult::FilesOpDone(result));
+            });
+        } else {
+            let from = self.term.files.local_dir.join(&old);
+            let to = self.term.files.local_dir.join(&new);
+            self.term.files.notice = match std::fs::rename(&from, &to) {
+                Ok(()) => format!("已重命名为 {new}"),
+                Err(e) => format!("重命名失败：{e}"),
+            };
+            self.files_refresh();
+        }
+    }
+
+    fn files_delete_confirm(&mut self) {
+        let Some((name, is_dir)) = self.term.files.delete_of.take() else { return };
+        if self.files_is_remote() {
+            let Some(session) = self.term.sftp.session.clone() else { return };
+            let Ok(path) = join_remote_path(&self.term.files.remote_dir.clone(), &name)
+            else {
+                return;
+            };
+            let tx = self.term.sftp.tx.clone();
+            std::thread::spawn(move || {
+                let result = session
+                    .fs_op(FsOp::Remove { path, is_dir })
+                    .map(|_| format!("已删除 {name}"));
+                let _ = tx.send(SftpBgResult::FilesOpDone(result));
+            });
+        } else {
+            let path = self.term.files.local_dir.join(&name);
+            let result = if is_dir {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            self.term.files.notice = match result {
+                Ok(()) => format!("已删除 {name}"),
+                Err(e) => format!("删除失败：{e}"),
+            };
+            self.files_refresh();
+        }
+    }
+
+    /// 右键菜单「上传文件到当前目录」：SSH 会话把选中的本地
+    /// 文件传到文件面板当前远程目录（面板没开过则远程家目录）。
+    fn files_upload_path(&mut self, local: PathBuf) {
+        if !self.files_is_remote() {
+            self.term.status_line = "上传只对 SSH 会话有效".to_string();
+            return;
+        }
+        if self.term.sftp.session.is_none() {
+            self.sftp_maybe_open();
+            self.term.status_line = "SFTP 正在打开，稍后再传".to_string();
+            return;
+        }
+        let Some(session) = self.term.sftp.session.clone() else { return };
+        if self.term.sftp.busy {
+            self.term.status_line = "已有传输在进行".to_string();
+            return;
+        }
+        let remote = if self.term.files.remote_dir.is_empty() {
+            self.term.sftp.home.clone()
+        } else {
+            self.term.files.remote_dir.clone()
+        };
+        let name = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.term.sftp.busy = true;
+        self.term.sftp.progress = None;
+        self.term.status_line = format!("正在上传 {name} 到 {remote}…");
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let result = session.upload(&local, &remote);
+            let _ = tx.send(SftpBgResult::TransferDone(result));
+        });
+    }
+
+    /// 右键菜单「下载选中文件」：文件面板选中的远程项下载到
+    /// 本地下载目录（SFTP 本地栏当前目录）。
+    fn files_download_selected(&mut self) {
+        if !self.files_is_remote() {
+            self.term.status_line = "下载只对 SSH 会话有效".to_string();
+            return;
+        }
+        let Some(entry) = self.files_selected_entry() else {
+            self.term.status_line =
+                "先在右侧文件面板选中要下载的远程文件（文件夹图标打开面板）".to_string();
+            return;
+        };
+        let Some(session) = self.term.sftp.session.clone() else {
+            self.term.status_line = "SFTP 未连接".to_string();
+            return;
+        };
+        if self.term.sftp.busy {
+            self.term.status_line = "已有传输在进行".to_string();
+            return;
+        }
+        let Ok(remote) = join_remote_path(&self.term.files.remote_dir.clone(), &entry.name)
+        else {
+            return;
+        };
+        let local = self.term.sftp.local_dir.clone();
+        self.term.sftp.busy = true;
+        self.term.sftp.progress = None;
+        self.term.status_line =
+            format!("正在下载 {} 到 {}…", entry.name, local.display());
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let result = session.download(&remote, &local);
+            let _ = tx.send(SftpBgResult::TransferDone(result));
+        });
+    }
+
+    /// 画布鼠标（0.10.6）：程序开鼠标上报且没按 Shift → 上报
+    /// （SGR/legacy）；否则本地选择（拖选/双击选词/三击选行，
+    /// 松开自动复制，返回要写剪贴板的文本）。右键：上报模式下
+    /// 上报，否则粘贴由 ⌘V 负责、右键不做事（避免误贴）。
+    fn term_mouse(
+        &mut self,
+        kind: MouseKind,
+        col: usize,
+        row: usize,
+        button: MouseButton,
+        modifiers: iced::keyboard::Modifiers,
+        clicks: u8,
+        auto_copy: bool,
+    ) -> Option<String> {
+        use alacritty_terminal::term::TermMode;
+        if kind == MouseKind::Press {
+            self.term_set_focused(true);
+            self.term.last_input = std::time::Instant::now();
+        }
+        let session = self.term.sessions.active()?;
+        let mode = session.term.mode();
+        let reporting = mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift();
+        match kind {
+            MouseKind::Press => {
+                if reporting {
+                    self.term.mouse_reported = true;
+                    self.term.selecting = false;
+                    if let Some(bytes) =
+                        mouse_report_bytes(mode, kind, button, col, row, modifiers)
+                    {
+                        let _ = session.handle.input.send(bytes);
+                    }
+                } else if button == MouseButton::Left {
+                    self.term.mouse_reported = false;
+                    self.term.selecting = true;
+                    let sel_kind = match clicks {
+                        2 => 1,
+                        3 => 2,
+                        _ => 0,
+                    };
+                    session.term.selection_start(col, row, sel_kind);
+                } else {
+                    session.term.selection_clear();
+                }
+                None
+            }
+            MouseKind::Drag => {
+                if self.term.mouse_reported {
+                    if mode.contains(TermMode::MOUSE_DRAG)
+                        || mode.contains(TermMode::MOUSE_MOTION)
+                    {
+                        if let Some(bytes) =
+                            mouse_report_bytes(mode, kind, button, col, row, modifiers)
+                        {
+                            let _ = session.handle.input.send(bytes);
+                        }
+                    }
+                } else if self.term.selecting {
+                    session.term.selection_update(col, row);
+                }
+                None
+            }
+            MouseKind::Move => {
+                if reporting && mode.contains(TermMode::MOUSE_MOTION) {
+                    if let Some(bytes) =
+                        mouse_report_bytes(mode, kind, button, col, row, modifiers)
+                    {
+                        let _ = session.handle.input.send(bytes);
+                    }
+                }
+                None
+            }
+            MouseKind::Release => {
+                if self.term.mouse_reported {
+                    self.term.mouse_reported = false;
+                    if let Some(bytes) =
+                        mouse_report_bytes(mode, kind, button, col, row, modifiers)
+                    {
+                        let _ = session.handle.input.send(bytes);
+                    }
+                    None
+                } else if self.term.selecting {
+                    self.term.selecting = false;
+                    session.term.selection_update(col, row);
+                    // 松开自动复制（设置可关）；选区保留显示，⌘C 可再复制。
+                    if auto_copy {
+                        session.term.selection_text()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// 画布滚轮（0.10.6）三路分发：鼠标上报 → 滚轮报告；
+    /// alt-screen + alternate-scroll → 方向键；否则滚历史。
+    /// 分数行累积，触控板小幅滑动不再每事件跳 3 行。
+    fn term_wheel(
+        &mut self,
+        lines: f32,
+        col: usize,
+        row: usize,
+        modifiers: iced::keyboard::Modifiers,
+    ) {
+        use alacritty_terminal::term::TermMode;
+        self.term.wheel_remainder += lines;
+        let whole = self.term.wheel_remainder.trunc() as i32;
+        if whole == 0 {
+            return;
+        }
+        self.term.wheel_remainder -= whole as f32;
+        let count = whole.unsigned_abs().min(12) as usize;
+        let up = whole > 0;
+        let Some(session) = self.term.sessions.active() else {
+            return;
+        };
+        let mode = session.term.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift() {
+            let bytes = wheel_report_bytes(mode, up, col, row, modifiers);
+            for _ in 0..count {
+                let _ = session.handle.input.send(bytes.clone());
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN)
+            && mode.contains(TermMode::ALTERNATE_SCROLL)
+            && self.store.auth.term_wheel_arrows
+        {
+            let key: &[u8] = if mode.contains(TermMode::APP_CURSOR) {
+                if up { b"\x1bOA" } else { b"\x1bOB" }
+            } else if up {
+                b"\x1b[A"
+            } else {
+                b"\x1b[B"
+            };
+            for _ in 0..count * 3 {
+                let _ = session.handle.input.send(key.to_vec());
+            }
+        } else {
+            session.term.scroll_lines(whole * 3);
+        }
+    }
+
+
+    // ---- 0.12.0 终端设置集成辅助 ----
+    fn term_encoding_for(&self, id: u64) -> String {
+        self.term
+            .session_encoding
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| "UTF-8".to_string())
+    }
+
+    /// 输入字节按会话编码转码（UTF-8 直通；非 UTF-8 时把可解码的
+    /// UTF-8 文本转过去，控制序列是 ASCII 不受影响）。
+    fn term_encode_input(&self, id: u64, bytes: Vec<u8>) -> Vec<u8> {
+        let enc = self.term_encoding_for(id);
+        if enc.eq_ignore_ascii_case("UTF-8") {
+            return bytes;
+        }
+        let Some(encoding) = encoding_rs::Encoding::for_label(enc.as_bytes()) else {
+            return bytes;
+        };
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => encoding.encode(text).0.into_owned(),
+            Err(_) => bytes,
+        }
+    }
+
+    fn term_send_bytes(&mut self, bytes: Vec<u8>) {
+        if let Some(session) = self.term.sessions.active() {
+            let id = session.id;
+            let bytes = self.term_encode_input(id, bytes);
+            if let Some(session) = self.term.sessions.active() {
+                let _ = session.handle.input.send(bytes);
+                if session.term.display_offset() > 0 {
+                    session.term.scroll_to_bottom();
+                }
+            }
+        }
+    }
+
+    fn term_paste_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(session) = self.term.sessions.active() {
+            let id = session.id;
+            let bytes = paste_bytes(text, session.term.mode());
+            let bytes = self.term_encode_input(id, bytes);
+            if let Some(session) = self.term.sessions.active() {
+                let _ = session.handle.input.send(bytes);
+                if session.term.display_offset() > 0 {
+                    session.term.scroll_to_bottom();
+                }
+            }
+        }
+        self.term.typed_line.clear();
+    }
+
+    fn term_history_path() -> PathBuf {
+        crate::yt::data_dir().join("term-history")
+    }
+
+    fn term_ensure_history(&mut self) {
+        if self.term.history_loaded {
+            return;
+        }
+        self.term.history_loaded = true;
+        // 建议源：先播种 shell 历史文件（只读，zsh 扩展格式
+        // ": 时间戳:0;命令" 剥前缀），再叠 HapCD 自己记录的。
+        let home = crate::yt::home_dir();
+        for name in [".zsh_history", ".bash_history"] {
+            if let Ok(text) = std::fs::read_to_string(home.join(name)) {
+                for line in text.lines() {
+                    let cmd = match line.strip_prefix(": ") {
+                        Some(rest) => rest
+                            .split_once(';')
+                            .map(|(_, c)| c)
+                            .unwrap_or(rest),
+                        None => line,
+                    };
+                    let cmd = cmd.trim();
+                    if !cmd.is_empty() {
+                        self.term.history.push(cmd.to_string());
+                    }
+                }
+            }
+        }
+        if self.term.history.len() > 4000 {
+            let drop = self.term.history.len() - 4000;
+            self.term.history.drain(..drop);
+        }
+        self.term.history_seed_len = self.term.history.len();
+        if let Ok(text) = std::fs::read_to_string(Self::term_history_path()) {
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                self.term.history.push(line.to_string());
+            }
+        }
+    }
+
+    /// 记录一条命令到历史（建议来源）。记录开关关时只进内存不落盘？
+    /// Navop 口径：关 = 不靠键入补历史。建议仍可用已有历史文件。
+    fn term_record_history(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        self.term_ensure_history();
+        if self.term.history.last().map(|l| l.as_str()) != Some(line) {
+            self.term.history.push(line.to_string());
+            let own = self.term.history.len() - self.term.history_seed_len;
+            if own > 2000 {
+                let drop = own - 2000;
+                let start = self.term.history_seed_len;
+                self.term.history.drain(start..start + drop);
+            }
+            if self.store.auth.term_record_typed_history {
+                let path = Self::term_history_path();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let own = &self.term.history[self.term.history_seed_len..];
+                let _ = std::fs::write(&path, own.join("\n"));
+            }
+        }
+    }
+
+    /// 当前键入行的历史建议（幽灵文本只显示剩余部分）。
+    fn term_suggestion(&self) -> Option<String> {
+        let auth = &self.store.auth;
+        if !auth.term_cmd_autocomplete || !auth.term_suggestion_popup {
+            return None;
+        }
+        let full = crate::term_logic::suggest(&self.term.history, &self.term.typed_line)?;
+        Some(full[self.term.typed_line.len()..].to_string())
+    }
+
+    /// 系统通知（OSC 9/777 与测试按钮）：平台命令实现，无新依赖。
+    fn term_system_notify(&self, title: &str, body: &str, force: bool) {
+        let auth = &self.store.auth;
+        if !force {
+            match auth.term_notify_timing.as_str() {
+                "never" => return,
+                "always" => {}
+                _ => {
+                    // 窗口未聚焦或非当前标签页时通知：终端页聚焦时不打扰。
+                    if self.page == Page::Terminal && self.term.focused {
+                        return;
+                    }
+                }
+            }
+        }
+        let sound = auth.term_notify_sound;
+        let title = title.replace('"', "'");
+        let body = body.replace('"', "'");
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            {
+                let script = if sound {
+                    format!(
+                        "display notification \"{body}\" with title \"{title}\" sound name \"Glass\""
+                    )
+                } else {
+                    format!("display notification \"{body}\" with title \"{title}\"")
+                };
+                let _ = std::process::Command::new("osascript")
+                    .args(["-e", &script])
+                    .output();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let _ = std::process::Command::new("notify-send")
+                    .args([&title, &body])
+                    .output();
+                if sound {
+                    let _ = std::process::Command::new("paplay")
+                        .arg("/usr/share/sounds/freedesktop/stereo/message.oga")
+                        .output();
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let script = format!(
+                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $t.GetElementsByTagName('text')[0].AppendChild($t.CreateTextNode('{title}')) > $null; $t.GetElementsByTagName('text')[1].AppendChild($t.CreateTextNode('{body}')) > $null; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('HapCD').Show([Windows.UI.Notifications.ToastNotification]::new($t))"
+                );
+                let _ = std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &script])
+                    .output();
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+            {
+                let _ = (title, body, sound);
+            }
+        });
+    }
+
+
+    /// 默认终端命令解析：空 = 系统默认；自定义名称查表；否则原样路径。
+    fn term_default_shell_cmd(&self) -> Option<String> {
+        let v = self.store.auth.term_default_shell.trim();
+        if v.is_empty() {
+            return None;
+        }
+        if let Some(c) = self
+            .store
+            .auth
+            .term_custom_shells
+            .iter()
+            .find(|c| c.name == v)
+        {
+            if !c.command.trim().is_empty() {
+                return Some(c.command.clone());
+            }
+            return None;
+        }
+        Some(v.to_string())
+    }
+
+    /// 会话日志文件（自动记录会话）：~/.hapcd/logs/<名>-<id>.log，
+    /// 输出原样追加（ANSI 保留，less -R 可看）。
+    fn term_log_output(&mut self, id: u64, name: &str, bytes: &[u8]) {
+        if !self.store.auth.term_auto_log {
+            return;
+        }
+        use std::io::Write;
+        if !self.term.log_files.contains_key(&id) {
+            let dir = crate::yt::data_dir().join("logs");
+            if std::fs::create_dir_all(&dir).is_err() {
+                return;
+            }
+            let safe: String = name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || "-_.@".contains(c) { c } else { '_' })
+                .collect();
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let path = dir.join(format!("{safe}-{id}-{stamp}.log"));
+            if let Ok(f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                self.term.log_files.insert(id, f);
+            }
+        }
+        if let Some(f) = self.term.log_files.get_mut(&id) {
+            let _ = f.write_all(bytes);
+        }
+    }
+
+
+    /// 终端按键（0.12.0）：键入行跟踪（建议/历史/高危确认）+
+    /// 编码转码后发送。→ 接受建议（有建议时），Tab 归 shell。
+    fn term_handle_key(
+        &mut self,
+        key: &keyboard::Key,
+        modifiers: keyboard::Modifiers,
+        text: Option<&str>,
+    ) {
+        use keyboard::key::Named;
+        self.term_ensure_history();
+        // 全屏程序（vim 等）里不做建议接受/高危拦截，键入行也清掉防串话。
+        let alt_screen = self
+            .term
+            .sessions
+            .active()
+            .map(|s| {
+                s.term
+                    .mode()
+                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+            })
+            .unwrap_or(false);
+        if alt_screen {
+            self.term.typed_line.clear();
+        }
+        // 建议接受：→ 且有幽灵建议且无修饰键。
+        if !alt_screen
+            && matches!(key, keyboard::Key::Named(Named::ArrowRight))
+            && !modifiers.command()
+            && !modifiers.control()
+            && !modifiers.alt()
+        {
+            if let Some(rest) = self.term_suggestion() {
+                self.term.typed_line.push_str(&rest);
+                self.term_send_bytes(rest.into_bytes());
+                return;
+            }
+        }
+        let is_enter = matches!(key, keyboard::Key::Named(Named::Enter));
+        if is_enter && !alt_screen && self.store.auth.term_dangerous_confirm {
+            if let Some(reason) =
+                crate::term_logic::dangerous_command(&self.term.typed_line)
+            {
+                let line = self.term.typed_line.clone();
+                self.term.confirm =
+                    Some(TermConfirm::Dangerous(line, reason.to_string()));
+                return;
+            }
+        }
+        let Some(session) = self.term.sessions.active() else {
+            return;
+        };
+        let mode = session.term.mode();
+        let id = session.id;
+        let Some(bytes) = key_to_bytes(key, modifiers, text, mode) else {
+            return;
+        };
+        session.term.selection_clear();
+        self.term.last_input = std::time::Instant::now();
+        let bytes = self.term_encode_input(id, bytes);
+        if let Some(session) = self.term.sessions.active() {
+            let _ = session.handle.input.send(bytes);
+            if session.term.display_offset() > 0 {
+                session.term.scroll_to_bottom();
+            }
+        }
+        // 键入行维护（粗粒度：可打印字符追加、退格删一字、
+        // Ctrl+C/U 清行、回车记录历史后清行、方向键清行防错位）。
+        match key {
+            keyboard::Key::Named(Named::Enter) => {
+                let line = std::mem::take(&mut self.term.typed_line);
+                if self.store.auth.term_record_typed_history {
+                    self.term_record_history(&line);
+                }
+                // 记录开关关时键入行不留内存（密码提示下键入的
+                // 内容不会进建议源）；建议改靠 shell 历史文件播种。
+            }
+            keyboard::Key::Named(Named::Backspace) => {
+                self.term.typed_line.pop();
+            }
+            keyboard::Key::Named(
+                Named::ArrowUp | Named::ArrowDown | Named::ArrowLeft | Named::Tab
+                | Named::Escape,
+            ) => {
+                self.term.typed_line.clear();
+            }
+            keyboard::Key::Character(c) => {
+                if modifiers.control() {
+                    if c.as_str() == "c" || c.as_str() == "u" {
+                        self.term.typed_line.clear();
+                    }
+                } else if !modifiers.command() {
+                    if let Some(t) = text {
+                        if t.chars().all(|ch| !ch.is_control()) {
+                            self.term.typed_line.push_str(t);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+
+
+    /// 路径同步反向：SFTP 远程栏导航后终端 cd 过去（单引号转义）。
+    fn term_path_sync_cd(&mut self, path: &str) {
+        if !self.store.auth.term_path_sync {
+            return;
+        }
+        let Some(id) = self.term.sftp.for_session else {
+            return;
+        };
+        if self.term.session_cwd.get(&id).map(|c| c.as_str()) == Some(path) {
+            return;
+        }
+        let quoted = path.replace('\'', "'\\''");
+        if let Some(session) = self.term.sessions.get_mut(id) {
+            let _ = session
+                .handle
+                .input
+                .send(format!("cd '{quoted}'\r").into_bytes());
+        }
+    }
+
+    /// 粘贴图片上传：写远程 /tmp/hapcd-paste-<ts>.png 并把路径插入终端。
+    /// 需要 SFTP 已连接（文件面板打开过）；没连则提示先开文件面板。
+    fn term_upload_pasted_image(&mut self, bytes: Vec<u8>) {
+        let Some(session) = &self.term.sftp.session else {
+            self.term.status_line =
+                "粘贴图片上传需要先打开文件传输面板连上 SFTP。".to_string();
+            return;
+        };
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let remote = format!("/tmp/hapcd-paste-{stamp}.png");
+        match session.write_file(&remote, bytes) {
+            Ok(_) => {
+                self.term_send_bytes(remote.clone().into_bytes());
+                self.term.status_line = format!("图片已上传：{remote}");
+            }
+            Err(e) => {
+                self.term.status_line = format!("图片上传失败：{e}");
+            }
+        }
     }
 
     /// 把一段文本（IME Commit）原样发进当前会话并滚到底。
@@ -5231,7 +9460,9 @@ impl App {
     /// 布局动作频繁调用这里，重复下发只让 shell 反复重绘）。
     fn term_apply_size(&mut self) {
         let (cols, rows) = self.term_size();
+        let font_size = self.term_font_size();
         for session in self.term.sessions.sessions.iter_mut() {
+            session.term.set_font_size(font_size);
             session.term.resize(cols, rows);
             if resize_needs_send(session.last_sent_size, cols as u32, rows as u32) {
                 session.last_sent_size = Some((cols as u32, rows as u32));
@@ -5251,7 +9482,7 @@ impl App {
     /// GUI 线程饿死输入；多会话按 drain_cursor 轮转优先。SSH 会话：
     /// 收到第一批输出 = shell 已打开，连接成功。SFTP 绑在这路会话上
     /// 时先断开。回滚时保持位置不动（alacritty 自身语义）。
-    fn term_poll_events(&mut self) {
+    fn term_poll_events(&mut self) -> Option<String> {
         const PER_SESSION_BUDGET: usize = 256 * 1024;
         const GLOBAL_BUDGET: usize = 1024 * 1024;
         // 先只收事件、记结果：sessions 和 ssh_extras 是 TermUi 里两个
@@ -5261,6 +9492,9 @@ impl App {
             got_output: bool,
             exited: Option<Option<i32>>,
             error: Option<String>,
+            osc: Vec<crate::term_logic::OscEvent>,
+            raw: Vec<u8>,
+            name: String,
         }
         let mut drained = Vec::new();
         let mut global_remaining = GLOBAL_BUDGET;
@@ -5273,12 +9507,17 @@ impl App {
             start
         };
         for offset in 0..count {
+            let sid = self.term.sessions.sessions[(start + offset) % count].id;
+            let encoding = self.term_encoding_for(sid);
             let session = &mut self.term.sessions.sessions[(start + offset) % count];
             let mut item = Drained {
                 id: session.id,
                 got_output: false,
                 exited: None,
                 error: None,
+                osc: Vec::new(),
+                raw: Vec::new(),
+                name: session.name.clone(),
             };
             let budget = PER_SESSION_BUDGET.min(global_remaining);
             let mut fed = 0usize;
@@ -5296,7 +9535,10 @@ impl App {
                                 // 预算到顶：先 feed 已合并的，剩余事件
                                 // 留到下一帧（16ms 后），输入不被饿死。
                                 fed += merged.len();
-                                session.feed_output(&merged);
+                                item.osc.extend(crate::term_logic::scan_osc_sequences(&merged));
+                                item.raw.extend_from_slice(&merged);
+                                let decoded = decode_term_output(&encoding, &merged);
+                                session.feed_output(&decoded);
                                 merged.clear();
                                 fully_drained = false;
                                 break;
@@ -5305,7 +9547,10 @@ impl App {
                         TermEvent::Exited(code) => {
                             if !merged.is_empty() {
                                 fed += merged.len();
-                                session.feed_output(&merged);
+                                item.osc.extend(crate::term_logic::scan_osc_sequences(&merged));
+                                item.raw.extend_from_slice(&merged);
+                                let decoded = decode_term_output(&encoding, &merged);
+                                session.feed_output(&decoded);
                                 merged.clear();
                             }
                             item.exited = Some(code);
@@ -5318,7 +9563,10 @@ impl App {
                         TermEvent::Error(msg) => {
                             if !merged.is_empty() {
                                 fed += merged.len();
-                                session.feed_output(&merged);
+                                item.osc.extend(crate::term_logic::scan_osc_sequences(&merged));
+                                item.raw.extend_from_slice(&merged);
+                                let decoded = decode_term_output(&encoding, &merged);
+                                session.feed_output(&decoded);
                                 merged.clear();
                             }
                             item.error = Some(msg.clone());
@@ -5332,7 +9580,10 @@ impl App {
                 }
                 if !merged.is_empty() {
                     fed += merged.len();
-                    session.feed_output(&merged);
+                    item.osc.extend(crate::term_logic::scan_osc_sequences(&merged));
+                    item.raw.extend_from_slice(&merged);
+                    let decoded = decode_term_output(&encoding, &merged);
+                    session.feed_output(&decoded);
                 }
             }
             global_remaining = global_remaining.saturating_sub(fed);
@@ -5347,6 +9598,51 @@ impl App {
             drained.push(item);
         }
         for item in drained {
+            if !item.raw.is_empty() {
+                self.term_log_output(item.id, &item.name, &item.raw);
+                self.term_record_output(item.id, &item.raw);
+                // 0.13.0 自动登录（Expect）：把输出喂观察器，
+                // 命中的应答行发回会话（不写日志、不回显秘密）。
+                if let Some(watcher) = self.term.expect_watchers.get_mut(&item.id) {
+                    let text = String::from_utf8_lossy(&item.raw);
+                    let answers = watcher.feed(&text);
+                    if !answers.is_empty() {
+                        if let Some(session) = self.term.sessions.get(item.id) {
+                            for line in answers {
+                                let _ = session
+                                    .handle
+                                    .input
+                                    .send(format!("{line}\r").into_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            for ev in &item.osc {
+                match ev {
+                    crate::term_logic::OscEvent::Cwd(path) => {
+                        self.term.session_cwd.insert(item.id, path.clone());
+                        // 文件面板目录跟随（0.14.0）。
+                        if self.term.sessions.active_id == Some(item.id) {
+                            self.files_follow_now();
+                        }
+                        // 路径同步：SFTP 远程栏跟随终端 cwd。
+                        if self.store.auth.term_path_sync
+                            && self.term.sftp.for_session == Some(item.id)
+                            && self.term.sftp.remote_dir != *path
+                        {
+                            self.term.sftp.remote_dir = path.clone();
+                            if self.term.sftp.connected {
+                                self.sftp_spawn_list();
+                            }
+                        }
+                    }
+                    crate::term_logic::OscEvent::Notify { title, body } => {
+                        let title = if title.is_empty() { "HapCD 终端" } else { title };
+                        self.term_system_notify(title, body, false);
+                    }
+                }
+            }
             if item.got_output {
                 let mut became_connected = false;
                 if let Some(extra) = self.term.ssh_extras.get_mut(&item.id) {
@@ -5362,6 +9658,7 @@ impl App {
                     // 打开，不用用户再开关一次面板。
                     if self.term.sessions.active_id == Some(item.id) {
                         self.sftp_rebind_if_needed();
+                        self.files_rebind();
                     }
                 }
             }
@@ -5370,6 +9667,7 @@ impl App {
                     self.sftp_shutdown();
                 }
                 let is_ssh = self.term.ssh_extras.remove(&item.id).is_some();
+                self.term.expect_watchers.remove(&item.id);
                 self.term.connecting_sessions.remove(&item.id);
                 if self.term.prompt_session == Some(item.id) {
                     self.term.prompt = None;
@@ -5398,6 +9696,15 @@ impl App {
                 self.term.status_line = msg;
             }
         }
+        // OSC 52 复制 + 同步帧超时兜底（0.10.6）。
+        let mut clipboard_text = None;
+        for session in self.term.sessions.sessions.iter_mut() {
+            session.term.flush_expired_sync();
+            if let Some(text) = session.term.take_clipboard().pop() {
+                clipboard_text = Some(text);
+            }
+        }
+        clipboard_text
     }
 
     /// 每 300ms Tick 里 drain 各路 SSH 会话的 prompts 通道（不管在哪个页
@@ -5431,22 +9738,79 @@ impl App {
     /// 正在连别的也不拦（connecting_sessions 每路各记各的）。
     fn term_ssh_connect(&mut self) {
         let host = self.term.ssh_form.host.trim().to_string();
-        let user = self.term.ssh_form.user.trim().to_string();
+        // 0.13.0 钥匙串凭据：选了凭据就用它的用户名/密码/私钥，
+        // 不用再手填；钥匙串锁定或凭据已删时先去钥匙串页处理。
+        let cred: Option<Credential> = if self.term.ssh_form.credential_id.is_empty() {
+            None
+        } else {
+            match self.keychain.vault.as_ref().and_then(|v| {
+                v.credentials()
+                    .iter()
+                    .find(|c| c.id == self.term.ssh_form.credential_id)
+                    .cloned()
+            }) {
+                Some(c) => Some(c),
+                None => {
+                    self.term.show_new_host = false;
+                    self.page = Page::Keychain;
+                    self.keychain.status = if self.keychain.vault.is_none() {
+                        "这台主机引用了钥匙串凭据，先解锁钥匙串再连接。".to_string()
+                    } else {
+                        "引用的凭据已不存在，请重新选择或改回手动填写。".to_string()
+                    };
+                    self.term.status_line = "先解锁钥匙串再连接。".to_string();
+                    return;
+                }
+            }
+        };
+        let user = if self.term.ssh_form.user.trim().is_empty() {
+            cred.as_ref()
+                .map(|c| c.effective_username().trim().to_string())
+                .unwrap_or_default()
+        } else {
+            self.term.ssh_form.user.trim().to_string()
+        };
         if host.is_empty() || user.is_empty() {
-            self.term.status_line = "先填主机和用户名。".to_string();
+            self.term.status_line = "先填主机和用户名（或选一条带用户名的凭据）。".to_string();
             return;
         }
         let port: u16 = self.term.ssh_form.port.trim().parse().unwrap_or(22);
-        let auth = match self.term.ssh_form.auth_kind {
-            SshAuthKind::Password => SshAuth::Password(self.term.ssh_form.password.clone()),
-            SshAuthKind::Key => SshAuth::Key {
-                path: PathBuf::from(self.term.ssh_form.key_path.trim()),
-                passphrase: if self.term.ssh_form.password.is_empty() {
-                    None
-                } else {
-                    Some(self.term.ssh_form.password.clone())
+        let auth = if let Some(c) = &cred {
+            if !c.key_content.trim().is_empty() {
+                SshAuth::KeyContent {
+                    content: c.key_content.clone(),
+                    passphrase: if c.key_passphrase.is_empty() {
+                        None
+                    } else {
+                        Some(c.key_passphrase.clone())
+                    },
+                }
+            } else if !c.key_path.trim().is_empty() {
+                SshAuth::Key {
+                    path: expand_tilde(&c.key_path),
+                    passphrase: if c.key_passphrase.is_empty() {
+                        None
+                    } else {
+                        Some(c.key_passphrase.clone())
+                    },
+                }
+            } else {
+                SshAuth::Password(c.password.clone())
+            }
+        } else {
+            match self.term.ssh_form.auth_kind {
+                SshAuthKind::Password => {
+                    SshAuth::Password(self.term.ssh_form.password.clone())
+                }
+                SshAuthKind::Key => SshAuth::Key {
+                    path: expand_tilde(self.term.ssh_form.key_path.trim()),
+                    passphrase: if self.term.ssh_form.password.is_empty() {
+                        None
+                    } else {
+                        Some(self.term.ssh_form.password.clone())
+                    },
                 },
-            },
+            }
         };
         let (cols, rows) = self.term_size();
         let session = term_ssh::connect(SshConnect {
@@ -5464,11 +9828,15 @@ impl App {
         } else {
             self.term.ssh_form.name.trim().to_string()
         };
+        self.term_focus_leave_active();
         let id = self.term.sessions.add_ssh(
             name,
             TermState::new(cols, rows),
             handle,
         );
+        self.term
+            .session_encoding
+            .insert(id, self.store.auth.term_encoding.clone());
         self.apply_term_appearance();
         self.term.ssh_extras.insert(
             id,
@@ -5477,14 +9845,24 @@ impl App {
                 status: "正在连接…".to_string(),
             },
         );
+        // 0.13.0 自动登录：凭据带 Expect 规则时挂观察器，
+        // 输出里出现用户名/密码提示按序自动应答。
+        if let Some(c) = &cred {
+            if c.has_expect() {
+                if let Some(watcher) = ExpectWatcher::new(c) {
+                    self.term.expect_watchers.insert(id, watcher);
+                }
+            }
+        }
         // 每路连接各记各的：已有一路在连也不拦着再连一台。
         self.term.connecting_sessions.insert(id);
         self.term.show_new_host = false;
-        self.term.focused = true;
+        self.term_focus_new_active();
         // 主机去重（host+port+user）后存进 hosts.json，只存名字+三项，不存密码。
         // 名字非空才记名字：空名字的主机不占名字位，边栏显示 user@host:port。
         let saved_name = self.term.ssh_form.name.trim().to_string();
-        self.term_remember_host(saved_name, host, port, user);
+        let saved_cred = self.term.ssh_form.credential_id.clone();
+        self.term_remember_host(saved_name, host, port, user, saved_cred);
         // 密码/口令只留在内存里用一次，弹窗关了就清掉，不留着。
         self.term.ssh_form.password.clear();
         self.term.status_line = "正在连接…".to_string();
@@ -5687,6 +10065,382 @@ impl App {
         }
     }
 
+    /// 按设置「默认本地文件夹」切本地栏（0.11.2）。
+    fn sftp_apply_default_local_dir(&mut self) {
+        let home = sftp_default_local_dir();
+        let (dir, hint) = remote_edit::resolve_default_local_dir(
+            &self.store.auth.sftp_default_local_dir,
+            &home,
+        );
+        self.term.sftp.local_dir = dir;
+        self.term.sftp.local_selected = None;
+        if let Some(hint) = hint {
+            self.term.sftp.notice = hint;
+        }
+        self.sftp_refresh_local();
+    }
+
+    /// 双击远程行：目录进入；图片下载到临时目录用系统查看器打开；
+    /// 普通文件按设置默认打开方式（内置/外部编辑器）。
+    fn sftp_remote_open_selected(&mut self) {
+        let Some(i) = self.term.sftp.remote_selected else { return };
+        let Some(entry) = self.term.sftp.remote_entries.get(i).cloned() else { return };
+        if entry.is_dir {
+            let _ = self.update(Message::SftpRemoteEnter);
+            return;
+        }
+        if remote_edit::is_image_name(&entry.name) {
+            self.sftp_open_image(&entry);
+            return;
+        }
+        let external = self.store.auth.sftp_editor_open_mode == "external";
+        self.sftp_edit_selected(external);
+    }
+
+    fn sftp_selected_remote(&self) -> Option<(RemoteEntry, String)> {
+        let i = self.term.sftp.remote_selected?;
+        let entry = self.term.sftp.remote_entries.get(i)?.clone();
+        if entry.is_dir {
+            return None;
+        }
+        let path = join_remote_path(&self.term.sftp.remote_dir, &entry.name).ok()?;
+        Some((entry, path))
+    }
+
+    fn sftp_open_image(&mut self, entry: &RemoteEntry) {
+        let Some(session) = self.term.sftp.session.clone() else { return };
+        if !remote_edit::within_editor_cap(entry.size, self.store.auth.sftp_editor_max_mib) {
+            self.term.sftp.notice = format!(
+                "图片 {} 超过上限 {}，未打开（可在设置 · SFTP · 远程文件编辑器调大）。",
+                human_size(entry.size),
+                human_size(remote_edit::editor_cap_bytes(self.store.auth.sftp_editor_max_mib))
+            );
+            return;
+        }
+        let Ok(remote) = join_remote_path(&self.term.sftp.remote_dir.clone(), &entry.name)
+        else { return };
+        let cap = remote_edit::editor_cap_bytes(self.store.auth.sftp_editor_max_mib);
+        let name = entry.name.clone();
+        self.term.sftp.notice = format!("正在打开图片 {name}…");
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let result = session.read_file(&remote, cap).and_then(|data| {
+                let dir = std::env::temp_dir().join("hapcd-remote-images");
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let path = dir.join(&name);
+                std::fs::write(&path, &data.bytes).map_err(|e| e.to_string())?;
+                Ok(path)
+            });
+            let _ = tx.send(SftpBgResult::ImageReady(result));
+        });
+    }
+
+    /// 用内置/外部编辑器打开选中远程文件（大小上限先拦）。
+    fn sftp_edit_selected(&mut self, external: bool) {
+        if !self.term.sftp.connected {
+            return;
+        }
+        let Some((entry, remote)) = self.sftp_selected_remote() else {
+            self.term.sftp.notice = "先在右侧选一个远程文件。".to_string();
+            return;
+        };
+        if !remote_edit::within_editor_cap(entry.size, self.store.auth.sftp_editor_max_mib) {
+            self.term.sftp.notice = format!(
+                "{} 有 {}，超过可编辑上限 {}，未打开（设置 · SFTP · 远程文件编辑器可调）。",
+                entry.name,
+                human_size(entry.size),
+                human_size(remote_edit::editor_cap_bytes(self.store.auth.sftp_editor_max_mib))
+            );
+            return;
+        }
+        let Some(session) = self.term.sftp.session.clone() else { return };
+        let cap = remote_edit::editor_cap_bytes(self.store.auth.sftp_editor_max_mib);
+        let name = entry.name.clone();
+        let tx = self.term.sftp.tx.clone();
+        if external {
+            self.term.sftp.notice = format!("正在用外部编辑器打开 {name}…");
+            std::thread::spawn(move || {
+                let result = session.read_file(&remote, cap).and_then(|data| {
+                    let dir = std::env::temp_dir()
+                        .join("hapcd-remote-edit")
+                        .join(format!("{}", std::process::id()));
+                    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                    let path = dir.join(&name);
+                    std::fs::write(&path, &data.bytes).map_err(|e| e.to_string())?;
+                    Ok((path, data.stat))
+                });
+                let _ = tx.send(SftpBgResult::ExternalReady {
+                    remote_path: remote,
+                    name,
+                    result,
+                });
+            });
+        } else {
+            self.term.sftp.editor_loading = true;
+            self.term.sftp.notice = format!("正在打开 {name}…");
+            std::thread::spawn(move || {
+                let result = session.read_file(&remote, cap).and_then(|data| {
+                    String::from_utf8(data.bytes)
+                        .map(|text| (text, data.stat))
+                        .map_err(|_| "文件不是 UTF-8 文本，内置编辑器打不开，可用外部编辑器。".to_string())
+                });
+                let _ = tx.send(SftpBgResult::EditorOpened {
+                    remote_path: remote,
+                    name,
+                    result,
+                });
+            });
+        }
+    }
+
+    /// 内置编辑器保存：上传前（设置开时）先比远程状态，变了先确认。
+    fn sftp_editor_save(&mut self, force: bool) {
+        let Some(session) = self.term.sftp.session.clone() else { return };
+        let Some(editor) = &mut self.term.sftp.editor else { return };
+        if editor.saving {
+            return;
+        }
+        editor.saving = true;
+        editor.confirm_overwrite = false;
+        editor.status = "保存中…".to_string();
+        let remote = editor.remote_path.clone();
+        let orig = editor.orig;
+        let bytes = editor.content.text().into_bytes();
+        let check = self.store.auth.sftp_editor_check_remote && !force;
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            if check {
+                match session.stat(&remote) {
+                    Ok(now)
+                        if remote_edit::remote_changed(
+                            orig.size,
+                            orig.modified,
+                            now.size,
+                            now.modified,
+                        ) =>
+                    {
+                        let _ = tx.send(SftpBgResult::EditorRemoteChanged);
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = tx.send(SftpBgResult::EditorSaved(Err(e)));
+                        return;
+                    }
+                }
+            }
+            let result = session.write_file(&remote, bytes);
+            let _ = tx.send(SftpBgResult::EditorSaved(result));
+        });
+    }
+
+    /// 外部编辑临时文件上传回远程（自动监听或确认后调用）。
+    fn sftp_external_upload(&mut self, remote: &str, temp: &std::path::Path, force: bool) {
+        let Some(session) = self.term.sftp.session.clone() else { return };
+        let orig = self
+            .term
+            .sftp
+            .external_watches
+            .iter()
+            .find(|w| w.remote_path == remote)
+            .map(|w| w.orig);
+        for watch in &mut self.term.sftp.external_watches {
+            if watch.remote_path == remote {
+                watch.uploading = true;
+            }
+        }
+        let remote = remote.to_string();
+        let temp = temp.to_path_buf();
+        let check = self.store.auth.sftp_editor_check_remote && !force;
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let bytes = match std::fs::read(&temp) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = tx.send(SftpBgResult::ExternalUploaded {
+                        remote_path: remote,
+                        result: Err(format!("读取临时文件失败：{e}")),
+                    });
+                    return;
+                }
+            };
+            if check {
+                if let (Some(orig), Ok(now)) = (orig, session.stat(&remote)) {
+                    if remote_edit::remote_changed(
+                        orig.size,
+                        orig.modified,
+                        now.size,
+                        now.modified,
+                    ) {
+                        let _ = now;
+                        let _ = tx.send(SftpBgResult::ExternalRemoteChanged {
+                            remote_path: remote,
+                            temp_path: temp,
+                        });
+                        return;
+                    }
+                }
+            }
+            let result = session.write_file(&remote, bytes);
+            let _ = tx.send(SftpBgResult::ExternalUploaded {
+                remote_path: remote,
+                result,
+            });
+        });
+    }
+
+    /// Tick 里轮询外部编辑临时文件：保存了就自动上传（设置开时）。
+    fn sftp_poll_external(&mut self) {
+        if !self.store.auth.sftp_external_auto_upload {
+            return;
+        }
+        let mut changed: Vec<(String, PathBuf)> = Vec::new();
+        for watch in &mut self.term.sftp.external_watches {
+            if watch.uploading {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&watch.temp_path) else { continue };
+            let mtime = meta.modified().ok();
+            if mtime != watch.last_mtime || meta.len() != watch.last_size {
+                watch.last_mtime = mtime;
+                watch.last_size = meta.len();
+                changed.push((watch.remote_path.clone(), watch.temp_path.clone()));
+            }
+        }
+        for (remote, temp) in changed {
+            self.term.sftp.notice = "外部编辑器已保存，正在上传…".to_string();
+            self.sftp_external_upload(&remote, &temp, false);
+        }
+    }
+
+    /// 其它已连接 SSH 会话（跨会话复制的目标候选）。
+    fn sftp_other_sessions(&self) -> Vec<(u64, String, SshConnection)> {
+        let current = self.term.sftp.for_session;
+        self.term
+            .sessions
+            .sessions
+            .iter()
+            .filter(|s| s.kind == TermSessionKind::Ssh && Some(s.id) != current)
+            .filter_map(|s| {
+                let extra = self.term.ssh_extras.get(&s.id)?;
+                if extra.status != "已连接" {
+                    return None;
+                }
+                let conn = extra.remainder.connection.lock().ok()?.clone()?;
+                Some((s.id, s.name.clone(), conn))
+            })
+            .collect()
+    }
+
+    /// 服务器间复制：选中远程项经本机临时目录中转到目标会话家目录；
+    /// 目标已有同名项则中止（不覆盖）。开关关时按钮不可用。
+    fn sftp_copy_to_session(&mut self, target_id: u64) {
+        if !self.store.auth.sftp_direct_transfer || self.term.sftp.copy_busy {
+            return;
+        }
+        let Some(src_session) = self.term.sftp.session.clone() else { return };
+        let Some(i) = self.term.sftp.remote_selected else {
+            self.term.sftp.notice = "先在右侧选一个远程文件或目录。".to_string();
+            return;
+        };
+        let Some(entry) = self.term.sftp.remote_entries.get(i).cloned() else { return };
+        let Ok(remote) = join_remote_path(&self.term.sftp.remote_dir.clone(), &entry.name)
+        else { return };
+        let Some((_, target_name, conn)) =
+            self.sftp_other_sessions().into_iter().find(|(id, _, _)| *id == target_id)
+        else {
+            self.term.sftp.notice = "目标会话已断开。".to_string();
+            return;
+        };
+        self.term.sftp.copy_busy = true;
+        self.term.sftp.notice = format!("正在复制 {} 到 {target_name}…", entry.name);
+        let name = entry.name.clone();
+        let tx = self.term.sftp.tx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let dest = SftpSession::open(conn.handle, &conn.endpoint, &conn.fingerprint)?;
+                // 等 Connected 事件拿目标家目录。
+                let mut home = String::new();
+                for _ in 0..200 {
+                    match dest.try_recv() {
+                        Some(SftpEvent::Connected { home: h }) => {
+                            home = h;
+                            break;
+                        }
+                        Some(SftpEvent::Disconnected(m)) => return Err(m),
+                        _ => std::thread::sleep(Duration::from_millis(50)),
+                    }
+                }
+                if home.is_empty() {
+                    return Err("目标 SFTP 未就绪".to_string());
+                }
+                if dest
+                    .list_dir(&home)?
+                    .iter()
+                    .any(|e| e.name == name)
+                {
+                    dest.shutdown();
+                    return Err(format!(
+                        "目标家目录已有 {name}，未覆盖（先在目标上改名或删除再复制）。"
+                    ));
+                }
+                let tmp = std::env::temp_dir()
+                    .join(format!("hapcd-copy-{}-{}", std::process::id(), target_id));
+                let _ = std::fs::remove_dir_all(&tmp);
+                std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+                // 中转下载/上传的冲突提问自动答覆盖：临时目录是新建的、
+                // 目标已查过无同名，不会真冲突；Error 自动跳过防挂死。
+                let answer = |session: &SftpSession| {
+                    while let Some(event) = session.try_recv() {
+                        if let SftpEvent::Question(q) = event {
+                            let choice = match q.kind() {
+                                TransferQuestionKind::Conflict => TransferChoice::Overwrite,
+                                _ => TransferChoice::Skip,
+                            };
+                            let _ = session.answer_question(
+                                q.id(),
+                                TransferAnswer::new(choice, true),
+                            );
+                        }
+                    }
+                };
+                let dl = {
+                    let src = src_session.clone();
+                    let remote2 = remote.clone();
+                    let tmp2 = tmp.clone();
+                    let handle = std::thread::spawn(move || src.download(&remote2, &tmp2));
+                    while !handle.is_finished() {
+                        answer(&src_session);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    handle.join().map_err(|_| "下载线程异常".to_string())?
+                };
+                dl?;
+                let local = tmp.join(&name);
+                let dest = Arc::new(dest);
+                let up = {
+                    let dest2 = dest.clone();
+                    let home2 = home.clone();
+                    let handle =
+                        std::thread::spawn(move || dest2.upload(&local, &home2));
+                    while !handle.is_finished() {
+                        answer(&dest);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    handle.join().map_err(|_| "上传线程异常".to_string())?
+                };
+                let summary = up?;
+                dest.shutdown();
+                let _ = std::fs::remove_dir_all(&tmp);
+                Ok(format!(
+                    "已复制 {name} 到 {target_name} 家目录（{} 个文件，经本机中转）",
+                    summary.succeeded
+                ))
+            })();
+            let _ = tx.send(SftpBgResult::CopyToDone(result));
+        });
+    }
+
     /// 传输历史记一条（最新的在前，最多留 8 条）。
     fn sftp_history_push(&mut self, line: String) {
         self.term.sftp.history.insert(0, line);
@@ -5714,7 +10468,8 @@ impl App {
                         Ok(session) => {
                             self.term.sftp.session = Some(session);
                             self.term.sftp.open_error = None;
-                            self.sftp_refresh_local();
+                            self.sftp_apply_default_local_dir();
+                            self.files_refresh();
                         }
                         Err(e) => {
                             self.term.sftp.session = None;
@@ -5745,6 +10500,151 @@ impl App {
                         self.term.sftp.remote_selected = None;
                     }
                 }
+                SftpBgResult::EditorOpened { remote_path, name, result } => {
+                    self.term.sftp.editor_loading = false;
+                    match result {
+                        Ok((text, stat)) => {
+                            self.term.sftp.editor = Some(RemoteEditorUi {
+                                remote_path,
+                                name: name.clone(),
+                                content: text_editor::Content::with_text(&text),
+                                dirty: false,
+                                orig: stat,
+                                saving: false,
+                                status: "已保存".to_string(),
+                                confirm_overwrite: false,
+                            });
+                            self.term.sftp.notice = format!("正在编辑 {name}");
+                        }
+                        Err(e) => self.term.sftp.notice = e,
+                    }
+                }
+                SftpBgResult::EditorSaved(result) => {
+                    if let Some(editor) = &mut self.term.sftp.editor {
+                        editor.saving = false;
+                        match result {
+                            Ok(stat) => {
+                                editor.orig = stat;
+                                editor.dirty = false;
+                                editor.status = "已保存".to_string();
+                                self.term.sftp.notice =
+                                    format!("{} 已保存到远程", editor.name);
+                            }
+                            Err(e) => editor.status = format!("保存失败：{e}"),
+                        }
+                    }
+                    self.sftp_spawn_list();
+                }
+                SftpBgResult::EditorRemoteChanged => {
+                    if let Some(editor) = &mut self.term.sftp.editor {
+                        editor.saving = false;
+                        editor.confirm_overwrite = true;
+                        editor.status =
+                            "远程文件在打开后被改过，覆盖会丢掉那边的修改。".to_string();
+                    }
+                }
+                SftpBgResult::ExternalReady { remote_path, name, result } => {
+                    match result {
+                        Ok((temp_path, stat)) => {
+                            let editor_name = self.store.auth.sftp_external_editor.clone();
+                            match remote_edit::open_external(&editor_name, &temp_path) {
+                                Ok(()) => {
+                                    let meta = std::fs::metadata(&temp_path).ok();
+                                    self.term.sftp.external_watches.retain(|w| {
+                                        w.remote_path != remote_path
+                                    });
+                                    self.term.sftp.external_watches.push(ExternalEditWatch {
+                                        remote_path,
+                                        last_mtime: meta.as_ref().and_then(|m| m.modified().ok()),
+                                        last_size: meta.map(|m| m.len()).unwrap_or(0),
+                                        temp_path,
+                                        orig: stat,
+                                        uploading: false,
+                                    });
+                                    self.term.sftp.notice = if self.store.auth.sftp_external_auto_upload {
+                                        format!("{name} 已在外部编辑器打开，保存后自动上传")
+                                    } else {
+                                        format!("{name} 已在外部编辑器打开（自动上传关，修改不会回传）")
+                                    };
+                                }
+                                Err(e) => self.term.sftp.notice = e,
+                            }
+                        }
+                        Err(e) => self.term.sftp.notice = e,
+                    }
+                }
+                SftpBgResult::ExternalUploaded { remote_path, result } => {
+                    for watch in &mut self.term.sftp.external_watches {
+                        if watch.remote_path == remote_path {
+                            watch.uploading = false;
+                            if let Ok(stat) = result {
+                                watch.orig = stat;
+                            }
+                        }
+                    }
+                    self.term.sftp.notice = match result {
+                        Ok(_) => "外部编辑的修改已上传到远程".to_string(),
+                        Err(e) => format!("上传失败：{e}"),
+                    };
+                    self.sftp_spawn_list();
+                }
+                SftpBgResult::ExternalRemoteChanged { remote_path, temp_path } => {
+                    for watch in &mut self.term.sftp.external_watches {
+                        if watch.remote_path == remote_path {
+                            watch.uploading = false;
+                        }
+                    }
+                    self.term.sftp.external_confirm = Some((remote_path, temp_path));
+                    self.term.sftp.notice =
+                        "远程文件在打开后被改过，上传会覆盖那边的修改。".to_string();
+                }
+                SftpBgResult::ImageReady(result) => {
+                    self.term.sftp.notice = match result {
+                        Ok(path) => {
+                            let _ = remote_edit::open_external("", &path);
+                            "图片已用系统查看器打开".to_string()
+                        }
+                        Err(e) => e,
+                    };
+                }
+                SftpBgResult::CopyToDone(result) => {
+                    self.term.sftp.copy_busy = false;
+                    self.term.sftp.notice = match result {
+                        Ok(msg) => msg,
+                        Err(e) => format!("复制失败：{e}"),
+                    };
+                }
+                SftpBgResult::FilesListed { dir, result } => {
+                    self.term.files.loading = false;
+                    // 目录已切走的过期结果丢弃。
+                    if dir == self.term.files.remote_dir {
+                        match result {
+                            Ok(entries) => {
+                                let all: Vec<PanelEntry> = entries
+                                    .into_iter()
+                                    .map(|e| PanelEntry {
+                                        name: e.name,
+                                        is_dir: e.is_dir,
+                                        size: e.size,
+                                    })
+                                    .collect();
+                                self.files_apply_entries(all);
+                                self.term.files.error = None;
+                            }
+                            Err(e) => {
+                                self.term.files.entries.clear();
+                                self.term.files.error = Some(e);
+                            }
+                        }
+                    }
+                }
+                SftpBgResult::FilesOpDone(result) => {
+                    self.term.files.notice = match result {
+                        Ok(msg) => msg,
+                        Err(e) => e,
+                    };
+                    self.files_refresh();
+                }
                 SftpBgResult::TransferDone(result) => {
                     self.term.sftp.busy = false;
                     self.term.sftp.progress = None;
@@ -5766,6 +10666,7 @@ impl App {
                             };
                             self.sftp_refresh_local();
                             self.sftp_spawn_list();
+                            self.files_refresh();
                         }
                         Err(e) => {
                             self.sftp_history_push(format!("传输失败：{e}"));
@@ -5862,7 +10763,7 @@ impl App {
             .map(|v| {
                 serde_json::json!({
                     "msg_id": v.msg_id, "group_id": v.group_id,
-                    "size": v.size, "text": v.text, "date": v.date,
+                    "size": v.size, "text": v.text, "file_name": v.file_name, "date": v.date,
                 })
             })
             .collect()
@@ -6137,18 +11038,29 @@ impl App {
             .into()
     }
 
-    /// 排序表头按钮：当前键带 ▼/▲，点当前键反向，点别的键切过去（默认方向照 egui 版）。
+    /// 排序表头按钮：当前键带细线 chevron（降序向下/升序向上，
+    /// 0.10.7 与设置分组统一，不再用 ▼/▲ 小三角字形），点当前键
+    /// 反向，点别的键切过去（默认方向照 egui 版）。
     fn tg_sort_button(&self, label: &str, key: TgVideoSort, width: f32) -> Element<'_, Message> {
-        let mark = if self.tg.video_sort == key {
-            if self.tg.video_sort_desc {
-                " ▼"
-            } else {
-                " ▲"
-            }
-        } else {
-            ""
-        };
-        button(text(format!("{label}{mark}")).size(12))
+        let mut content = row![text(label.to_string()).size(12)]
+            .spacing(2)
+            .align_y(iced::alignment::Vertical::Center);
+        if self.tg.video_sort == key {
+            content = content.push(icon_colored(
+                if self.tg.video_sort_desc {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronUp
+                },
+                12.0,
+                Some(if self.is_dark() {
+                    iced::Color::from_rgb8(0x94, 0xa3, 0xb8)
+                } else {
+                    iced::Color::from_rgb8(0x64, 0x74, 0x8b)
+                }),
+            ));
+        }
+        button(content)
             .style(button::text)
             .width(Length::Fixed(width))
             .on_press(Message::TgSort(key))
@@ -6504,7 +11416,18 @@ impl App {
 
     /// 队列里的一项：标题 + 定位/暂停/继续/重试/删除；进度条；已下/总量/百分比 + 速度 + 状态。
     fn tg_queue_row(&self, q: &TgQueueItem) -> Element<'_, Message> {
-        let title = if q.text.is_empty() {
+        // 标题显示实际保存文件名（0.10.8）：out_path 的文件名优先，
+        // 其次原始名，最后才是消息文案——桌面上找得到同名文件。
+        let saved_name = std::path::Path::new(&q.out_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        let title = if !saved_name.is_empty() {
+            saved_name
+        } else if !q.file_name.is_empty() {
+            q.file_name.clone()
+        } else if q.text.is_empty() {
             format!("视频 #{}", q.msg_id)
         } else {
             q.text.clone()
@@ -6549,6 +11472,9 @@ impl App {
             meta = meta.push(
                 text(format!("{} · 平均 {}", fmt_speed(q.speed), fmt_speed(q.avg))).size(12),
             );
+        }
+        if !q.error.is_empty() && q.status == "已完成" {
+            meta = meta.push(text(q.error.clone()).size(12));
         }
         meta = meta.push(space::horizontal());
         meta = meta.push(text(Self::tg_queue_status_text(q)).size(12));
@@ -6693,13 +11619,19 @@ impl App {
     /// 文件面板开关、断开都在顶栏；收起按钮在顶栏最左，收起后按钮
     /// 还在，随时能叫回边栏。
     fn terminal_page(&self) -> Element<'_, Message> {
-        let canvas: Element<'_, Message> = match self
-            .term
-            .sessions
-            .active_id
-            .and_then(|id| self.term.sessions.get(id))
+        if self.term.sftp.editor.is_some()
+            && self.store.auth.sftp_editor_display != "floating"
         {
-            Some(session) => self.term_canvas_wrapped(&session.term),
+            return self.sftp_editor_view();
+        }
+        let pane = |id: u64| -> Option<Element<'_, Message>> {
+            self.term
+                .sessions
+                .get(id)
+                .map(|session| self.term_canvas_wrapped(&session.term, id))
+        };
+        let canvas: Element<'_, Message> = match self.term.sessions.active_id.and_then(pane) {
+            Some(el) => el,
             None => container(
                 text("没有会话，点顶栏 >_ 新建一个本地终端，或从左侧选一台已保存的主机连上。")
                     .size(14),
@@ -6709,10 +11641,210 @@ impl App {
             .height(Fill)
             .into(),
         };
-        let mut main_col = column![container(canvas).width(Fill).height(Fill)]
-            .spacing(0)
-            .height(Fill)
-            .width(Fill);
+        // 右键菜单 + 确认弹窗叠在画布上。菜单层结构（0.13.1 修
+        // 「退不出来」）：全画布透明 mouse_area 背景垫在菜单下，
+        // 左键点菜单外任意处关闭；右键不设 on_right_press，事件
+        // 落到画布重新定位菜单；Esc/滚动/切页在各自处理处关闭。
+        let canvas: Element<'_, Message> = {
+            let mut layers = stack![container(canvas).width(Fill).height(Fill)];
+            if let Some((menu_x, menu_y)) = self.term.context_menu {
+                layers = layers.push(
+                    mouse_area(container(text("")).width(Fill).height(Fill))
+                        .on_press(Message::TermContextClose),
+                );
+                let cmd = cmd_key_label();
+                let recording = self
+                    .term
+                    .sessions
+                    .active_id
+                    .is_some_and(|id| self.term.recordings.contains_key(&id));
+                let is_ssh = self.files_is_remote();
+                let item = |label: String, shortcut: String, action: &'static str| {
+                    button(
+                        row![
+                            text(label).size(12.5),
+                            space::horizontal(),
+                            text(shortcut).size(11),
+                        ]
+                        .align_y(iced::alignment::Vertical::Center),
+                    )
+                    .padding([4, 12])
+                    .width(Length::Fixed(216.0))
+                    .style(ghost_style)
+                    .on_press(Message::TermContextAction(action))
+                };
+                let sep = || {
+                    container(text("").size(2))
+                        .width(Length::Fixed(216.0))
+                        .height(Length::Fixed(1.0))
+                };
+                let mut menu = column![
+                    item("复制".into(), format!("{cmd}C"), "copy"),
+                    item("粘贴".into(), format!("{cmd}V"), "paste"),
+                    item("全选".into(), format!("{cmd}A"), "select_all"),
+                    sep(),
+                    item("查找…".into(), format!("{cmd}F"), "find"),
+                    item("清屏".into(), format!("⇧{cmd}K"), "clear"),
+                    item(
+                        if recording {
+                            "停止录制 ●".into()
+                        } else {
+                            "录制当前终端…".into()
+                        },
+                        String::new(),
+                        "record",
+                    ),
+                    item(
+                        format!(
+                            "传输文件 {}",
+                            if self.term.menu_sub_transfer { "▾" } else { "▸" }
+                        ),
+                        String::new(),
+                        "transfer",
+                    ),
+                ]
+                .spacing(2);
+                if self.term.menu_sub_transfer {
+                    if is_ssh {
+                        menu = menu
+                            .push(item("　上传文件到当前目录".into(), String::new(), "upload"))
+                            .push(item("　下载选中文件".into(), String::new(), "download"));
+                    }
+                    menu = menu.push(item(
+                        "　打开文件面板".into(),
+                        String::new(),
+                        "files",
+                    ));
+                }
+                menu = menu.push(sep()).push(item(
+                    format!(
+                        "{}撰写窗格",
+                        if self.term.compose.open { "✓ " } else { "　" }
+                    ),
+                    format!("⇧{cmd}E"),
+                    "compose",
+                ));
+                layers = layers.push(
+                    container(
+                        container(menu).padding(4).style(|theme: &Theme| {
+                            container::Style {
+                                background: Some(iced::Background::Color(
+                                    theme.extended_palette().background.weak.color,
+                                )),
+                                border: iced::Border {
+                                    color: theme
+                                        .extended_palette()
+                                        .background
+                                        .strong
+                                        .color,
+                                    width: 1.0,
+                                    radius: 8.0.into(),
+                                },
+                                ..Default::default()
+                            }
+                        }),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .align_x(iced::alignment::Horizontal::Left)
+                    .align_y(iced::alignment::Vertical::Top)
+                    .padding(iced::Padding {
+                        top: menu_y.max(0.0),
+                        left: menu_x.max(0.0),
+                        ..iced::Padding::ZERO
+                    }),
+                );
+            }
+            if let Some(confirm) = &self.term.confirm {
+                let (title, body) = match confirm {
+                    TermConfirm::MultilinePaste(text) => (
+                        "多行粘贴确认",
+                        format!(
+                            "要粘贴 {} 行内容到终端吗？\n{}",
+                            text.lines().count(),
+                            text.lines().take(6).collect::<Vec<_>>().join("\n")
+                        ),
+                    ),
+                    TermConfirm::Dangerous(line, reason) => (
+                        "高危命令确认",
+                        format!("{reason}\n命令：{line}\n确定执行吗？"),
+                    ),
+                    TermConfirm::Compose(text, reason) => (
+                        "发送确认",
+                        format!(
+                            "{reason}\n{}\n确定发送吗？",
+                            text.lines().take(6).collect::<Vec<_>>().join("\n")
+                        ),
+                    ),
+                };
+                layers = layers.push(
+                    container(
+                        container(
+                            column![
+                                text(title).size(15),
+                                text(body).size(13),
+                                row![
+                                    button(text("取消").size(13))
+                                        .style(ghost_style)
+                                        .on_press(Message::TermConfirmNo),
+                                    button(text("确定").size(13))
+                                        .style(button::primary)
+                                        .on_press(Message::TermConfirmYes),
+                                ]
+                                .spacing(10),
+                            ]
+                            .spacing(12),
+                        )
+                        .padding(18)
+                        .width(Length::Fixed(460.0))
+                        .style(|theme: &Theme| container::Style {
+                            background: Some(iced::Background::Color(
+                                theme.extended_palette().background.weak.color,
+                            )),
+                            border: iced::Border {
+                                color: theme.extended_palette().background.strong.color,
+                                width: 1.0,
+                                radius: 10.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    )
+                    .width(Fill)
+                    .height(Fill)
+                    .center_x(Fill)
+                    .center_y(Fill),
+                );
+            }
+            layers.width(Fill).height(Fill).into()
+        };
+        let mut main_col = column![].spacing(0).height(Fill).width(Fill);
+        if self.term.find.is_some() {
+            main_col = main_col.push(self.term_find_bar());
+        }
+        // 右边缘文件夹开关（学 ShellRS）：浮在画布右上角，
+        // 本地终端也能打开文件面板。
+        let canvas = stack![
+            container(canvas).width(Fill).height(Fill),
+            container(
+                button(icon(Icon::FileTransfer, 15.0))
+                    .padding(5)
+                    .style(ghost_style)
+                    .on_press(Message::FilesToggle),
+            )
+            .width(Fill)
+            .align_x(iced::alignment::Horizontal::Right)
+            .padding(iced::Padding {
+                top: 6.0,
+                right: 6.0,
+                ..iced::Padding::ZERO
+            }),
+        ]
+        .width(Fill)
+        .height(Fill);
+        main_col = main_col.push(container(canvas).width(Fill).height(Fill));
+        if self.term.compose.open {
+            main_col = main_col.push(self.compose_pane_view());
+        }
         if self.term.sftp_panel_open {
             main_col = main_col.push(self.sftp_panel_handle());
             main_col = main_col.push(
@@ -6728,18 +11860,404 @@ impl App {
             main_row = main_row.push(self.sidebar_frame(self.term_host_sidebar()));
         }
         main_row = main_row.push(main_col);
-        container(
-            column![
-                main_row,
-                container(text(&self.term.status_line).size(12))
-                    .height(Length::Fixed(TERM_STATUS_H)),
-            ]
-            .spacing(PAGE_SPACING),
-        )
+        if self.store.auth.files_panel_open {
+            main_row = main_row.push(self.files_panel_handle());
+            main_row = main_row.push(
+                container(self.files_panel_view())
+                    .width(Length::Fixed(
+                        self.store.auth.files_panel_width.clamp(220.0, 520.0),
+                    ))
+                    .height(Fill),
+            );
+        }
+        // 0.14.3：状态提示（本地终端运行中/录制已停止…）搬进底部
+        // 状态栏、跟在嗅探服务状态后面；页内不再单独占一行，主机
+        // 边栏与终端/撰写区占满腾出来的高度。
+        container(main_row)
         .padding(PAGE_PADDING)
         .width(Fill)
         .height(Fill)
         .into()
+    }
+
+
+    /// 查找条（0.14.0）：输入即找、回车/↓ 下一处、↑ 上一处、
+    /// Esc 关闭。命中数与当前位置显示在右侧。
+    fn term_find_bar(&self) -> Element<'_, Message> {
+        let find = self.term.find.as_ref().expect("find bar only when open");
+        let count = if find.query.is_empty() {
+            String::new()
+        } else if find.matches.is_empty() {
+            "无命中".to_string()
+        } else {
+            format!(
+                "{}/{}",
+                find.current.map(|i| i + 1).unwrap_or(0),
+                find.matches.len()
+            )
+        };
+        container(
+            row![
+                icon(Icon::Search, 14.0),
+                text_input("在回滚中查找…", &find.query)
+                    .id(iced::widget::Id::new("term-find-input"))
+                    .on_input(Message::TermFindInput)
+                    .on_submit(Message::TermFindStep(true))
+                    .size(INPUT_TEXT_SIZE)
+                    .padding(INPUT_PADDING)
+                    .width(Length::Fixed(260.0)),
+                text(count).size(12),
+                button(text("↑").size(12))
+                    .style(ghost_style)
+                    .on_press(Message::TermFindStep(false)),
+                button(text("↓").size(12))
+                    .style(ghost_style)
+                    .on_press(Message::TermFindStep(true)),
+                space::horizontal(),
+                button(icon(Icon::Close, 13.0))
+                    .style(ghost_style)
+                    .on_press(Message::TermFindClose),
+            ]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .height(Length::Fixed(FIND_BAR_H))
+        .width(Fill)
+        .padding([2, 6])
+        .into()
+    }
+
+    /// 撰写窗格（0.14.0，学 ShellRS）：标题带会话名，片段/
+    /// Ctrl+C/发送/关闭在右上；回车发送、Shift+Enter 换行、
+    /// ↑↓ 翻历史（订阅层判定，见 ComposeEnterKey）。
+    fn compose_pane_view(&self) -> Element<'_, Message> {
+        let compose = &self.term.compose;
+        let session_name = self
+            .term
+            .sessions
+            .active_id
+            .and_then(|id| self.term.sessions.get(id))
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let header = row![
+            text(format!("撰写窗格 · {session_name}")).size(12.5),
+            text(&compose.status).size(11.5),
+            space::horizontal(),
+            button(text("片段").size(12))
+                .style(ghost_style)
+                .on_press(Message::ComposeSnippetsToggle),
+            button(text("Ctrl+C").size(12))
+                .style(ghost_style)
+                .on_press(Message::ComposeCtrlC),
+            button(text("发送").size(12))
+                .style(button::primary)
+                .on_press(Message::ComposeSend),
+            button(icon(Icon::Close, 13.0))
+                .style(ghost_style)
+                .on_press(Message::ComposeToggle),
+        ]
+        .spacing(6)
+        .align_y(iced::alignment::Vertical::Center);
+        let editor = text_editor(&compose.content)
+            .id(iced::widget::Id::new("compose-input"))
+            .placeholder("输入命令，回车执行，Shift+Enter 换行，↑ ↓ 翻看历史")
+            .on_action(Message::ComposeEdit)
+            .height(Length::Fixed(64.0));
+        let mut col = column![header, editor].spacing(4);
+        if compose.snippets_open {
+            let mut list = column![].spacing(2);
+            for (i, snippet) in compose.snippets.iter().enumerate() {
+                list = list.push(
+                    row![
+                        button(text(&snippet.name).size(12))
+                            .style(ghost_style)
+                            .on_press(Message::ComposeSnippetInsert(i)),
+                        text(snippet.text.lines().next().unwrap_or("")).size(11.5),
+                        space::horizontal(),
+                        button(icon(Icon::Trash, 12.0))
+                            .style(ghost_style)
+                            .on_press(Message::ComposeSnippetDelete(i)),
+                    ]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center),
+                );
+            }
+            if compose.snippets.is_empty() {
+                list = list.push(text("还没有片段：写好内容点「存为片段」").size(11.5));
+            }
+            col = col.push(
+                row![
+                    text_input("片段名（可空）", &compose.snippet_name)
+                        .on_input(Message::ComposeSnippetName)
+                        .size(INPUT_TEXT_SIZE)
+                        .padding(INPUT_PADDING)
+                        .width(Length::Fixed(160.0)),
+                    button(text("存为片段").size(12))
+                        .style(ghost_style)
+                        .on_press(Message::ComposeSnippetSave),
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+            col = col.push(scrollable(list).height(Length::Fixed(28.0)));
+        }
+        container(col)
+            .height(Length::Fixed(COMPOSE_PANE_H))
+            .width(Fill)
+            .padding([6, 8])
+            .style(container::rounded_box)
+            .into()
+    }
+
+    /// 文件面板左边缘拖动手柄（6px）。
+    fn files_panel_handle(&self) -> Element<'_, Message> {
+        let dragging = self.term.files.dragging;
+        mouse_area(
+            container(text(""))
+                .width(Length::Fixed(6.0))
+                .height(Fill)
+                .style(move |theme: &Theme| container::Style {
+                    background: Some(iced::Background::Color(if dragging {
+                        theme.palette().primary
+                    } else {
+                        theme.extended_palette().background.strong.color
+                    })),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::FilesDragStart)
+        .into()
+    }
+
+    /// 右侧文件面板（0.14.0，学 ShellRS）：工具栏（新建文件/
+    /// 新建文件夹/主目录/刷新/后退/前进/显示隐藏）+ 路径 +
+    /// 名称/大小可排序列表（.. 上级、目录在前、双击打开、
+    /// 右键小菜单）+ 页脚项目数/隐藏数/目录跟随。
+    fn files_panel_view(&self) -> Element<'_, Message> {
+        let files = &self.term.files;
+        let remote = self.files_is_remote();
+        let tool = |label: &'static str, msg: Message| {
+            button(text(label).size(11.5)).style(ghost_style).on_press(msg)
+        };
+        let toolbar = row![
+            tool("新建文件", Message::FilesNewKind(Some(false))),
+            tool("新建文件夹", Message::FilesNewKind(Some(true))),
+            tool("主目录", Message::FilesHome),
+            tool("刷新", Message::FilesRefresh),
+            tool("←", Message::FilesBack),
+            tool("→", Message::FilesForward),
+            tool(
+                if self.store.auth.sftp_show_hidden { "隐藏文件✓" } else { "隐藏文件" },
+                Message::FilesShowHidden(!self.store.auth.sftp_show_hidden),
+            ),
+            space::horizontal(),
+            button(icon(Icon::Close, 13.0))
+                .style(ghost_style)
+                .on_press(Message::FilesToggle),
+        ]
+        .spacing(2)
+        .align_y(iced::alignment::Vertical::Center);
+        let path_text = if remote {
+            if files.remote_dir.is_empty() {
+                "（SFTP 未连接）".to_string()
+            } else {
+                files.remote_dir.clone()
+            }
+        } else {
+            files.local_dir.display().to_string()
+        };
+        let sort_label = |key: PanelSort, label: &'static str| {
+            if files.sort == key {
+                format!("{label} {}", if files.descending { "↓" } else { "↑" })
+            } else {
+                label.to_string()
+            }
+        };
+        let header = row![
+            button(text(sort_label(PanelSort::Name, "名称")).size(12))
+                .style(ghost_style)
+                .on_press(Message::FilesSort(PanelSort::Name))
+                .width(Fill),
+            button(text(sort_label(PanelSort::Size, "大小")).size(12))
+                .style(ghost_style)
+                .on_press(Message::FilesSort(PanelSort::Size)),
+        ]
+        .spacing(4);
+        let mut list = column![].spacing(1);
+        // .. 上级
+        list = list.push(
+            mouse_area(
+                button(text("..").size(12.5))
+                    .style(ghost_style)
+                    .on_press(Message::FilesUp)
+                    .width(Fill),
+            )
+            .on_double_click(Message::FilesUp),
+        );
+        if files.loading {
+            list = list.push(text("正在列出目录…").size(12));
+        }
+        if let Some(err) = &files.error {
+            list = list.push(text(err.clone()).size(12));
+        }
+        for (i, entry) in files.entries.iter().enumerate() {
+            let label = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            let size = if entry.is_dir {
+                String::new()
+            } else {
+                human_size(entry.size)
+            };
+            let btn = button(
+                row![
+                    text(label).size(12.5),
+                    space::horizontal(),
+                    text(size).size(11.5),
+                ]
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .on_press(Message::FilesSelect(i))
+            .width(Fill);
+            let btn = if files.selected == Some(i) {
+                btn.style(button::primary)
+            } else {
+                btn.style(ghost_style)
+            };
+            list = list.push(
+                mouse_area(btn)
+                    .on_double_click(Message::FilesOpen(i))
+                    .on_right_press(Message::FilesCtx(i)),
+            );
+            if files.ctx_row == Some(i) {
+                let ctx_item = |label: &'static str, action: &'static str| {
+                    button(text(label).size(12))
+                        .style(ghost_style)
+                        .on_press(Message::FilesCtxAction(action))
+                };
+                let mut ctx = column![
+                    ctx_item("打开", "open"),
+                    ctx_item("重命名", "rename"),
+                    ctx_item("删除", "delete"),
+                    ctx_item("复制路径", "copy_path"),
+                ]
+                .spacing(1);
+                if !remote {
+                    ctx = ctx.push(ctx_item("在文件管理器显示", "reveal"));
+                }
+                list = list.push(
+                    container(ctx)
+                        .padding(4)
+                        .style(container::rounded_box)
+                        .width(Fill),
+                );
+            }
+        }
+        let mut col = column![
+            row![
+                text("文件").size(13.5),
+                text(if remote { "远程" } else { "本地" }).size(11.5),
+            ]
+            .spacing(6),
+            toolbar,
+            text(path_text).size(11.5),
+        ]
+        .spacing(4);
+        if let Some(is_dir) = files.new_kind {
+            col = col.push(
+                row![
+                    text_input(
+                        if is_dir { "文件夹名" } else { "文件名" },
+                        &files.new_name,
+                    )
+                    .on_input(Message::FilesNewName)
+                    .on_submit(Message::FilesNewSubmit)
+                    .size(INPUT_TEXT_SIZE)
+                    .padding(INPUT_PADDING)
+                    .width(Fill),
+                    button(text("新建").size(12))
+                        .style(button::primary)
+                        .on_press(Message::FilesNewSubmit),
+                    button(text("取消").size(12))
+                        .style(ghost_style)
+                        .on_press(Message::FilesNewKind(None)),
+                ]
+                .spacing(4),
+            );
+        }
+        if files.rename_of.is_some() {
+            col = col.push(
+                row![
+                    text_input("新名字", &files.rename_text)
+                        .on_input(Message::FilesRenameText)
+                        .on_submit(Message::FilesRenameSubmit)
+                        .size(INPUT_TEXT_SIZE)
+                        .padding(INPUT_PADDING)
+                        .width(Fill),
+                    button(text("改名").size(12))
+                        .style(button::primary)
+                        .on_press(Message::FilesRenameSubmit),
+                    button(text("取消").size(12))
+                        .style(ghost_style)
+                        .on_press(Message::FilesRenameCancel),
+                ]
+                .spacing(4),
+            );
+        }
+        if let Some((name, is_dir)) = &files.delete_of {
+            col = col.push(
+                row![
+                    text(format!(
+                        "删除{}{}？",
+                        name,
+                        if *is_dir { "（整个文件夹）" } else { "" }
+                    ))
+                    .size(12),
+                    button(text("删除").size(12))
+                        .style(button::danger)
+                        .on_press(Message::FilesDeleteConfirm),
+                    button(text("取消").size(12))
+                        .style(ghost_style)
+                        .on_press(Message::FilesDeleteCancel),
+                ]
+                .spacing(4)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+        }
+        col = col.push(header);
+        col = col.push(scrollable(list).height(Fill));
+        if !files.notice.is_empty() {
+            col = col.push(text(&files.notice).size(11.5));
+        }
+        col = col.push(
+            row![
+                text(format!(
+                    "{} 个项目{}",
+                    files.total_count,
+                    if files.hidden_count > 0 {
+                        format!(" · 隐藏 {} 项", files.hidden_count)
+                    } else {
+                        String::new()
+                    }
+                ))
+                .size(11.5),
+                space::horizontal(),
+                text("目录跟随").size(11.5),
+                toggler(self.store.auth.files_follow_cwd)
+                    .on_toggle(Message::FilesFollow)
+                    .size(16),
+            ]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center),
+        );
+        container(col.height(Fill))
+            .padding(8)
+            .style(container::rounded_box)
+            .width(Fill)
+            .height(Fill)
+            .into()
     }
 
     /// 文件传输面板上边缘分隔条（6px）：按下开始拖，上下移动改面板
@@ -6810,15 +12328,16 @@ impl App {
             // 内部两个按钮底色透明——不再是 [名称段][× 段] 两段拼接。
             // 点击分工不变：名称区切换会话，× 只关该会话；不包
             // mouse_area，× 点击不会被吃（spike 实测的坑仍避开）。
-            let label = button(
-                row![
-                    icon(Icon::Terminal, 12.0),
-                    text(session.name.clone()).size(12),
-                    text(status).size(11),
-                ]
-                .spacing(6)
-                .align_y(iced::alignment::Vertical::Center),
-            )
+            let mut label_row = row![
+                icon(Icon::Terminal, 12.0),
+                text(session.name.clone()).size(12),
+            ]
+            .spacing(6)
+            .align_y(iced::alignment::Vertical::Center);
+            if !status.is_empty() {
+                label_row = label_row.push(text(status).size(11));
+            }
+            let label = button(label_row)
             .on_press(Message::TermSessionSwitch(session.id))
             .padding(iced::Padding { top: 4.0, right: 4.0, bottom: 4.0, left: 8.0 })
             .style(session_tab_button_style(active));
@@ -6827,10 +12346,10 @@ impl App {
                 .padding(iced::Padding { top: 4.0, right: 6.0, bottom: 4.0, left: 2.0 })
                 .style(session_tab_button_style(active));
             tabs = tabs.push(
-                // 0.9.4 tooltip 规矩不变：标签带文字不弹提示，× 是
-                // 纯图标保留“关闭这个会话”。
+                // 标签带文字不弹提示；× 关闭谁都懂，也不弹
+                // （0.10.7，用户标注）。
                 container(
-                    row![label, tip_text(close, "关闭这个会话")]
+                    row![label, close]
                         .spacing(0)
                         .align_y(iced::alignment::Vertical::Center),
                 )
@@ -6956,9 +12475,11 @@ impl App {
     /// 底部状态行里，这里不放，避免长文本把标签挤出右边界）。
     fn term_session_state_short(&self, session: &TermSession) -> String {
         match &session.status {
+            // 运行中是默认态，标签上不写（0.10.7，用户标注）；
+            // SSH 已连接同理。只留非默认态：正在连接…/已退出/错误。
             SessionStatus::Running => match self.term.ssh_extras.get(&session.id) {
-                Some(extra) => extra.status.clone(),
-                None => "运行中".to_string(),
+                Some(extra) if extra.status != "已连接" => extra.status.clone(),
+                _ => String::new(),
             },
             SessionStatus::Exited(code) => match code {
                 Some(c) => format!("已退出（{c}）"),
@@ -6976,6 +12497,40 @@ impl App {
     /// host+port+user 去重存进 hosts.json，然后走现有的
     /// `term_ssh_connect` 新开一个 SSH 会话标签并选中它，关弹窗。
     /// 连接按钮只看主机/用户名填没填（正在连别的也不拦着再连一台）。
+    /// 新建主机弹窗凭据下拉的标签：手动填写 + 已解锁时的凭据
+    ///（名称 · id，尾部 id 供选择回调解析）；锁定时只给手动填写
+    /// 与已选凭据的占位（连接时会先引导解锁）。
+    fn cred_choice_labels(&self) -> Vec<String> {
+        let mut labels = vec!["手动填写".to_string()];
+        if let Some(vault) = &self.keychain.vault {
+            for c in vault.credentials() {
+                let name = if c.name.trim().is_empty() {
+                    "未命名凭据"
+                } else {
+                    c.name.trim()
+                };
+                labels.push(format!("{name} · {}", c.id));
+            }
+        } else if !self.term.ssh_form.credential_id.is_empty() {
+            labels.push(format!(
+                "钥匙串凭据（已锁定） · {}",
+                self.term.ssh_form.credential_id
+            ));
+        }
+        labels
+    }
+
+    fn cred_choice_selected_label(&self) -> String {
+        let id = &self.term.ssh_form.credential_id;
+        if id.is_empty() {
+            return "手动填写".to_string();
+        }
+        self.cred_choice_labels()
+            .into_iter()
+            .find(|l| l.rsplit_once('·').is_some_and(|(_, t)| t.trim() == id))
+            .unwrap_or_else(|| format!("钥匙串凭据 · {id}"))
+    }
+
     fn term_new_host_dialog(&self) -> Element<'_, Message> {
         let f = &self.term.ssh_form;
         let mut form = column![
@@ -7017,6 +12572,28 @@ impl App {
             .spacing(8)
             .align_y(iced::alignment::Vertical::Center),
             row![
+                text("凭据：").size(14).width(Length::Fixed(80.0)),
+                pick_list(
+                    self.cred_choice_labels(),
+                    Some(self.cred_choice_selected_label()),
+                    move |label: String| {
+                        // 标签格式「名称（id 前 6 位）」或「手动填写」；
+                        // 按标签反查 id 在 update 里做不到（无 self），
+                        // 这里把 id 编进标签尾部解析。
+                        let id = label
+                            .rsplit_once('·')
+                            .map(|(_, tail)| tail.trim().to_string())
+                            .filter(|t| t != "手动填写")
+                            .unwrap_or_default();
+                        Message::TermSshCredential(id)
+                    },
+                )
+                .width(Fill)
+                .padding(INPUT_PADDING),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+            row![
                 text("认证方式：").size(14).width(Length::Fixed(80.0)),
                 pick_list(
                     vec![SshAuthKind::Password, SshAuthKind::Key],
@@ -7030,6 +12607,7 @@ impl App {
             .align_y(iced::alignment::Vertical::Center),
         ]
         .spacing(8);
+        if f.credential_id.is_empty() {
         match f.auth_kind {
             SshAuthKind::Password => {
                 form = form.push(
@@ -7072,9 +12650,16 @@ impl App {
                 );
             }
         }
+        } else {
+            form = form.push(
+                text("将使用钥匙串凭据的用户名与密码/私钥连接，用户名留空则用凭据里的。")
+                    .size(12),
+            );
+        }
         // 连接按钮只看主机/用户名填没填：正在连别的也不拦着再连一台
         //（connecting_sessions 每路各记各的，0.4.0 多 SSH）。
-        let can_connect = !f.host.trim().is_empty() && !f.user.trim().is_empty();
+        let can_connect = !f.host.trim().is_empty()
+            && (!f.user.trim().is_empty() || !f.credential_id.is_empty());
         form = form.push(
             row![
                 space::horizontal(),
@@ -7087,7 +12672,7 @@ impl App {
             .align_y(iced::alignment::Vertical::Center),
         );
         form = form.push(
-            text("密码和密钥口令只留在内存里，不会写进 hosts.json。").size(12),
+            text("密码和密钥口令只留在内存里，不会写进 hosts.json；凭据只记 id，秘密在钥匙串里加密保存。").size(12),
         );
         container(form)
             .width(Length::Fixed(520.0))
@@ -7099,34 +12684,63 @@ impl App {
     /// 终端 canvas 外包一层收滚轮事件的 mouse_area：滚轮上（y>0）
     /// 进历史 3 行，下（y<0）回到底 3 行；像素级滚轮按约 16px 一行折算。
     /// 只滚当前页签的终端（看得见的 canvas 才收得到滚轮事件）。
-    fn term_canvas_wrapped<'a>(&'a self, term: &'a TermState) -> Element<'a, Message> {
-        // 画布事件映射回应用 Message；焦点/接受输入在 view 时按当前
-        // 状态算好（捕获时刻判定），覆盖层期间 accept=false。
-        // 字号/字体名读设置，与 term_size 的格子数学同源。
-        let canvas: Element<'a, Message> = term_canvas(
+    fn term_canvas_wrapped<'a>(
+        &'a self,
+        term: &'a TermState,
+        session_id: u64,
+    ) -> Element<'a, Message> {
+        let since_input = self.term.last_input.elapsed().as_millis();
+        let blink_on = if self.store.auth.term_cursor_blink {
+            since_input < 530 || (since_input / 530) % 2 == 0
+        } else {
+            true
+        };
+        let is_active = self.term.sessions.active_id == Some(session_id);
+        let opts = TermCanvasOpts {
+            wheel_arrows: self.store.auth.term_wheel_arrows,
+            auto_copy: self.store.auth.term_auto_copy,
+            suggestion: if is_active { self.term_suggestion() } else { None },
+            suggestion_opacity: self.store.auth.term_suggestion_opacity,
+            line_height: crate::term_logic::clamp_line_height(
+                self.store.auth.term_line_height,
+            ),
+        };
+        let canvas = term_canvas(
             term,
-            self.term.focused,
+            self.term.focused && is_active,
             self.term_accept_input(),
             self.term_font_size(),
             &self.store.auth.term_font_family,
+            blink_on,
+            opts,
         )
-        .map(Message::TermCanvas);
-        mouse_area(canvas)
-            .on_scroll(|delta| {
-                let y = match delta {
-                    mouse::ScrollDelta::Lines { y, .. } => y,
-                    mouse::ScrollDelta::Pixels { y, .. } => y / 16.0,
-                };
-                let steps = if y > 0.0 {
-                    3
-                } else if y < 0.0 {
-                    -3
-                } else {
-                    0
-                };
-                Message::TermScroll(steps)
-            })
-            .into()
+        .map(move |ev| Message::TermCanvasPane(session_id, ev));
+        // 行号/时间戳槽。
+        if self.store.auth.term_line_numbers || self.store.auth.term_timestamps {
+            let labels = term.gutter_labels();
+            let (_, cell_h) = crate::term::state::cell_size_with(
+                self.term_font_size(),
+                crate::term_logic::clamp_line_height(self.store.auth.term_line_height),
+            );
+            let mut gutter = column![].spacing(0);
+            for label in labels {
+                gutter = gutter.push(
+                    container(
+                        text(label.unwrap_or_default())
+                            .size(self.term_font_size() * 0.72),
+                    )
+                    .height(Length::Fixed(cell_h))
+                    .width(Length::Fixed(92.0))
+                    .align_y(iced::alignment::Vertical::Center),
+                );
+            }
+            row![gutter, container(canvas).width(Fill).height(Fill)]
+                .spacing(0)
+                .height(Fill)
+                .into()
+        } else {
+            canvas
+        }
     }
 
     // ================= SFTP 双栏（0.3.0） =================
@@ -7222,6 +12836,15 @@ impl App {
                     .then_some(Message::SftpUpload),
             )
             .style(button::primary),
+            button(text("复制到另一台服务器"))
+            .on_press_maybe(
+                (self.store.auth.sftp_direct_transfer
+                    && !sftp.busy
+                    && !sftp.copy_busy
+                    && sftp.connected
+                    && sftp.remote_selected.is_some())
+                .then_some(Message::SftpCopyToOpen),
+            ),
             if sftp.busy {
                 button(text("取消传输")).on_press(Message::SftpCancel)
             } else {
@@ -7338,8 +12961,15 @@ impl App {
             } else {
                 btn.style(button::text)
             };
-            list = list.push(btn);
+            // 双击：目录进入、文件按默认方式打开、图片预览（0.11.2）。
+            list = list.push(
+                mouse_area(btn).on_double_click(Message::SftpRemoteOpen(i)),
+            );
         }
+        let file_selected = sftp
+            .remote_selected
+            .and_then(|i| sftp.remote_entries.get(i))
+            .is_some_and(|e| !e.is_dir);
         let enter_row = row![
             button(text("进入选中目录"))
             .on_press_maybe(
@@ -7348,7 +12978,11 @@ impl App {
                     .is_some_and(|e| e.is_dir)
                     .then_some(Message::SftpRemoteEnter),
             ),
-            text("点一行选中它，目录再点“进入选中目录”。").size(12),
+            button(text("编辑"))
+                .on_press_maybe(file_selected.then_some(Message::SftpEditBuiltin)),
+            button(text("外部编辑"))
+                .on_press_maybe(file_selected.then_some(Message::SftpEditExternal)),
+            text("双击文件打开编辑，图片双击预览。").size(12),
         ]
         .spacing(8)
         .align_y(iced::alignment::Vertical::Center);
@@ -7410,6 +13044,113 @@ impl App {
         .into()
     }
 
+    /// 内置远程编辑器（0.11.2）：嵌入全屏占终端工作区，浮窗走 modal。
+    fn sftp_editor_view(&self) -> Element<'_, Message> {
+        let Some(editor) = &self.term.sftp.editor else {
+            return container(text("")).into();
+        };
+        let mut header = row![
+            text(format!("编辑 {}", editor.name)).size(14),
+            text(&editor.remote_path).size(12),
+            text(&editor.status).size(12),
+            space::horizontal(),
+            button(text(if editor.dirty { "保存 *" } else { "保存" }))
+                .on_press_maybe(
+                    (editor.dirty && !editor.saving).then_some(Message::SftpEditorSave)
+                )
+                .style(button::primary),
+            button(text("关闭")).on_press(Message::SftpEditorClose),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center);
+        if editor.confirm_overwrite {
+            header = header.push(
+                button(text("仍要覆盖"))
+                    .on_press(Message::SftpEditorSaveForce)
+                    .style(button::danger),
+            );
+        }
+        container(
+            column![
+                header,
+                text_editor(&editor.content)
+                    .on_action(Message::SftpEditorAction)
+                    .height(Fill)
+                    .font(mono_font_named(&self.store.auth.notes_code_font)),
+            ]
+            .spacing(8)
+            .height(Fill),
+        )
+        .padding(12)
+        .width(Fill)
+        .height(Fill)
+        .style(container::rounded_box)
+        .into()
+    }
+
+    /// 「复制到另一台服务器」目标选择（0.11.2）。
+    fn sftp_copy_to_dialog(&self) -> Element<'_, Message> {
+        let others = self.sftp_other_sessions();
+        let mut col = column![
+            text("复制到另一台服务器").size(16),
+            text("复制到目标会话的家目录，经本机中转；目标已有同名项则中止、不覆盖。")
+                .size(12),
+        ]
+        .spacing(8);
+        if others.is_empty() {
+            col = col.push(text("没有其它已连接的 SSH 会话，先再连一台。").size(13));
+        }
+        for (id, name, conn) in others {
+            col = col.push(
+                button(text(format!("{name}（{}）", conn.endpoint)).size(13))
+                    .width(Fill)
+                    .on_press(Message::SftpCopyToSession(id)),
+            );
+        }
+        col = col.push(
+            row![space::horizontal(), button(text("取消")).on_press(Message::SftpCopyToCancel)]
+                .spacing(8),
+        );
+        container(col.spacing(8))
+            .width(Length::Fixed(480.0))
+            .padding(16)
+            .style(container::rounded_box)
+            .into()
+    }
+
+    /// 外部编辑上传前远程已变更确认（0.11.2）。
+    fn sftp_external_confirm_dialog(&self) -> Element<'_, Message> {
+        let remote = self
+            .term
+            .sftp
+            .external_confirm
+            .as_ref()
+            .map(|(r, _)| r.clone())
+            .unwrap_or_default();
+        container(
+            column![
+                text("远程文件已变更").size(16),
+                text(format!(
+                    "{remote} 在打开后被改过，上传外部编辑的修改会覆盖那边的改动。"
+                ))
+                .size(13),
+                row![
+                    space::horizontal(),
+                    button(text("取消上传")).on_press(Message::SftpExternalUploadCancel),
+                    button(text("仍要覆盖"))
+                        .on_press(Message::SftpExternalUploadForce)
+                        .style(button::danger),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fixed(520.0))
+        .padding(16)
+        .style(container::rounded_box)
+        .into()
+    }
+
     /// SFTP 传输提问弹窗（Conflict / InvalidResume / Error 三种）：
     /// 覆盖 / 跳过 / 重试 / 从头重传 / 取消整批。Resume 提问不会到
     /// 这里（sftp.rs 里自动答了断点续传）。
@@ -7420,18 +13161,36 @@ impl App {
         let (title, desc, buttons): (&str, String, Vec<(String, Message)>) = match question
             .kind()
         {
-            TransferQuestionKind::Conflict => (
-                "目标已存在",
-                format!(
-                    "{} 已存在，怎么办？",
-                    question.path()
-                ),
-                vec![
-                    ("覆盖".to_string(), Message::SftpAnswerOverwrite),
+            TransferQuestionKind::Conflict => {
+                // 默认推荐按设置：文件夹合并 / 文件覆盖（0.11.2）。
+                let proceed_label = if question.is_dir() { "合并" } else { "覆盖" };
+                let proceed_first = remote_edit::conflict_default(
+                    question.is_dir(),
+                    self.store.auth.sftp_folder_merge,
+                    self.store.auth.sftp_file_overwrite,
+                ) == remote_edit::ConflictDefault::Proceed;
+                let mut btns = vec![
+                    (proceed_label.to_string(), Message::SftpAnswerOverwrite),
                     ("跳过".to_string(), Message::SftpAnswerSkip),
                     ("取消传输".to_string(), Message::SftpAnswerCancel),
-                ],
-            ),
+                ];
+                if !proceed_first {
+                    btns.swap(0, 1);
+                }
+                (
+                    if question.is_dir() { "目标文件夹已存在" } else { "目标已存在" },
+                    format!(
+                        "{} 已存在，怎么办？{}",
+                        question.path(),
+                        if question.is_dir() {
+                            "合并会保留已有文件，同名文件再逐个问。"
+                        } else {
+                            ""
+                        }
+                    ),
+                    btns,
+                )
+            }
             TransferQuestionKind::InvalidResume => (
                 "断点续传记录对不上",
                 format!(
@@ -7596,84 +13355,6 @@ impl App {
             .into()
     }
 
-    /// 扩展页（照 egui 版 extensions_page）：嗅探服务卡片 + 安装浏览器扩展卡片。
-    fn extensions_page(&self) -> Element<'_, Message> {
-        let serve_ok = *self.store.serve_ok.lock().unwrap();
-        let serve_local = *self.store.serve_local.lock().unwrap();
-        let mut serve_row = row![].spacing(ROW_SPACING).align_y(iced::alignment::Vertical::Center);
-        if serve_ok {
-            serve_row = serve_row.push(text("嗅探服务已连接（127.0.0.1:8472）").size(14));
-        } else {
-            if !serve_local {
-                serve_row = serve_row
-                    .push(button(text("启动嗅探服务")).on_press(Message::StartServe));
-            }
-            if serve_local {
-                serve_row = serve_row
-                    .push(text("嗅探服务启动中…（端口 8472，关窗口即停）").size(14));
-            } else {
-                serve_row = serve_row.push(text("嗅探服务未启动（要抓浏览器视频，先点启动）").size(14));
-            }
-        }
-        if serve_local {
-            serve_row = serve_row.push(button(text("停止嗅探服务")).on_press(Message::StopServe));
-        }
-        serve_row = serve_row.push(
-            checkbox(self.store.auth.serve_autostart)
-                .label("打开就启动嗅探")
-                .on_toggle(Message::ExtServeAutostart),
-        );
-        let browsers: Vec<String> = EXT_BROWSERS.iter().map(|b| b.to_string()).collect();
-        let selected_browser = EXT_BROWSERS[self.ext_browser].to_string();
-        let ext_browser_opt = |label: String| {
-            let idx = EXT_BROWSERS.iter().position(|b| *b == label).unwrap_or(0);
-            Message::ExtBrowser(idx)
-        };
-        container(
-            column![
-                text("扩展").size(PAGE_TITLE_SIZE),
-                container(
-                    column![
-                        text("浏览器扩展嗅探").size(SECTION_TITLE_SIZE),
-                        text("扩展抓到正在播放的视频后，会自动出现在任务列表里。").size(12),
-                        serve_row,
-                    ]
-                    .spacing(8),
-                )
-                .padding(CARD_PADDING)
-                .style(container::rounded_box),
-                container(
-                    column![
-                        text("安装浏览器扩展").size(SECTION_TITLE_SIZE),
-                        row![
-                            text("浏览器：").size(14),
-                            pick_list(browsers, Some(selected_browser), ext_browser_opt)
-                                .width(Length::Fixed(140.0))
-                                .padding(INPUT_PADDING),
-                            button(text("安装扩展"))
-                            .on_press(Message::InstallExtension)
-                            .style(button::primary),
-                        ]
-                        .spacing(8)
-                        .align_y(iced::alignment::Vertical::Center),
-                        text("点一下打开扩展页和文件夹，浏览器不让程序静默装扩展，装好一次就行。")
-                            .size(12),
-                        text("怎么用：1. 点“安装扩展”按提示装到浏览器；2. 打开视频页面播一下；3. 抓到的视频自动出现在任务列表里。")
-                            .size(12),
-                    ]
-                    .spacing(8),
-                )
-                .padding(CARD_PADDING)
-                .style(container::rounded_box),
-            ]
-            .spacing(PAGE_SPACING),
-        )
-        .padding(PAGE_PADDING)
-        .width(Fill)
-        .height(Fill)
-        .into()
-    }
-
     fn create_dialog(&self) -> Element<'_, Message> {
         container(
             column![
@@ -7778,14 +13459,20 @@ impl App {
             SettingsPage::DownloadNotify => self.settings_notify(),
             SettingsPage::DownloadPlugins => self.settings_plugins(),
             SettingsPage::DownloadAdvanced => self.settings_advanced(),
-            SettingsPage::TermFont => self.settings_term_font(),
-            SettingsPage::TermInteraction => self.settings_term_interaction(),
-            SettingsPage::TermSidebar => self.settings_term_sidebar(),
+            SettingsPage::TermAppearance => self.settings_term_appearance(),
+            SettingsPage::TermScrollback => self.settings_term_scrollback(),
+            SettingsPage::TermCopyPaste => self.settings_term_copy_paste(),
+            SettingsPage::TermInputAssist => self.settings_term_input_assist(),
+            SettingsPage::TermDanger => self.settings_term_danger(),
+            SettingsPage::TermUiKeys => self.settings_term_ui_keys(),
+            SettingsPage::TermNotify => self.settings_term_notify(),
             SettingsPage::TermLocal => self.settings_term_local(),
             SettingsPage::Sftp => self.settings_sftp_page(),
+            SettingsPage::SftpEditor => self.settings_sftp_editor_page(),
             SettingsPage::KeywordGeneral => self.settings_keyword_general_page(),
             SettingsPage::KeywordRules => self.settings_keyword_rules_page(),
             SettingsPage::KeywordPreview => self.settings_keyword_preview_page(),
+            SettingsPage::NotesGeneral => self.settings_notes_page(),
         };
         let right = column![
             text(self.settings_page.title()).size(self.set_fs(16.0)),
@@ -7825,7 +13512,22 @@ impl App {
                         icon(*group_icon, 14.0),
                         text(*group).size(self.set_fs(13.5)),
                         space::horizontal(),
-                        text(if collapsed { "▸" } else { "▾" }).size(self.set_fs(11.0)),
+                        // HapDNS FAQ 式细线 chevron（0.10.7，用户标注）：
+                        // 展开向下、折叠向右，16px 矢量图标、弱化色，
+                        // 不再用小实心三角文字字形。
+                        icon_colored(
+                            if collapsed {
+                                Icon::ChevronRight
+                            } else {
+                                Icon::ChevronDown
+                            },
+                            16.0,
+                            Some(if self.is_dark() {
+                                iced::Color::from_rgb8(0x94, 0xa3, 0xb8)
+                            } else {
+                                iced::Color::from_rgb8(0x64, 0x74, 0x8b)
+                            }),
+                        ),
                     ]
                     .spacing(7)
                     .align_y(iced::alignment::Vertical::Center),
@@ -7991,12 +13693,12 @@ impl App {
             ),
             self.settings_card(
                 "应用外观",
-                Some("浅色 / 深色 / 跟随系统，与左侧活动轨底部的主题图标是同一个开关；终端配色随明暗在「外观 · 主题」里分栏选择。"),
+                Some("浅色 / 深色 / 跟随系统，与左侧活动轨底部的主题图标是同一个开关；终端配色在「终端 · 外观」里分栏选择。"),
                 appearance,
             ),
             self.settings_card(
                 "界面字号",
-                Some("目前只缩放本设置页的文字；全界面字号缩放还没接上。终端字号在「终端 · 字体配置」里单独设置。"),
+                Some("目前只缩放本设置页的文字；全界面字号缩放还没接上。终端字号在「终端 · 外观」里单独设置。"),
                 self.settings_segmented(ui_sizes),
             ),
             self.settings_card(
@@ -8016,58 +13718,14 @@ impl App {
         .into()
     }
 
-    // ---- 外观 · 主题 ----
+    // ---- 外观 · 主题（0.13.2：终端主题卡去除，与「终端 · 外观」重复，
+    // 终端主题选择只在「终端 · 外观」一处）----
     fn settings_appearance_theme(&self) -> Element<'_, Message> {
-        let dark = self.is_dark();
-        let current_id = if dark {
-            &self.settings_draft.term_theme_dark
-        } else {
-            &self.settings_draft.term_theme_light
-        };
-        let current_name = crate::term::theme::theme_by_id(current_id)
-            .map(|t| t.name)
-            .unwrap_or("默认");
-        let mut light_col = column![text("浅色").size(self.set_fs(13.0))].spacing(10);
-        let mut dark_col = column![text("深色").size(self.set_fs(13.0))].spacing(10);
-        for theme in TERM_THEMES {
-            let selected = if theme.dark {
-                self.settings_draft.term_theme_dark == theme.id
-            } else {
-                self.settings_draft.term_theme_light == theme.id
-            };
-            let card = self.term_theme_card(theme, selected);
-            if theme.dark {
-                dark_col = dark_col.push(card);
-            } else {
-                light_col = light_col.push(card);
-            }
-        }
-        column![
-            self.settings_card(
-                "界面主题色",
-                Some("强调色（按钮、选中态、徽标），点一下立刻换。"),
-                self.theme_color_row(),
-            ),
-            self.settings_card(
-                "终端主题",
-                Some("浅色外观时用左栏选中的主题，深色外观时用右栏的；改完所有终端会话立刻换色。"),
-                column![
-                    text(format!(
-                        "当前外观：{}，终端正在用 {}",
-                        if dark { "深色" } else { "浅色" },
-                        current_name
-                    ))
-                    .size(self.set_fs(12.0)),
-                    row![
-                        container(light_col).width(Length::FillPortion(1)),
-                        container(dark_col).width(Length::FillPortion(1)),
-                    ]
-                    .spacing(14),
-                ]
-                .spacing(10)
-                .into(),
-            ),
-        ]
+        column![self.settings_card(
+            "界面主题色",
+            Some("强调色（按钮、选中态、徽标），点一下立刻换。终端配色在「终端 · 外观」里选。"),
+            self.theme_color_row(),
+        )]
         .spacing(12)
         .into()
     }
@@ -8359,16 +14017,71 @@ impl App {
         .into()
     }
 
-    // ---- 下载 · 插件嗅探（旧「浏览器插件」页签迁入） ----
+    // ---- 下载 · 浏览器扩展（0.14.1：原下载主区「扩展」页整页迁入，
+    // 嗅探服务卡 + 安装扩展卡都在这里；旧「插件嗅探」子项的
+    // 打开就启动开关合并进嗅探卡，不再重复一份） ----
     fn settings_plugins(&self) -> Element<'_, Message> {
-        column![self.settings_card(
-            "浏览器插件嗅探",
-            Some("浏览器插件安装和嗅探开关在左侧“扩展”页。"),
+        let serve_ok = *self.store.serve_ok.lock().unwrap();
+        let serve_local = *self.store.serve_local.lock().unwrap();
+        let mut serve_row = row![].spacing(ROW_SPACING).align_y(iced::alignment::Vertical::Center);
+        if serve_ok {
+            serve_row = serve_row.push(text("嗅探服务已连接（127.0.0.1:8472）").size(14));
+        } else {
+            if !serve_local {
+                serve_row = serve_row
+                    .push(button(text("启动嗅探服务")).on_press(Message::StartServe));
+            }
+            if serve_local {
+                serve_row = serve_row
+                    .push(text("嗅探服务启动中…（端口 8472，关窗口即停）").size(14));
+            } else {
+                serve_row = serve_row.push(text("嗅探服务未启动（要抓浏览器视频，先点启动）").size(14));
+            }
+        }
+        if serve_local {
+            serve_row = serve_row.push(button(text("停止嗅探服务")).on_press(Message::StopServe));
+        }
+        serve_row = serve_row.push(
             checkbox(self.settings_draft.serve_autostart)
-                .label("打开就启动嗅探服务")
-                .on_toggle(Message::SetServeAutostart)
+                .label("打开就启动嗅探")
+                .on_toggle(Message::SetServeAutostart),
+        );
+        let browsers: Vec<String> = EXT_BROWSERS.iter().map(|b| b.to_string()).collect();
+        let selected_browser = EXT_BROWSERS[self.ext_browser].to_string();
+        let ext_browser_opt = |label: String| {
+            let idx = EXT_BROWSERS.iter().position(|b| *b == label).unwrap_or(0);
+            Message::ExtBrowser(idx)
+        };
+        column![
+            self.settings_card(
+                "浏览器扩展嗅探",
+                Some("扩展抓到正在播放的视频后，会自动出现在任务列表里。"),
+                serve_row.into(),
+            ),
+            self.settings_card(
+                "安装浏览器扩展",
+                None,
+                column![
+                    row![
+                        text("浏览器：").size(14),
+                        pick_list(browsers, Some(selected_browser), ext_browser_opt)
+                            .width(Length::Fixed(140.0))
+                            .padding(INPUT_PADDING),
+                        button(text("安装扩展"))
+                            .on_press(Message::InstallExtension)
+                            .style(button::primary),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::alignment::Vertical::Center),
+                    text("点一下打开扩展页和文件夹，浏览器不让程序静默装扩展，装好一次就行。")
+                        .size(12),
+                    text("怎么用：1. 点“安装扩展”按提示装到浏览器；2. 打开视频页面播一下；3. 抓到的视频自动出现在任务列表里。")
+                        .size(12),
+                ]
+                .spacing(8)
                 .into(),
-        )]
+            ),
+        ]
         .spacing(12)
         .into()
     }
@@ -8422,80 +14135,305 @@ impl App {
     }
 
     // ---- 终端 · 字体配置 ----
-    fn settings_term_font(&self) -> Element<'_, Message> {
+    // ---- 笔记（0.11.0，照 Navop 设置 · 笔记三项） ----
+    fn settings_notes_page(&self) -> Element<'_, Message> {
         let draft = &self.settings_draft;
-        let sizes: Vec<(String, bool, Message)> = [11.0f32, 12.0, 13.0, 14.0, 15.0, 16.0]
+        let installed = installed_font_families();
+        let font_options: Vec<String> = NOTES_CODE_FONTS
             .iter()
-            .map(|v| {
-                let label = if *v == 13.0 {
-                    "13（默认）".to_string()
+            .map(|f| {
+                if installed.contains(&f.to_lowercase()) {
+                    f.to_string()
                 } else {
-                    format!("{v:.0}")
-                };
+                    format!("{f}（未安装）")
+                }
+            })
+            .collect();
+        let font_selected = font_options
+            .iter()
+            .find(|o| o.trim_end_matches("（未安装）") == draft.notes_code_font)
+            .cloned()
+            .unwrap_or_else(|| draft.notes_code_font.clone());
+        let view_seg = self.settings_segmented(vec![
+            (
+                "所见即所得".to_string(),
+                draft.notes_default_view != "source",
+                Message::SetNotesDefaultView("preview".to_string()),
+            ),
+            (
+                "Markdown 源码".to_string(),
+                draft.notes_default_view == "source",
+                Message::SetNotesDefaultView("source".to_string()),
+            ),
+        ]);
+        column![
+            self.settings_card(
+                "笔记路径",
+                Some("笔记以 .md 文件存在这个目录，一篇一个文件。留空 = ~/.hapcd/notes。改完下次打开笔记页生效（未保存的先落盘再切换）。"),
+                row![
+                    text_input("~/.hapcd/notes", &draft.notes_dir)
+                        .on_input(Message::SetNotesDir)
+                        .padding(INPUT_PADDING)
+                        .size(self.set_fs(INPUT_TEXT_SIZE))
+                        .width(Fill),
+                    button(text("选择目录").size(self.set_fs(12.5)))
+                        .padding([6, 14])
+                        .style(ghost_style)
+                        .on_press(Message::PickFolder(PickTarget::SettingsNotesDir)),
+                ]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center)
+                .into(),
+            ),
+            self.settings_card(
+                "笔记默认视图",
+                Some("打开笔记页时先用哪种视图；页内切换不影响这个设置。所见即所得是渲染预览，双击预览切到源码编辑。"),
+                view_seg,
+            ),
+            self.settings_card(
+                "Markdown 代码字体",
+                Some("预览里的行内代码、代码块和源码编辑器用这个字体。标「未安装」的选了也会回退到系统字体。"),
+                column![
+                    pick_list(font_options, Some(font_selected), |v: String| {
+                        Message::SetNotesCodeFont(
+                            v.trim_end_matches("（未安装）").to_string(),
+                        )
+                    })
+                    .text_size(self.set_fs(13.0))
+                    .width(Length::Fixed(260.0)),
+                    text("const hapcd = \"笔记代码预览 AaBbCc 0123\";")
+                        .size(self.set_fs(12.5))
+                        .font(mono_font_named(&draft.notes_code_font)),
+                ]
+                .spacing(8)
+                .into(),
+            ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    // ---- 终端 · 外观（0.12.0 学 Navop 终端组）----
+    fn settings_term_appearance(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
+        let font_options: Vec<String> = [
+            "", "Menlo", "Monaco", "SF Mono", "Consolas", "Courier New", "Fira Code",
+            "JetBrains Mono", "Source Code Pro", "Cascadia Code", "Hack", "IBM Plex Mono",
+        ]
+        .iter()
+        .map(|f| if f.is_empty() { "系统等宽字体".to_string() } else { f.to_string() })
+        .collect();
+        let font_selected = if draft.term_font_family.is_empty() {
+            "系统等宽字体".to_string()
+        } else {
+            draft.term_font_family.clone()
+        };
+        let sizes: Vec<(String, bool, Message)> = (8..=32)
+            .step_by(1)
+            .filter(|v| *v <= 20 || *v % 2 == 0)
+            .map(|v| {
                 (
-                    label,
-                    (clamp_term_font_size(draft.term_font_size) - v).abs() < 0.01,
-                    Message::SetTermFontSize(*v),
+                    if v == 15 { "15（默认）".to_string() } else { v.to_string() },
+                    (clamp_term_font_size(draft.term_font_size) - v as f32).abs() < 0.01,
+                    Message::SetTermFontSize(v as f32),
                 )
             })
             .collect();
-        let dark = self.is_dark();
-        let palette = palette_for(
-            if dark { &draft.term_theme_dark } else { &draft.term_theme_light },
-            dark,
+        let heights: Vec<(String, bool, Message)> = [1.0f32, 1.2, 1.4, 1.6, 1.8, 2.0, 2.5]
+            .iter()
+            .map(|v| {
+                (
+                    if (*v - 1.4).abs() < 0.01 { "1.4（默认）".to_string() } else { format!("{v:.1}") },
+                    (draft.term_line_height - v).abs() < 0.01,
+                    Message::TermOptF32("line_height", *v),
+                )
+            })
+            .collect();
+        // 主题卡：跟随应用 + 全部命名主题，色条预览。
+        let mut theme_cards: Vec<Element<'_, Message>> = Vec::new();
+        let follow_active = draft.term_theme_mode == "follow";
+        theme_cards.push(
+            button(
+                column![
+                    text(if follow_active { "● 跟随应用" } else { "○ 跟随应用" })
+                        .size(self.set_fs(12.5)),
+                    text("按应用浅色/深色自动切换").size(self.set_fs(11.0)),
+                ]
+                .spacing(4),
+            )
+            .padding(10)
+            .width(Length::Fixed(150.0))
+            .style(if follow_active { button::primary } else { button::text })
+            .on_press(Message::TermOptString("theme_mode", "follow".to_string()))
+            .into(),
         );
-        let font_size = clamp_term_font_size(draft.term_font_size);
-        let preview = container(
-            column![
-                text("$ ls -l ~/Downloads")
-                    .size(font_size)
-                    .font(crate::term::view::term_font(&draft.term_font_family, false))
-                    .color(iced::Color::from_rgb8(
-                        palette.fg[0], palette.fg[1], palette.fg[2]
-                    )),
-                text("HapCD 终端 AaBbCc 0123456789 中文预览")
-                    .size(font_size)
-                    .font(crate::term::view::term_font(&draft.term_font_family, false))
-                    .color(iced::Color::from_rgb8(
-                        palette.fg[0], palette.fg[1], palette.fg[2]
-                    )),
-            ]
-            .spacing(4),
-        )
-        .width(Fill)
-        .padding(12)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(iced::Background::Color(iced::Color::from_rgb8(
-                palette.bg[0], palette.bg[1], palette.bg[2],
-            ))),
-            border: iced::Border {
-                radius: 6.0.into(),
-                ..iced::Border::default()
-            },
-            ..container::Style::default()
-        });
+        for theme in all_themes() {
+            let active = draft.term_theme_mode == theme.id;
+            let bg = iced::Color::from_rgb8(theme.palette.bg[0], theme.palette.bg[1], theme.palette.bg[2]);
+            let fg = iced::Color::from_rgb8(theme.palette.fg[0], theme.palette.fg[1], theme.palette.fg[2]);
+            let accent = theme.palette.ansi[4];
+            let id = theme.id.to_string();
+            theme_cards.push(
+                button(
+                    column![
+                        text(format!("{} {}", if active { "●" } else { "○" }, theme.name))
+                            .size(self.set_fs(12.5))
+                            .color(fg),
+                        container(text("").size(4))
+                            .width(Fill)
+                            .height(Length::Fixed(6.0))
+                            .style(move |_t: &Theme| container::Style {
+                                background: Some(iced::Background::Color(iced::Color::from_rgb8(
+                                    accent[0], accent[1], accent[2],
+                                ))),
+                                border: iced::Border { radius: 3.0.into(), ..Default::default() },
+                                ..Default::default()
+                            }),
+                    ]
+                    .spacing(6),
+                )
+                .padding(10)
+                .width(Length::Fixed(150.0))
+                .style(move |_t: &Theme, _s| button::Style {
+                    background: Some(iced::Background::Color(bg)),
+                    text_color: fg,
+                    border: iced::Border {
+                        color: if active { fg } else { iced::Color::from_rgb8(0x88, 0x88, 0x88) },
+                        width: if active { 2.0 } else { 1.0 },
+                        radius: 8.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .on_press(Message::TermOptString("theme_mode", id))
+                .into(),
+            );
+        }
+        let mut theme_rows: Vec<Element<'_, Message>> = Vec::new();
+        let mut iter = theme_cards.into_iter();
+        loop {
+            let chunk: Vec<Element<'_, Message>> = iter.by_ref().take(4).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let mut r = row![].spacing(8);
+            for c in chunk {
+                r = r.push(c);
+            }
+            theme_rows.push(r.into());
+        }
+        // 跟随应用时的浅/深分栏主题（0.13.2 从「外观 · 主题」迁来，
+        // 与上面的跟随/固定是同一套状态：follow 时按分栏取色）。
+        let dark_now = self.is_dark();
+        let current_name = crate::term::theme::theme_by_id(if dark_now {
+            &draft.term_theme_dark
+        } else {
+            &draft.term_theme_light
+        })
+        .map(|t| t.name)
+        .unwrap_or("默认");
+        let mut light_col = column![text("浅色").size(self.set_fs(13.0))].spacing(10);
+        let mut dark_col = column![text("深色").size(self.set_fs(13.0))].spacing(10);
+        for theme in themes_by_dark(false) {
+            let selected = draft.term_theme_light == theme.id;
+            light_col = light_col.push(self.term_theme_card(theme, selected));
+        }
+        for theme in themes_by_dark(true) {
+            let selected = draft.term_theme_dark == theme.id;
+            dark_col = dark_col.push(self.term_theme_card(theme, selected));
+        }
         column![
             self.settings_card(
-                "终端字体",
-                Some("留空 = 系统等宽字体；填已安装的字体名（如 Menlo、Consolas、JetBrains Mono），改完所有终端会话立刻生效。字体不存在时系统会回退到默认字体。"),
-                text_input("系统等宽字体", &draft.term_font_family)
-                    .on_input(Message::SetTermFontFamily)
-                    .padding(INPUT_PADDING)
-                    .size(self.set_fs(INPUT_TEXT_SIZE))
-                    .into(),
+                "字体",
+                Some("终端使用的等宽字体。改完所有会话立刻生效；字体不存在时系统回退。"),
+                pick_list(font_options, Some(font_selected), |v: String| {
+                    Message::SetTermFontFamily(
+                        if v == "系统等宽字体" { String::new() } else { v },
+                    )
+                })
+                .text_size(self.set_fs(13.0))
+                .width(Length::Fixed(260.0))
+                .into(),
             ),
             self.settings_card(
-                "终端字号",
-                Some("改完立刻生效，终端行列数按新字号重算并同步给会话。"),
+                "字号",
+                Some("终端字体大小，范围 8–32。改完行列数重算并同步会话。"),
                 self.settings_segmented(sizes),
             ),
-            self.settings_card("预览", None, preview.into()),
             self.settings_card(
-                "终端配色",
-                Some("配色主题在「外观 · 主题」里按浅色/深色分栏选择。"),
-                button(text("去选终端主题").size(self.set_fs(12.5)))
-                    .style(ghost_style)
-                    .on_press(Message::SettingsPage(SettingsPage::AppearanceTheme))
+                "行高",
+                Some("行高相对字号的倍率，范围 1.0–2.5，默认 1.4，数值越大行距越宽。"),
+                self.settings_segmented(heights),
+            ),
+            self.settings_card(
+                "终端主题",
+                Some("跟随应用 = 按下面浅色/深色分栏配色；选具体主题则固定用它。改完所有终端会话立刻换色。"),
+                column![
+                    column(theme_rows).spacing(8),
+                    text(format!(
+                        "跟随应用分栏：当前外观{}，终端正在用 {}",
+                        if dark_now { "深色" } else { "浅色" },
+                        current_name
+                    ))
+                    .size(self.set_fs(12.0)),
+                    row![
+                        container(light_col).width(Length::FillPortion(1)),
+                        container(dark_col).width(Length::FillPortion(1)),
+                    ]
+                    .spacing(14),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            self.settings_card(
+                "光标与高亮",
+                None,
+                column![
+                    checkbox(draft.term_cursor_blink)
+                        .label("光标闪烁（终端光标空闲时闪烁）")
+                        .on_toggle(|v| Message::TermOptBool("cursor_blink", v)),
+                    checkbox(draft.term_same_text_highlight)
+                        .label("相同文本高亮（选中文本时高亮所有相同内容）")
+                        .on_toggle(|v| Message::TermOptBool("same_text", v)),
+                    checkbox(draft.term_line_numbers)
+                        .label("显示行号（终端内容左侧）")
+                        .on_toggle(|v| Message::TermOptBool("line_numbers", v)),
+                    checkbox(draft.term_timestamps)
+                        .label("显示时间戳（每行输出产生的时间）")
+                        .on_toggle(|v| Message::TermOptBool("timestamps", v)),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    // ---- 终端 · 回滚与日志 ----
+    fn settings_term_scrollback(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
+        let opts: Vec<(String, bool, Message)> = [1_000usize, 5_000, 10_000, 50_000, 100_000, 1_000_000]
+            .iter()
+            .map(|v| {
+                (
+                    if *v == 10_000 { "10000（默认）".to_string() } else { v.to_string() },
+                    draft.term_scrollback == *v,
+                    Message::TermOptUsize("scrollback", *v),
+                )
+            })
+            .collect();
+        column![
+            self.settings_card(
+                "回滚行数",
+                Some("向上可回看的最大行数，范围 1,000–1,000,000。改完对已有会话生效。"),
+                self.settings_segmented(opts),
+            ),
+            self.settings_card(
+                "自动记录会话",
+                Some("自动把终端会话输出写入 ~/.hapcd/logs/ 日志文件（每会话一个文件，ANSI 颜色保留，less -R 可看）。"),
+                checkbox(draft.term_auto_log)
+                    .label("自动记录会话")
+                    .on_toggle(|v| Message::TermOptBool("auto_log", v))
                     .into(),
             ),
         ]
@@ -8503,43 +14441,31 @@ impl App {
         .into()
     }
 
-    // ---- 终端 · 终端交互（只写真实存在的行为，不造假开关；
-    // 布局开关在「侧栏功能」） ----
-    fn settings_term_interaction(&self) -> Element<'_, Message> {
-        let cmd = cmd_key_label();
+    // ---- 终端 · 复制与粘贴 ----
+    fn settings_term_copy_paste(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
         column![
             self.settings_card(
-                "会话与标签",
+                "复制与粘贴",
                 None,
                 column![
-                    text(format!("{cmd}T 新建本地终端；标签栏的 × 只关那一个会话，关掉就结束那个 shell。"))
-                        .size(self.set_fs(12.5)),
-                    text("SSH 主机在终端页左侧主机边栏里添加、连接；每点一次连接就多一路会话，不顶掉已有的。")
-                        .size(self.set_fs(12.5)),
-                    text(format!(
-                        "{cmd}1/2/4 在下载/终端/活动之间切换，{cmd}3 开关终端页下半部的文件传输面板，{cmd}K 打开命令面板。"
-                    ))
-                    .size(self.set_fs(12.5)),
+                    checkbox(draft.term_auto_copy)
+                        .label("自动复制（选中终端文本后自动复制到剪贴板）")
+                        .on_toggle(|v| Message::TermOptBool("auto_copy", v)),
+                    checkbox(draft.term_middle_paste)
+                        .label("中键粘贴（点击鼠标中键时粘贴剪贴板内容）")
+                        .on_toggle(|v| Message::TermOptBool("middle_paste", v)),
+                    checkbox(draft.term_right_paste)
+                        .label("右键粘贴（右键直接粘贴，而不是弹出菜单）")
+                        .on_toggle(|v| Message::TermOptBool("right_paste", v)),
+                    checkbox(draft.term_paste_image_upload)
+                        .label("粘贴图片上传（SSH 会话粘贴图片时上传到远程主机并插入路径）")
+                        .on_toggle(|v| Message::TermOptBool("paste_image", v)),
+                    checkbox(draft.term_path_sync)
+                        .label("路径与终端同步（文件面板跟随终端当前目录，反之亦然）")
+                        .on_toggle(|v| Message::TermOptBool("path_sync", v)),
                 ]
-                .spacing(8)
-                .into(),
-            ),
-            self.settings_card(
-                "输入、粘贴与滚动",
-                None,
-                column![
-                    text(format!(
-                        "在终端里 {cmd}V 是把剪贴板贴进会话（多行粘贴按会话的 bracketed-paste 模式安全编码，不会逐行误执行）；其它页面 {cmd}V 是粘贴链接建任务。"
-                    ))
-                    .size(self.set_fs(12.5)),
-                    text("鼠标滚轮上下滚动查看历史输出；敲任意键或粘贴会回到底部。")
-                        .size(self.set_fs(12.5)),
-                    text("点终端画布聚焦、点画布外失焦；弹窗/命令面板打开时按键归它们，关掉后焦点还在终端。")
-                        .size(self.set_fs(12.5)),
-                    text("侧栏、活动面板的显隐在「终端 · 侧栏功能」里。")
-                        .size(self.set_fs(12.5)),
-                ]
-                .spacing(8)
+                .spacing(10)
                 .into(),
             ),
         ]
@@ -8547,13 +14473,108 @@ impl App {
         .into()
     }
 
-    // ---- 终端 · 侧栏功能（真实开关：侧栏折叠/宽度、活动面板） ----
-    fn settings_term_sidebar(&self) -> Element<'_, Message> {
+    // ---- 终端 · 输入辅助 ----
+    fn settings_term_input_assist(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
+        let opacity: Vec<(String, bool, Message)> = [0.5f32, 0.8, 0.96, 1.0]
+            .iter()
+            .map(|v| {
+                (
+                    format!("{v:.2}"),
+                    (draft.term_suggestion_opacity - v).abs() < 0.01,
+                    Message::TermOptF32("suggestion_opacity", *v),
+                )
+            })
+            .collect();
+        let encodings: Vec<String> = crate::term_logic::ENCODINGS
+            .iter()
+            .map(|e| e.to_string())
+            .collect();
+        column![
+            self.settings_card(
+                "命令建议",
+                Some("输入命令时按历史显示建议（幽灵文本）；按 → 接受整条，Tab 仍归 shell 补全。"),
+                column![
+                    checkbox(draft.term_cmd_autocomplete)
+                        .label("命令自动补全（输入命令时显示历史命令建议）")
+                        .on_toggle(|v| Message::TermOptBool("autocomplete", v)),
+                    checkbox(draft.term_suggestion_popup)
+                        .label("命令建议弹层（输入时以浮层显示历史命令建议）")
+                        .on_toggle(|v| Message::TermOptBool("suggestion_popup", v)),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            self.settings_card(
+                "建议弹层不透明度",
+                Some("取值 0.1–1.0。"),
+                self.settings_segmented(opacity),
+            ),
+            self.settings_card(
+                "默认终端编码",
+                Some("新建 SSH 连接默认使用；已有连接保持连接时的编码。输出与输入按此编码转码。"),
+                pick_list(encodings, Some(draft.term_encoding.clone()), |v: String| {
+                    Message::TermOptString("encoding", v)
+                })
+                .text_size(self.set_fs(13.0))
+                .width(Length::Fixed(200.0))
+                .into(),
+            ),
+            self.settings_card(
+                "记录键入命令到历史",
+                Some("没有 shell 集成的设备靠键入内容补历史：回车后记录。密码提示（echo off）不回显、不记录。关掉则建议只用已有历史。"),
+                checkbox(draft.term_record_typed_history)
+                    .label("记录键入命令到历史")
+                    .on_toggle(|v| Message::TermOptBool("record_history", v))
+                    .into(),
+            ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    // ---- 终端 · 危险操作确认 ----
+    fn settings_term_danger(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
+        column![
+            self.settings_card(
+                "危险操作确认",
+                None,
+                column![
+                    checkbox(draft.term_multiline_paste_confirm)
+                        .label("多行粘贴确认（粘贴多行内容前先确认）")
+                        .on_toggle(|v| Message::TermOptBool("multiline_confirm", v)),
+                    checkbox(draft.term_dangerous_confirm)
+                        .label("高危命令确认（执行可能破坏数据的命令前先确认，如 rm -rf /、mkfs、dd 写设备、关机重启）")
+                        .on_toggle(|v| Message::TermOptBool("dangerous_confirm", v)),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    // ---- 终端 · 界面与按键 ----
+    fn settings_term_ui_keys(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
         let cmd = cmd_key_label();
         column![
             self.settings_card(
+                "界面与按键",
+                None,
+                column![
+                    checkbox(draft.term_wheel_arrows)
+                        .label("滚轮映射为方向键（在 vim 等全屏程序里把鼠标滚轮映射为方向键）")
+                        .on_toggle(|v| Message::TermOptBool("wheel_arrows", v)),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            self.settings_card(
                 "工具侧栏",
-                Some("四个工具共用同一个侧栏状态（下载/终端主机边栏/文件/活动），折叠与宽度都会记住，下次打开还保持。"),
+                Some("四个工具共用侧栏状态，折叠与宽度都会记住。"),
                 column![
                     checkbox(!self.sidebar_collapsed)
                         .label(format!("显示工具侧栏（{cmd}B）"))
@@ -8567,19 +14588,70 @@ impl App {
                     ]
                     .spacing(10)
                     .align_y(iced::alignment::Vertical::Center),
+                    text(format!("{cmd}T 新建本地终端；{cmd}1/2/4/5 切换工具；{cmd}3 文件传输面板；{cmd}K 命令面板。"))
+                        .size(self.set_fs(12.5)),
                 ]
-                .spacing(12)
+                .spacing(10)
                 .into(),
             ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    // ---- 终端 · 系统通知 ----
+    fn settings_term_notify(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
+        let timing = self.settings_segmented(vec![
+            (
+                "窗口未聚焦或非当前标签页时通知".to_string(),
+                draft.term_notify_timing == "unfocused",
+                Message::TermOptString("notify_timing", "unfocused".to_string()),
+            ),
+            (
+                "总是通知".to_string(),
+                draft.term_notify_timing == "always",
+                Message::TermOptString("notify_timing", "always".to_string()),
+            ),
+            (
+                "从不通知".to_string(),
+                draft.term_notify_timing == "never",
+                Message::TermOptString("notify_timing", "never".to_string()),
+            ),
+        ]);
+        column![
             self.settings_card(
-                "活动面板",
-                Some("与顶栏按钮、快捷键是同一个开关。"),
+                "系统通知时机",
+                Some("终端通知（OSC 9 / OSC 777，如 CLI 审批与任务完成提示）弹出系统通知的时机。"),
+                timing,
+            ),
+            self.settings_card(
+                "通知提示音",
+                Some("弹出系统通知时播放系统提示音。"),
+                checkbox(draft.term_notify_sound)
+                    .label("通知提示音")
+                    .on_toggle(|v| Message::TermOptBool("notify_sound", v))
+                    .into(),
+            ),
+            self.settings_card(
+                "测试系统通知",
+                Some("立即发送一条示例系统通知，用于验证系统通知权限与提示音。"),
+                button(text("发送测试通知").size(self.set_fs(12.5)))
+                    .style(ghost_style)
+                    .on_press(Message::TermTestNotify)
+                    .into(),
+            ),
+            self.settings_card(
+                "提示：在终端中使用 Codex CLI？",
+                Some("Codex CLI 需要在 ~/.codex/config.toml 中启用 OSC 9 通知，才能触发标签页提醒与系统通知。"),
                 column![
-                    checkbox(self.show_panel)
-                        .label(format!("显示底部活动面板（{cmd}J）"))
-                        .on_toggle(|_| Message::ShellTogglePanel),
+                    text("[tui]\nnotifications = true\nnotification_method = \"osc9\"\nnotification_condition = \"always\"")
+                        .size(self.set_fs(12.5)),
+                    button(text("复制配置").size(self.set_fs(12.5)))
+                        .style(ghost_style)
+                        .on_press(Message::TermCopyCodexConfig),
                 ]
-                .spacing(12)
+                .spacing(8)
                 .into(),
             ),
         ]
@@ -8589,41 +14661,247 @@ impl App {
 
     // ---- 终端 · 本地终端 ----
     fn settings_term_local(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
         let sessions = self.term.sessions.sessions.len();
-        column![self.settings_card(
-            "本地终端",
-            Some("本地终端跑系统默认 shell，第一次点开终端页时自动起一个；每个会话独立，关掉标签就结束那个 shell。SSH 主机在终端页左侧主机边栏里添加和连接。"),
-            column![
-                text(format!("当前打开的终端会话：{sessions} 个")).size(self.set_fs(12.5)),
-                button(text("新建本地终端").size(self.set_fs(12.5)))
-                    .style(button::primary)
-                    .on_press(Message::SettingsNewLocalTerminal),
-            ]
-            .spacing(10)
-            .into(),
-        )]
+        let mut shell_options: Vec<String> = vec!["系统默认".to_string()];
+        for (name, path) in crate::term_logic::known_shell_candidates() {
+            shell_options.push(format!("{name}（{path}）"));
+        }
+        for c in &draft.term_custom_shells {
+            if !c.name.trim().is_empty() {
+                shell_options.push(c.name.clone());
+            }
+        }
+        let selected = if draft.term_default_shell.trim().is_empty() {
+            "系统默认".to_string()
+        } else if let Some(c) = draft
+            .term_custom_shells
+            .iter()
+            .find(|c| c.command == draft.term_default_shell)
+        {
+            c.name.clone()
+        } else {
+            shell_options
+                .iter()
+                .find(|o| o.contains(&draft.term_default_shell))
+                .cloned()
+                .unwrap_or_else(|| draft.term_default_shell.clone())
+        };
+        let customs = draft.term_custom_shells.clone();
+        let mut custom_rows: Vec<Element<'_, Message>> = Vec::new();
+        for (i, c) in customs.iter().enumerate() {
+            custom_rows.push(
+                row![
+                    text_input("名称", &c.name)
+                        .on_input(move |v| Message::CustomShellName(i, v))
+                        .padding(INPUT_PADDING)
+                        .size(self.set_fs(INPUT_TEXT_SIZE))
+                        .width(Length::Fixed(140.0)),
+                    text_input("命令或 .app 路径", &c.command)
+                        .on_input(move |v| Message::CustomShellCommand(i, v))
+                        .padding(INPUT_PADDING)
+                        .size(self.set_fs(INPUT_TEXT_SIZE))
+                        .width(Fill),
+                    button(text("删除").size(self.set_fs(12.5)))
+                        .style(ghost_style)
+                        .on_press(Message::CustomShellRemove(i)),
+                ]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center)
+                .into(),
+            );
+        }
+        column![
+            self.settings_card(
+                "默认终端",
+                Some("选择新建本地终端标签页时使用的 shell。"),
+                pick_list(shell_options, Some(selected), |v: String| {
+                    let cmd = if v == "系统默认" {
+                        String::new()
+                    } else if let Some(open) = v.rfind('（') {
+                        v[open + '（'.len_utf8()..].trim_end_matches('）').to_string()
+                    } else {
+                        v
+                    };
+                    Message::TermOptString("default_shell", cmd)
+                })
+                .text_size(self.set_fs(13.0))
+                .width(Length::Fixed(320.0))
+                .into(),
+            ),
+            self.settings_card(
+                "自定义终端",
+                Some("添加多个带名称的终端命令。macOS 的 .app 路径会自动解析到应用内的可执行文件。在上面「默认终端」里选它生效。"),
+                column![
+                    column(custom_rows).spacing(8),
+                    button(text("+ 添加自定义终端").size(self.set_fs(12.5)))
+                        .style(ghost_style)
+                        .on_press(Message::CustomShellAdd),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            self.settings_card(
+                "本地终端",
+                Some("第一次点开终端页时自动起一个；每个会话独立，关掉标签就结束那个 shell。SSH 主机在终端页左侧主机边栏里添加和连接。"),
+                column![
+                    text(format!("当前打开的终端会话：{sessions} 个")).size(self.set_fs(12.5)),
+                    button(text("新建本地终端").size(self.set_fs(12.5)))
+                        .style(button::primary)
+                        .on_press(Message::SettingsNewLocalTerminal),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+        ]
         .spacing(12)
         .into()
     }
 
-    // ---- SFTP ----
+    // ---- SFTP · 文件传输（0.11.2 学 Navop，行为全接线）----
     fn settings_sftp_page(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
         column![
+            self.settings_card(
+                "服务器间直接传输",
+                Some("开 = SFTP 面板里可把远程选中项复制到另一路已连接的 SSH 会话家目录（经本机中转，目标已有同名项则中止、不覆盖）；关 = 禁用跨会话复制。"),
+                checkbox(draft.sftp_direct_transfer)
+                    .label("允许服务器间复制")
+                    .on_toggle(Message::SetSftpDirectTransfer)
+                    .into(),
+            ),
+            self.settings_card(
+                "文件夹冲突默认合并",
+                Some("整目录传输时目标文件夹已存在会先提问；开 = 默认推荐「合并」（保留已有文件，同名文件再逐个问），关 = 默认推荐「跳过」。"),
+                checkbox(draft.sftp_folder_merge)
+                    .label("文件夹冲突默认合并")
+                    .on_toggle(Message::SetSftpFolderMerge)
+                    .into(),
+            ),
+            self.settings_card(
+                "文件冲突默认覆盖",
+                Some("目标文件已存在会提问；开 = 默认推荐「覆盖」，关 = 默认推荐「跳过」。文件夹冲突仍按上面的合并偏好。"),
+                checkbox(draft.sftp_file_overwrite)
+                    .label("文件冲突默认覆盖")
+                    .on_toggle(Message::SetSftpFileOverwrite)
+                    .into(),
+            ),
+            self.settings_card(
+                "默认本地文件夹",
+                Some("文件传输面板本地栏的初始目录。留空 = 家目录，支持 ~ 前缀；路径不存在时回退家目录并提示。改完立刻切换本地栏。"),
+                text_input("留空 = 家目录", &draft.sftp_default_local_dir)
+                    .on_input(Message::SetSftpDefaultLocalDir)
+                    .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
+                    .into(),
+            ),
             self.settings_card(
                 "文件列表",
                 Some("隐藏文件指名字以「.」开头的文件（如 .ssh、.gitignore）；关掉后本地与远程两栏都不显示，正在看的目录会立刻重列。默认显示，与旧版本一致。"),
-                checkbox(self.settings_draft.sftp_show_hidden)
+                checkbox(draft.sftp_show_hidden)
                     .label("显示隐藏文件")
                     .on_toggle(Message::SetSftpShowHidden)
                     .into(),
             ),
             self.settings_card(
                 "文件传输",
-                Some("SFTP 在终端页里用：先连上一台 SSH 主机，再打开文件传输双栏上传/下载。"),
+                Some("SFTP 在终端页里用：先连上一台 SSH 主机，再打开文件传输双栏上传/下载。双击远程文件按「远程文件编辑器」的默认方式打开。"),
                 button(text("打开文件传输").size(self.set_fs(12.5)))
                     .style(ghost_style)
                     .on_press(Message::SettingsOpenSftp)
                     .into(),
+            ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    // ---- SFTP · 远程文件编辑器（0.11.2 学 Navop）----
+    fn settings_sftp_editor_page(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
+        let open_seg = self.settings_segmented(vec![
+            (
+                "内置编辑器".to_string(),
+                draft.sftp_editor_open_mode != "external",
+                Message::SetSftpEditorOpenMode("builtin".to_string()),
+            ),
+            (
+                "外部编辑器".to_string(),
+                draft.sftp_editor_open_mode == "external",
+                Message::SetSftpEditorOpenMode("external".to_string()),
+            ),
+        ]);
+        let display_seg = self.settings_segmented(vec![
+            (
+                "嵌入终端全屏（再点击关闭）".to_string(),
+                draft.sftp_editor_display != "floating",
+                Message::SetSftpEditorDisplay("embedded".to_string()),
+            ),
+            (
+                "独立浮窗".to_string(),
+                draft.sftp_editor_display == "floating",
+                Message::SetSftpEditorDisplay("floating".to_string()),
+            ),
+        ]);
+        let editor_options = remote_edit::editor_options(&remote_edit::detect_editors());
+        let editor_selected = if draft.sftp_external_editor.is_empty() {
+            "无偏好".to_string()
+        } else {
+            draft.sftp_external_editor.clone()
+        };
+        let mib = draft.sftp_editor_max_mib.clamp(1, 1024);
+        column![
+            self.settings_card(
+                "默认打开方式",
+                Some("双击远程普通文件时用哪种编辑器打开；图片用系统查看器预览。面板里的「编辑 / 外部编辑」按钮不受此项影响。"),
+                open_seg,
+            ),
+            self.settings_card(
+                "内置编辑器显示方式",
+                Some("嵌入终端全屏 = 编辑器占满终端工作区，点关闭回到终端；独立浮窗 = 应用内居中浮层（HapCD 单窗口，暂不是系统独立窗口）。"),
+                display_seg,
+            ),
+            self.settings_card(
+                "默认外部编辑器",
+                Some("只列本机探测到的编辑器；无偏好 = 系统默认程序打开。用外部编辑器打开远程文件时优先用它。"),
+                pick_list(editor_options, Some(editor_selected), Message::SetSftpExternalEditor)
+                    .text_size(self.set_fs(13.0))
+                    .width(Length::Fixed(260.0))
+                    .into(),
+            ),
+            self.settings_card(
+                "自动上传外部编辑器的修改",
+                Some("外部编辑器保存本地临时文件后，自动把修改上传回远程服务器。关掉则只打开、不回传。"),
+                checkbox(draft.sftp_external_auto_upload)
+                    .label("自动上传外部编辑器的修改")
+                    .on_toggle(Message::SetSftpExternalAutoUpload)
+                    .into(),
+            ),
+            self.settings_card(
+                "上传前检查远程文件变更",
+                Some("远程文件在打开后发生变化时，覆盖前先提问确认（内置保存与外部自动上传都查）。"),
+                checkbox(draft.sftp_editor_check_remote)
+                    .label("上传前检查远程文件变更")
+                    .on_toggle(Message::SetSftpEditorCheckRemote)
+                    .into(),
+            ),
+            self.settings_card(
+                "最大可编辑文件大小（MiB）",
+                Some("内置和外部编辑器允许打开的最大远程文件大小（1–1024 MiB，默认 10）。超限不打开并提示。"),
+                row![
+                    button(text("−").size(self.set_fs(14.0)))
+                        .padding([4, 12])
+                        .style(ghost_style)
+                        .on_press(Message::SetSftpEditorMaxMib(mib.saturating_sub(1).max(1))),
+                    text(format!("{mib}")).size(self.set_fs(13.0)),
+                    button(text("+").size(self.set_fs(14.0)))
+                        .padding([4, 12])
+                        .style(ghost_style)
+                        .on_press(Message::SetSftpEditorMaxMib((mib + 1).min(1024))),
+                ]
+                .spacing(10)
+                .align_y(iced::alignment::Vertical::Center)
+                .into(),
             ),
         ]
         .spacing(12)
@@ -8838,6 +15116,34 @@ impl App {
 // 照 iced 官方 examples/modal（0.14）：stack + opaque + mouse_area。
 // 外层 opaque 让遮罩盖住底下；内层 opaque(content) 让点弹窗内部不透到遮罩上。
 
+/// 凭据类型小徽标（密码/密钥/自动登录）。
+fn cred_badge(label: &'static str) -> Element<'static, Message> {
+    container(text(label).size(10.5))
+        .padding([2, 7])
+        .style(|theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(
+                theme.extended_palette().background.strong.color,
+            )),
+            border: iced::Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// 展开路径开头的 ~/（钥匙串私钥路径、手动密钥文件共用）。
+fn expand_tilde(path: &str) -> PathBuf {
+    let t = path.trim();
+    if let Some(rest) = t.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(t)
+}
+
 fn modal<'a>(
     base: impl Into<Element<'a, Message>>,
     content: impl Into<Element<'a, Message>>,
@@ -8869,17 +15175,212 @@ where
     .into()
 }
 
-/// 下载中任务的总速度（B/s）和个数。
-/// 算法就是原来 Tick 里给边栏仪表算的那份（下载中任务的 speed_bps 求和）；
-/// 0.6.2 仪表拿掉后，下载页底部状态行复用它，不另写一套。
-fn downloading_speed(tasks: &[GuiTask]) -> (f64, usize) {
-    let mut total = 0.0;
-    let mut n = 0;
-    for t in tasks.iter().filter(|t| t.status == "下载中") {
-        total += t.speed_bps;
-        n += 1;
+fn mono_font_named(name: &str) -> iced::Font {
+    // Font::with_name 要 &'static str：候选表里的是静态串直接用；
+    // 表外名字（手改 settings）泄漏一份并缓存，避免每帧泄漏。
+    let n = name.trim();
+    if n.is_empty() {
+        return iced::Font::with_name("Menlo");
     }
-    (total, n)
+    if let Some(f) = NOTES_CODE_FONTS.iter().find(|f| **f == n) {
+        return iced::Font::with_name(f);
+    }
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, &'static str>>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = cache.get_or_insert_with(Default::default);
+    let leaked = map
+        .entry(n.to_string())
+        .or_insert_with(|| Box::leak(n.to_string().into_boxed_str()));
+    iced::Font::with_name(leaked)
+}
+
+/// 代码字体候选（设置 · 笔记下拉）：常见等宽字体，未装的标「未安装」。
+const NOTES_CODE_FONTS: &[&str] = &[
+    "Menlo",
+    "Monaco",
+    "SF Mono",
+    "Consolas",
+    "Courier New",
+    "Fira Code",
+    "JetBrains Mono",
+    "Source Code Pro",
+    "Cascadia Code",
+    "Hack",
+    "IBM Plex Mono",
+    "Ubuntu Mono",
+    "DejaVu Sans Mono",
+];
+
+/// 系统已装字体族名（小写集合），首次查时扫一遍并缓存。
+fn installed_font_families() -> &'static std::collections::HashSet<String> {
+    static CACHE: std::sync::OnceLock<std::collections::HashSet<String>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        db.faces()
+            .flat_map(|f| f.families.iter().map(|(name, _)| name.to_lowercase()))
+            .collect()
+    })
+}
+
+/// 笔记预览块间距（大纲点击滚动的块高估算共用同一口径）。
+const MD_BLOCK_SPACING: f32 = 8.0;
+
+/// 标题字号（1–6 级）。
+fn md_heading_size(level: u8) -> f32 {
+    match level {
+        1 => 24.0,
+        2 => 20.0,
+        3 => 17.0,
+        4 => 15.0,
+        5 => 14.0,
+        _ => 13.0,
+    }
+}
+
+/// 预览里一块的估算高度（含块间距），大纲点击定位用。
+/// 段落按每行约 55 字估行数——估算不求像素准，跳到标题
+/// 附近即可，用户再滚一点。
+fn md_block_height(block: &MdBlock) -> f32 {
+    let body = match block {
+        MdBlock::Heading { level, .. } => md_heading_size(*level) * 1.4,
+        MdBlock::Paragraph { spans, .. } => {
+            let chars: usize = spans
+                .iter()
+                .map(|s| match s {
+                    MdSpan::Text(t)
+                    | MdSpan::Bold(t)
+                    | MdSpan::Italic(t)
+                    | MdSpan::Code(t)
+                    | MdSpan::Strike(t) => t.chars().count(),
+                    MdSpan::Link { text, .. } => text.chars().count(),
+                })
+                .sum();
+            (chars.div_ceil(55).max(1) as f32) * 19.0
+        }
+        MdBlock::Code { text, .. } => (text.lines().count().max(1) as f32) * 18.0 + 16.0,
+        MdBlock::ListItem { .. } | MdBlock::Quote { .. } => 20.0,
+        MdBlock::Rule { .. } => 9.0,
+    };
+    body + MD_BLOCK_SPACING
+}
+
+/// 行内片段 → rich_text span（粗/斜/码/删除线/链接）。
+fn md_spans(spans: &[MdSpan], size: f32, code_font: iced::Font) -> Vec<iced::widget::text::Span<'static, String>> {
+    use iced::font::{Style as FontStyle, Weight};
+    spans
+        .iter()
+        .map(|s| match s {
+            MdSpan::Text(t) => iced::widget::text::Span::new(t.clone()).size(size),
+            MdSpan::Bold(t) => iced::widget::text::Span::new(t.clone())
+                .size(size)
+                .font(iced::Font {
+                    weight: Weight::Bold,
+                    ..iced::Font::default()
+                }),
+            MdSpan::Italic(t) => iced::widget::text::Span::new(t.clone())
+                .size(size)
+                .font(iced::Font {
+                    style: FontStyle::Italic,
+                    ..iced::Font::default()
+                }),
+            MdSpan::Code(t) => iced::widget::text::Span::new(t.clone())
+                .size(size - 1.0)
+                .font(code_font),
+            MdSpan::Strike(t) => iced::widget::text::Span::new(t.clone())
+                .size(size)
+                .strikethrough(true),
+            MdSpan::Link { text, url } => iced::widget::text::Span::new(text.clone())
+                .size(size)
+                .color(iced::Color::from_rgb(0.05, 0.45, 0.75))
+                .underline(true)
+                .link(url.clone()),
+        })
+        .collect()
+}
+
+/// 一块 Markdown 的预览元素。
+fn md_block_element(block: &MdBlock, code_font: iced::Font) -> Element<'static, Message> {
+    match block {
+        MdBlock::Heading { level, spans, .. } => {
+            let size = md_heading_size(*level);
+            let bold: Vec<iced::widget::text::Span<'static, String>> = md_spans(spans, size, code_font)
+                .into_iter()
+                .map(|s| {
+                    s.font(iced::Font {
+                        weight: iced::font::Weight::Bold,
+                        ..iced::Font::default()
+                    })
+                })
+                .collect();
+            rich_text(bold).on_link_click(Message::NoteOpenLink).into()
+        }
+        MdBlock::Paragraph { spans, .. } => {
+            rich_text(md_spans(spans, 13.5, code_font))
+                .on_link_click(Message::NoteOpenLink)
+                .into()
+        }
+        MdBlock::Code { text: code, .. } => container(
+            text(code.clone()).size(12.5).font(code_font),
+        )
+        .width(Fill)
+        .padding([8, 12])
+        .style(|theme: &Theme| container::Style {
+            background: Some(iced::Background::Color(
+                theme.extended_palette().background.weak.color,
+            )),
+            border: iced::Border {
+                radius: 6.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into(),
+        MdBlock::ListItem {
+            ordered,
+            index,
+            depth,
+            spans,
+            ..
+        } => row![
+            container(text("")).width(Length::Fixed(*depth as f32 * 16.0)),
+            text(if *ordered {
+                format!("{index}.")
+            } else {
+                "•".to_string()
+            })
+            .size(13.5),
+            rich_text(md_spans(spans, 13.5, code_font)).on_link_click(Message::NoteOpenLink),
+        ]
+        .spacing(6)
+        .into(),
+        MdBlock::Quote { spans, .. } => row![
+            container(text(""))
+                .width(Length::Fixed(3.0))
+                .height(Length::Fixed(18.0))
+                .style(|theme: &Theme| container::Style {
+                    background: Some(iced::Background::Color(
+                        theme.extended_palette().background.strong.color,
+                    )),
+                    ..Default::default()
+                }),
+            rich_text(md_spans(spans, 13.5, code_font)).on_link_click(Message::NoteOpenLink),
+        ]
+        .spacing(8)
+        .into(),
+        MdBlock::Rule { .. } => container(text(""))
+            .width(Fill)
+            .height(Length::Fixed(1.0))
+            .style(|theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(
+                    theme.extended_palette().background.strong.color,
+                )),
+                ..Default::default()
+            })
+            .into(),
+    }
 }
 
 /// 任务名太长就截断（iced 的 text 不自动省略）
@@ -9170,6 +15671,7 @@ mod tests {
             "43.108.96.51".to_string(),
             22,
             "root".to_string(),
+            "".to_string(),
         );
         assert_eq!(app.term.hosts.len(), 1);
         assert_eq!(app.term.hosts[0].display_name(), "生产机");
@@ -9197,7 +15699,7 @@ mod tests {
         assert_eq!(app2.term.hosts[0].user, "root");
 
         // 去重：同一 host+port+user 再记一次，不重复存，文件里也只有一条
-        app2.term_remember_host("".to_string(), "43.108.96.51".to_string(), 22, "root".to_string());
+        app2.term_remember_host("".to_string(), "43.108.96.51".to_string(), 22, "root".to_string(), "".to_string());
         assert_eq!(app2.term.hosts.len(), 1);
         // 空名字再记一次不把已有的名字盖掉。
         assert_eq!(app2.term.hosts[0].name, "生产机");
@@ -9219,7 +15721,7 @@ mod tests {
         assert_eq!(app2.term_visible_host_indices(), vec![0]);
 
         // [删除]：再记一条 127.0.0.1:1，删掉第一条，内存和文件里都只剩第二条。
-        app2.term_remember_host("".to_string(), "127.0.0.1".to_string(), 1, "root".to_string());
+        app2.term_remember_host("".to_string(), "127.0.0.1".to_string(), 1, "root".to_string(), "".to_string());
         assert_eq!(app2.term.hosts.len(), 2);
         let _ = app2.update(Message::TermSshSavedDelete(0));
         assert_eq!(app2.term.hosts.len(), 1);
@@ -9530,9 +16032,10 @@ mod tests {
             app.term_session_state_short(app.term.sessions.get(id1).unwrap()),
             "错误"
         );
+        // 运行中是默认态，标签短状态为空（0.10.7）。
         assert_eq!(
             app.term_session_state_short(app.term.sessions.get(local_id).unwrap()),
-            "运行中"
+            ""
         );
 
         for id in [local_id, id1, id2] {
@@ -9564,15 +16067,15 @@ mod tests {
         std::env::set_var("HOME", &tmp);
         let app = App::new();
         assert!(!app.sidebar_collapsed);
-        assert_eq!(app.term_area_size(), Size::new(700.0, 431.0));
-        assert_eq!(app.term_size(), (89, 25));
+        assert_eq!(app.term_area_size(), Size::new(700.0, 667.0));
+        assert_eq!(app.term_size(), (77, 31));
         let (cols, _) = app.term_size();
-        assert!((cols as f32) * 7.8 <= 700.0, "格子总宽不能超过画布实际宽度");
+        assert!((cols as f32) * 9.0 <= 700.0, "格子总宽不能超过画布实际宽度");
         // 更宽的窗口也一样：1600×900 → 宽 1280 → 164 列，804/16.9=47 行。
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
-        assert_eq!(wide.term_area_size(), Size::new(1276.0, 563.0));
-        assert_eq!(wide.term_size(), (163, 33));
+        assert_eq!(wide.term_area_size(), Size::new(1276.0, 799.0));
+        assert_eq!(wide.term_size(), (141, 38));
     }
 
     #[test]
@@ -9583,15 +16086,15 @@ mod tests {
         // 0.8.0：高度公式同展开态（窗口高 − 96）：672 / 804px，行数不变。
         let mut app = App::new();
         app.sidebar_collapsed = true;
-        assert_eq!(app.term_area_size(), Size::new(932.0, 431.0));
-        assert_eq!(app.term_size(), (119, 25));
+        assert_eq!(app.term_area_size(), Size::new(932.0, 667.0));
+        assert_eq!(app.term_size(), (103, 31));
         let (cols, _) = app.term_size();
-        assert!((cols as f32) * 7.8 <= 932.0, "格子总宽不能超过画布实际宽度");
+        assert!((cols as f32) * 9.0 <= 932.0, "格子总宽不能超过画布实际宽度");
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
         wide.sidebar_collapsed = true;
-        assert_eq!(wide.term_area_size(), Size::new(1508.0, 563.0));
-        assert_eq!(wide.term_size(), (193, 33));
+        assert_eq!(wide.term_area_size(), Size::new(1508.0, 799.0));
+        assert_eq!(wide.term_size(), (167, 38));
     }
 
     #[test]
@@ -9614,8 +16117,6 @@ mod tests {
         app.page = Page::Tasks;
         assert_eq!(app.tool(), Tool::Downloads);
         app.page = Page::Telegram;
-        assert_eq!(app.tool(), Tool::Downloads);
-        app.page = Page::Extensions;
         assert_eq!(app.tool(), Tool::Downloads);
         app.page = Page::Terminal;
         assert_eq!(app.tool(), Tool::Terminal);
@@ -9643,7 +16144,7 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::env::set_var("HOME", &tmp);
         let mut app = App::new();
-        for page in [Page::Tasks, Page::Telegram, Page::Extensions, Page::Terminal] {
+        for page in [Page::Tasks, Page::Telegram, Page::Terminal] {
             app.page = page;
             let _ = app.title_bar_row();
             let _ = app.view();
@@ -9737,15 +16238,15 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::env::set_var("HOME", &tmp);
         let mut app = App::new();
-        assert_eq!(app.term_size(), (89, 25));
+        assert_eq!(app.term_size(), (77, 31));
         let _ = app.update(Message::ToggleSidebar);
         assert!(app.sidebar_collapsed);
         assert_eq!(app.store.auth.sidebar_collapsed, Some(true));
-        assert_eq!(app.term_size(), (119, 25));
+        assert_eq!(app.term_size(), (103, 31));
         let _ = app.update(Message::ToggleSidebar);
         assert!(!app.sidebar_collapsed);
         assert_eq!(app.store.auth.sidebar_collapsed, Some(false));
-        assert_eq!(app.term_size(), (89, 25));
+        assert_eq!(app.term_size(), (77, 31));
     }
 
     #[test]
@@ -9821,17 +16322,29 @@ mod tests {
             groups,
             vec![
                 ("外观", vec!["常规", "主题", "浅色背景图", "深色背景图"]),
-                ("下载", vec!["通用", "通知", "插件嗅探", "高级"]),
+                ("下载", vec!["通用", "通知", "浏览器扩展", "高级"]),
                 (
                     "终端",
-                    vec!["字体配置", "终端交互", "侧栏功能", "本地终端"]
+                    vec![
+                        "外观",
+                        "回滚与日志",
+                        "复制与粘贴",
+                        "输入辅助",
+                        "危险操作确认",
+                        "界面与按键",
+                        "系统通知",
+                        "本地终端",
+                    ]
                 ),
-                ("SFTP", vec!["文件传输"]),
+                ("SFTP", vec!["文件传输", "远程文件编辑器"]),
+                ("笔记", vec!["笔记"]),
                 ("关键字高亮", vec!["常规", "预览", "规则"]),
             ]
         );
         assert_eq!(SettingsPage::AppearanceTheme.title(), "外观 · 主题");
         assert_eq!(SettingsPage::KeywordRules.title(), "关键字高亮 · 规则");
+        // 0.14.1：扩展嗅探整页迁入设置·下载，子项名与页头一致。
+        assert_eq!(SettingsPage::DownloadPlugins.title(), "下载 · 浏览器扩展");
     }
 
     #[test]
@@ -9961,58 +16474,12 @@ mod tests {
         assert!(!sftp_entry_visible(".ssh", false));
         assert!(sftp_entry_visible("notes.txt", false));
         assert_eq!(clamp_term_font_size(13.0), 13.0);
-        assert_eq!(clamp_term_font_size(100.0), 24.0);
-        assert_eq!(clamp_term_font_size(0.0), FONT_SIZE);
-        assert_eq!(clamp_term_font_size(f32::NAN), FONT_SIZE);
+        assert_eq!(clamp_term_font_size(100.0), 32.0);
+        assert_eq!(clamp_term_font_size(0.0), 15.0);
+        assert_eq!(clamp_term_font_size(f32::NAN), 15.0);
         assert_eq!(settings_font_scale(14.0), 1.0);
         assert_eq!(settings_font_scale(28.0), 18.0 / 14.0);
         assert_eq!(settings_font_scale(f32::NAN), 1.0);
-    }
-
-    #[test]
-    fn downloading_speed_sums_only_downloading_tasks() {
-        // 0.6.2：下载页底部状态行的总速度 = 下载中任务 speed_bps 求和，
-        // 其他状态（完成/排队/已暂停）不计；没下载时个数为 0。
-        let mk = |status: &str, speed_bps: f64| GuiTask {
-            id: 1,
-            url: "https://example.com/a.mp4".to_string(),
-            out: "/tmp/a.mp4".to_string(),
-            status: status.to_string(),
-            downloaded: 0,
-            total: 0,
-            speed: String::new(),
-            speed_bps,
-            avg_bps: 0.0,
-            started_at: None,
-            finished_at: None,
-            deleted: false,
-            deleted_at: None,
-            created_at: 0,
-            error: String::new(),
-            sniffed: false,
-            yt_page: false,
-            threads: 8,
-            limit: String::new(),
-            paused: false,
-            cancelled: false,
-            cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            name_derived: false,
-            yt_out: None,
-            skip_probe: false,
-            checksum: String::new(),
-            auto_retries: 0,
-            failed_at: None,
-        };
-        let tasks = vec![
-            mk("下载中", 1_500_000.0),
-            mk("下载中", 500_000.0),
-            mk("完成", 9_999_999.0),
-            mk("排队", 7_000_000.0),
-            mk("已暂停", 3_000_000.0),
-        ];
-        assert_eq!(downloading_speed(&tasks), (2_000_000.0, 2));
-        assert_eq!(downloading_speed(&[]), (0.0, 0));
-        assert_eq!(downloading_speed(&tasks[2..]), (0.0, 0));
     }
 
     #[test]
@@ -10103,7 +16570,7 @@ mod tests {
     #[test]
     fn shell_shortcuts_open_palette_and_switch_tools() {
         // 外壳快捷键走 TermKey 通路：⌘K 开命令面板、Esc 关、
-        // ⌘J 收放面板、⌘1/⌘4 切工具、⌘N 开新建下载。
+        // ⌘J 已去除（0.11.1：不捕获、不动作）、⌘1/⌘4 切工具、⌘N 开新建下载。
         // 物理键没认出来时逻辑字符兜底（与 Cmd+B 同一套规矩）。
         let _home_guard = crate::yt::lock_test_home();
         let tmp = std::env::temp_dir().join(format!(
@@ -10140,14 +16607,16 @@ mod tests {
             Physical::Code(Code::Escape),
         ));
         assert!(!app.palette_open);
-        // ⌘J 收放活动面板。
-        let panel_before = app.show_panel;
+        // ⌘J（0.11.1 已去除底部面板与快捷键）：按了不动作、
+        // 不切页、不开任何覆盖层。
+        let page_before = app.page;
         let _ = app.update(Message::TermKey(
             keyboard::Key::Character("j".into()),
             cmd,
             Physical::Code(Code::KeyJ),
         ));
-        assert_eq!(app.show_panel, !panel_before);
+        assert_eq!(app.page, page_before);
+        assert!(!app.palette_open && !app.show_create && !app.show_shortcuts);
         // ⌘4 去活动、⌘1 回下载。
         let _ = app.update(Message::TermKey(
             keyboard::Key::Character("4".into()),
@@ -10239,6 +16708,265 @@ mod tests {
     }
 
     #[test]
+    fn context_menu_dismissal_transitions() {
+        // 0.13.1：右键菜单各关闭路径的状态迁移（背景点击消息、
+        // 条目动作、切会话）。Esc/滚动在画布事件分支清同一字段。
+        let mut app = App::new();
+        app.term.context_menu = Some((10.0, 10.0));
+        let _ = app.update(Message::TermContextClose);
+        assert!(app.term.context_menu.is_none());
+        app.term.context_menu = Some((10.0, 10.0));
+        let _ = app.update(Message::TermContextAction("clear"));
+        assert!(app.term.context_menu.is_none());
+        app.term.context_menu = Some((10.0, 10.0));
+        let _ = app.update(Message::TermSessionSwitch(999_999));
+        assert!(app.term.context_menu.is_none());
+    }
+
+
+    #[test]
+    fn context_menu_stays_open_while_mouse_moves() {
+        // 0.14.0 回归：右键开菜单后鼠标移动/右键松开不许关
+        // （0.13.1 后用户报「菜单一出现就丢失」）；左键点画布才关。
+        let mut app = App::new();
+        let _ = app.update(Message::TermCanvas(TermCanvasEvent::ContextMenu {
+            x: 30.0,
+            y: 40.0,
+        }));
+        assert_eq!(app.term.context_menu, Some((30.0, 40.0)));
+        for kind in [MouseKind::Move, MouseKind::Drag, MouseKind::Release] {
+            let _ = app.update(Message::TermCanvas(TermCanvasEvent::Mouse {
+                kind,
+                col: 5,
+                row: 5,
+                button: if kind == MouseKind::Release {
+                    MouseButton::Right
+                } else {
+                    MouseButton::None
+                },
+                modifiers: keyboard::Modifiers::empty(),
+                clicks: 0,
+                auto_copy: false,
+            }));
+            assert!(app.term.context_menu.is_some(), "{kind:?} 不许关菜单");
+        }
+        let _ = app.update(Message::TermCanvas(TermCanvasEvent::Mouse {
+            kind: MouseKind::Press,
+            col: 5,
+            row: 5,
+            button: MouseButton::Left,
+            modifiers: keyboard::Modifiers::empty(),
+            clicks: 1,
+            auto_copy: false,
+        }));
+        assert!(app.term.context_menu.is_none(), "左键点菜单外关闭");
+    }
+
+    #[test]
+    fn terminal_focus_recovers_after_menu_and_recording() {
+        // 0.14.2 回归（用户 2026-12-25 报）：录制停止后终端假死
+        // ——空心光标、右键无反应、打不了字。根因 accept_input
+        // 含 focused，失焦后画布连鼠标都不收，点不回焦点；
+        // 菜单动作后也不还焦点。现：失焦时画布仍收鼠标，点
+        // 画布/右键/菜单动作/关菜单/文件面板开关/确认弹窗后
+        // 焦点都回终端，输入判定 Forward。
+        let _guard = crate::yt::lock_test_home();
+        let home = std::env::temp_dir().join(format!(
+            "hapcd-0142-focus-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let mut app = App::new();
+        app.page = Page::Terminal;
+        let _ = app.update(Message::TermNewLocal);
+        assert!(app.term.sessions.active_id.is_some());
+        let forward = |app: &App| {
+            term_input_decision(
+                app.page == Page::Terminal,
+                app.overlay_open(),
+                app.term.focused,
+            ) == TermInputDecision::Forward
+        };
+        // 失焦后画布仍接受鼠标事件（点得回来）。
+        app.term.focused = false;
+        assert!(app.term_accept_input(), "失焦不许挡住点画布 refocus");
+        assert!(!forward(&app));
+        // 点画布 refocus。
+        let _ = app.update(Message::TermCanvas(TermCanvasEvent::Mouse {
+            kind: MouseKind::Press,
+            col: 1,
+            row: 1,
+            button: MouseButton::Left,
+            modifiers: keyboard::Modifiers::empty(),
+            clicks: 1,
+            auto_copy: false,
+        }));
+        assert!(app.term.focused && forward(&app), "点画布后能打字");
+        // 失焦后右键：菜单打开且聚焦。
+        app.term.focused = false;
+        let _ = app.update(Message::TermCanvas(TermCanvasEvent::ContextMenu {
+            x: 10.0,
+            y: 10.0,
+        }));
+        assert!(app.term.context_menu.is_some());
+        assert!(app.term.focused, "右键开菜单先聚焦");
+        // 模拟点菜单项时画布先失焦，再走录制开始/停止动作：
+        // 两次动作后焦点都在终端、菜单都关。
+        for round in 0..2 {
+            app.term.focused = false;
+            app.term.context_menu = Some((10.0, 10.0));
+            let _ = app.update(Message::TermContextAction("record"));
+            assert!(app.term.context_menu.is_none());
+            assert!(
+                app.term.focused && forward(&app),
+                "录制{}后焦点回终端",
+                if round == 0 { "开始" } else { "停止" }
+            );
+        }
+        assert!(app.term.recordings.is_empty(), "第二下已停止录制");
+        // 其余菜单动作同样还焦点。
+        for action in ["copy", "select_all", "clear", "download"] {
+            app.term.focused = false;
+            app.term.context_menu = Some((10.0, 10.0));
+            let _ = app.update(Message::TermContextAction(action));
+            assert!(app.term.focused, "菜单动作 {action} 后焦点回终端");
+        }
+        // 点菜单外关闭 refocus。
+        app.term.focused = false;
+        app.term.context_menu = Some((10.0, 10.0));
+        let _ = app.update(Message::TermContextClose);
+        assert!(app.term.context_menu.is_none() && app.term.focused);
+        // 文件面板开关 refocus。
+        app.term.focused = false;
+        let _ = app.update(Message::FilesToggle);
+        assert!(app.term.focused, "文件面板开关后焦点回终端");
+        let _ = app.update(Message::FilesToggle);
+        // 确认弹窗取消 refocus。
+        app.term.focused = false;
+        app.term.confirm = Some(TermConfirm::MultilinePaste("a\nb".to_string()));
+        let _ = app.update(Message::TermConfirmNo);
+        assert!(app.term.confirm.is_none() && app.term.focused);
+        // 查找条关闭 refocus（既有路径，防回归）。
+        let _ = app.update(Message::TermFindOpen);
+        app.term.focused = false;
+        let _ = app.update(Message::TermFindClose);
+        assert!(app.term.focused);
+        // 撰写窗格关闭 refocus（既有路径，防回归）。
+        let _ = app.update(Message::ComposeToggle);
+        assert!(app.term.compose.open);
+        app.term.focused = false;
+        let _ = app.update(Message::ComposeToggle);
+        assert!(!app.term.compose.open && app.term.focused);
+        // 覆盖层关闭 refocus。
+        app.palette_open = true;
+        app.term.focused = false;
+        let _ = app.update(Message::PaletteClose);
+        assert!(app.term.focused);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn term_find_and_compose_and_files_panel() {
+        let _guard = crate::yt::lock_test_home();
+        let home = std::env::temp_dir().join(format!(
+            "hapcd-0140-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("sub")).unwrap();
+        std::fs::write(home.join("a.txt"), b"hello").unwrap();
+        std::fs::write(home.join(".hidden"), b"x").unwrap();
+        std::env::set_var("HOME", &home);
+        let mut app = App::new();
+        app.page = Page::Terminal;
+        let _ = app.update(Message::TermNewLocal);
+        // 喂输出后查找。
+        if let Some(session) = app.term.sessions.active() {
+            session.feed_output(b"alpha beta\r\ngamma ALPHA\r\n");
+        }
+        let _ = app.update(Message::TermFindOpen);
+        let _ = app.update(Message::TermFindInput("alpha".to_string()));
+        let find = app.term.find.as_ref().expect("find open");
+        assert_eq!(find.matches.len(), 2);
+        assert_eq!(find.current, Some(0));
+        let _ = app.update(Message::TermFindStep(true));
+        assert_eq!(app.term.find.as_ref().unwrap().current, Some(1));
+        let _ = app.update(Message::TermFindStep(true));
+        assert_eq!(app.term.find.as_ref().unwrap().current, Some(0), "环绕");
+        let _ = app.update(Message::TermFindClose);
+        assert!(app.term.find.is_none());
+        // 撰写窗格：发送进历史、↑ 翻回。
+        let _ = app.update(Message::ComposeToggle);
+        assert!(app.term.compose.open && app.term.compose.focused);
+        app.term.compose.content = text_editor::Content::with_text("echo hi");
+        let _ = app.update(Message::ComposeEnterKey(false));
+        assert_eq!(app.term.compose.content.text(), "");
+        assert_eq!(app.term.compose.history.last().map(|s| s.as_str()), Some("echo hi"));
+        let _ = app.update(Message::ComposeHistoryKey(true));
+        assert_eq!(app.term.compose.content.text(), "echo hi");
+        // Shift+Enter 换行不发送。
+        let _ = app.update(Message::ComposeEnterKey(true));
+        assert!(app.term.compose.content.text().contains('\n'));
+        let _ = app.update(Message::ComposeToggle);
+        // 文件面板（本地）：列目录、隐藏计数、新建/改名/删除。
+        app.term.files.local_dir = home.clone();
+        let _ = app.update(Message::FilesToggle);
+        assert!(app.store.auth.files_panel_open);
+        let names: Vec<&str> = app
+            .term
+            .files
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(names.contains(&"sub") && names.contains(&"a.txt"));
+        // sftp_show_hidden 默认开：隐藏文件也显示、计数 0。
+        if app.store.auth.sftp_show_hidden {
+            assert!(names.contains(&".hidden"));
+            assert_eq!(app.term.files.hidden_count, 0);
+        }
+        let _ = app.update(Message::FilesShowHidden(false));
+        // .hidden + 撰写历史落盘建的 .hapcd。
+        assert!(app.term.files.hidden_count >= 1);
+        assert!(!app.term.files.entries.iter().any(|e| e.name == ".hidden"));
+        let _ = app.update(Message::FilesNewKind(Some(false)));
+        let _ = app.update(Message::FilesNewName("new.txt".to_string()));
+        let _ = app.update(Message::FilesNewSubmit);
+        assert!(home.join("new.txt").exists());
+        let idx = app
+            .term
+            .files
+            .entries
+            .iter()
+            .position(|e| e.name == "new.txt")
+            .unwrap();
+        let _ = app.update(Message::FilesCtx(idx));
+        let _ = app.update(Message::FilesCtxAction("rename"));
+        let _ = app.update(Message::FilesRenameText("renamed.txt".to_string()));
+        let _ = app.update(Message::FilesRenameSubmit);
+        assert!(home.join("renamed.txt").exists());
+        let idx = app
+            .term
+            .files
+            .entries
+            .iter()
+            .position(|e| e.name == "renamed.txt")
+            .unwrap();
+        let _ = app.update(Message::FilesCtx(idx));
+        let _ = app.update(Message::FilesCtxAction("delete"));
+        let _ = app.update(Message::FilesDeleteConfirm);
+        assert!(!home.join("renamed.txt").exists());
+        // 目录跟随：session_cwd 指向 sub 后 follow 切过去。
+        let id = app.term.sessions.active_id.unwrap();
+        app.term.session_cwd.insert(id, home.join("sub").display().to_string());
+        let _ = app.update(Message::FilesFollow(true));
+        assert_eq!(app.term.files.local_dir, home.join("sub"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn term_rail_badge_rules() {
         // 不在终端页 + 有未读 → 未读会话数；否则沿用会话总数。
         assert_eq!(term_rail_badge(2, 3, false), Some(("2".to_string(), false)));
@@ -10251,12 +16979,12 @@ mod tests {
     #[test]
     fn shortcut_rows_cover_real_keys() {
         // 速查表与真实快捷键一致性：shell_shortcut_code 认的键
-        //（K/J/N/V/T/1-4）必须都在表里，外加 B/Esc/?；表里不许有
+        //（K/N/V/T/S/1-5）必须都在表里，外加 B/Esc/?；表里不许有
         // 代码里不存在的键（逐项核对集合）。
         use keyboard::key::{Code, Physical};
         let codes = [
-            Code::KeyK, Code::KeyJ, Code::KeyN, Code::KeyV, Code::KeyT,
-            Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4,
+            Code::KeyK, Code::KeyN, Code::KeyV, Code::KeyT, Code::KeyS,
+            Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4, Code::Digit5, Code::Digit6,
         ];
         for c in codes {
             assert_eq!(
@@ -10269,13 +16997,21 @@ mod tests {
         let cmd = cmd_key_label();
         for want in [
             format!("{cmd}1"), format!("{cmd}2"), format!("{cmd}3"), format!("{cmd}4"),
+            format!("{cmd}5"), format!("{cmd}6"), format!("{cmd}S"),
             format!("{cmd}K"), format!("{cmd}N"), format!("{cmd}V"), format!("{cmd}T"),
-            format!("{cmd}J"), format!("{cmd}B"),
+            format!("{cmd}B"), format!("{cmd}F"),
+            format!("⇧{cmd}E"), format!("⇧{cmd}K"),
             "Esc".to_string(), "?".to_string(),
         ] {
             assert!(keys.contains(&want), "速查表缺 {want}");
         }
-        assert_eq!(keys.len(), 12);
+        assert_eq!(keys.len(), 17);
+        // ⌘J 已去除（0.11.1）：shell_shortcut_code 不认、速查表没有。
+        assert_eq!(
+            shell_shortcut_code(&keyboard::Key::Character("j".into()), Physical::Code(Code::KeyJ)),
+            None
+        );
+        assert!(!keys.contains(&format!("{cmd}J")));
         // ? 判定：字符 ? 命中，带主修饰键不命中，普通字母不命中。
         assert!(is_help_key(
             &keyboard::Key::Character("?".into()),
@@ -10634,7 +17370,9 @@ mod tests {
         std::env::set_var("HOME", &tmp);
         let mut app = App::new();
         app.page = Page::Terminal;
-        app.term.window_size = Size::new(1280.0, 900.0);
+        // 0.11.1 底部面板去除后可用高变大，窗口取 700 高，
+        // 窗口高钳制断言（effective < MAX）才仍然成立。
+        app.term.window_size = Size::new(1280.0, 700.0);
         let closed_h = app.term_area_size().height;
         assert!(!app.term.sftp_panel_open);
         let _ = app.update(Message::TermSftpToggle);

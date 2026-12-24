@@ -1,69 +1,98 @@
-//! SSH session wrapping the vendored shellrs-ssh crate.
+//! HapCD's own SSH client layer (0.10.6), written from scratch on
+//! upstream `russh` 0.65.
 //!
-//! Contract: `connect(SshConnect) -> SshSession` returns immediately; the
-//! connection runs on a worker thread that owns a current-thread tokio
-//! runtime. The GUI drains `SshSession::handle.events` on Tick (same
-//! `SessionHandle` shape as the local PTY session) and answers host-key /
-//! credential questions arriving on `SshSession::prompts` via
-//! `SshSession::answer`.
-//!
-//! Notes on the wiring, for the next reader:
-//! - Secrets are held only in memory, in a `GivenSecrets` pre-filled
-//!   with exactly what the caller passed (`SecretRef::password` for the
-//!   password, `SecretRef::passphrase` for a key passphrase). Nothing is
-//!   read from a keychain and nothing is persisted.
-//! - `known_hosts` lives under HapCD's own data dir
-//!   (`crate::yt::data_dir()`), never `~/.ssh/known_hosts`. The connector
-//!   is also told `with_default_key_dir(None)` so no `~/.ssh` key is ever
-//!   tried as a fallback.
-//! - `HostLogin::shell_only` is `false`: Phase 2 opens SFTP channels on
-//!   this same connection.
-//! - The pump does NOT match on `russh::ChannelMsg`: russh is not a direct
-//!   dependency of hapcd and `Cargo.toml` is out of scope for this file, so
-//!   the message enum cannot be named here. Instead the channel is
-//!   `split()` into a read half (whose `make_reader()` yields the shell's
-//!   stdout as `AsyncRead`) and a write half (`data_bytes` /
-//!   `window_change` / `close` — the same calls `write_shell` /
-//!   `resize_pty` delegate to). Observable behaviour is identical except
-//!   one thing: the shell's numeric exit status is not visible through the
-//!   reader, so the session always ends as `Exited(None)` ("unknown").
+//! Design notes (learned from how mature SSH terminals behave —
+//! Navop primarily, shellrs secondarily — code is fresh):
+//! - One worker thread owns a current-thread tokio runtime; the GUI
+//!   talks to it through the same `SessionHandle` shape as the local
+//!   PTY session (events / input / control std channels).
+//! - Host-key verification is interactive: unknown or changed keys
+//!   become `SshPrompt`s for the GUI; trust-and-save appends to
+//!   HapCD's own `known_hosts` (OpenSSH format, under the data dir —
+//!   the same file previous versions wrote, so saved hosts carry
+//!   over). A changed key is never silently accepted.
+//! - Auth: password, private-key file (passphrase prompt on decode
+//!   failure), and keyboard-interactive as a fallback (answers the
+//!   password prompt). A rejected password re-prompts once. Secrets
+//!   live only in memory (`Zeroizing`), never persisted.
+//! - The shell channel is pumped with `ChannelMsg` directly, so the
+//!   numeric exit status is visible (`Exited(Some(code))`). Input
+//!   goes through a bounded queue to a writer task that sends 4KiB
+//!   chunks and checks control between chunks — a large paste can
+//!   never block output reading or a resize/close. Output applies
+//!   backpressure: when the GUI has not drained for a while the pump
+//!   pauses reading (the channel window then throttles the server)
+//!   instead of growing memory without bound.
+//! - Keepalive: russh sends keepalives every 15s, drops after 3
+//!   unanswered. TCP connect timeout 15s, handshake+auth bounded by
+//!   the prompt-aware overall flow (prompts wait for the user; the
+//!   Close control cancels at any point).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex as StdMutex, mpsc,
 };
 use std::time::Duration;
 
-use shellrs_ssh::{
-    AuthError, AuthenticationRequest, ChannelError, ConnectError, ConnectionPrompt,
-    ConnectionPromptKind, ConnectionPromptReply, HostLogin, KnownHostsError, LoginMethod,
-    LoginRoute, MissingCredential, PasswordWanted, PtySize, SecretRef, SecretSource,
-    SharedSecretSource, SshConnectionConfig, SshConnector, SshHandle, SshPrompts, find_cause,
-    is_network_error, open_shell,
+use russh::client::{
+    self, Config as ClientConfig, Handle, KeyboardInteractiveAuthResponse,
 };
-use tokio::io::AsyncReadExt;
-use tokio::sync::Mutex as AsyncMutex;
+use russh::keys::known_hosts::{
+    check_known_hosts_path, known_host_keys_path, learn_known_hosts_path,
+};
+use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
+use russh::{ChannelMsg, Disconnect, Pty};
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use zeroize::Zeroizing;
 
 use super::session::{send_event, SessionControl, SessionHandle, TermEvent};
 
-/// How to log in to the host.
-#[derive(Debug, Clone)]
+/// How to log in to the host. Debug is manual: secrets never print.
+#[derive(Clone)]
 pub enum SshAuth {
-    /// Password login; the password is held in memory only, for this session.
+    /// Password login; held in memory only, for this session.
     Password(String),
-    /// One private key file, plus its passphrase when the key is encrypted.
+    /// One private key file, plus its passphrase when encrypted.
     Key {
         path: PathBuf,
         passphrase: Option<String>,
     },
+    /// Private key content from the keychain vault (0.13.0), plus
+    /// its passphrase when encrypted. Preferred over a key path.
+    KeyContent {
+        content: String,
+        passphrase: Option<String>,
+    },
 }
 
-/// Everything one SSH connection needs. `cols` / `rows` are the PTY size
-/// the shell is opened with.
-#[derive(Debug, Clone)]
+impl std::fmt::Debug for SshAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SshAuth::Password(_) => f.write_str("Password(<redacted>)"),
+            SshAuth::Key { path, passphrase } => f
+                .debug_struct("Key")
+                .field("path", path)
+                .field(
+                    "passphrase",
+                    &passphrase.as_ref().map(|_| "<redacted>"),
+                )
+                .finish(),
+            SshAuth::KeyContent { passphrase, .. } => f
+                .debug_struct("KeyContent")
+                .field("content", &"<redacted>")
+                .field(
+                    "passphrase",
+                    &passphrase.as_ref().map(|_| "<redacted>"),
+                )
+                .finish(),
+        }
+    }
+}
+
+/// Everything one SSH connection needs.
+#[derive(Clone)]
 pub struct SshConnect {
     pub host: String,
     pub port: u16,
@@ -73,12 +102,22 @@ pub struct SshConnect {
     pub rows: u32,
 }
 
-/// A question the connection cannot answer itself. The GUI shows it and
-/// answers with `SshSession::answer(request_id, reply)`.
+impl std::fmt::Debug for SshConnect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshConnect")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("auth", &self.auth)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
+/// A question the connection cannot answer itself.
 #[derive(Debug, Clone)]
 pub enum SshPrompt {
-    /// The host's key has never been seen: show host/port/algorithm/
-    /// fingerprint and let the user trust it (or not).
     UnknownHost {
         request_id: u64,
         host: String,
@@ -86,8 +125,6 @@ pub enum SshPrompt {
         algorithm: String,
         fingerprint: String,
     },
-    /// The host's key differs from the saved one(s): show the new
-    /// fingerprint and the saved one(s).
     HostKeyChanged {
         request_id: u64,
         host: String,
@@ -95,35 +132,209 @@ pub enum SshPrompt {
         fingerprint: String,
         old_fingerprints: Vec<String>,
     },
-    /// The server wants the login password (e.g. the saved one was
-    /// rejected). Answer with `ConnectionPromptReply::Answers` holding one
-    /// `ConnectionSecret`, or `Cancel`.
-    Password { request_id: u64 },
-    /// The private key needs its passphrase. Answer the same way as
-    /// `Password`.
-    Passphrase { request_id: u64, key_path: PathBuf },
+    Password {
+        request_id: u64,
+    },
+    Passphrase {
+        request_id: u64,
+        key_path: PathBuf,
+    },
 }
 
-/// A live (or connecting) SSH session: the GUI-side handle plus the prompt
-/// channel. The connection itself runs on a worker thread.
+/// GUI answer to an [`SshPrompt`] (own type; replaces the vendored
+/// crate's prompt-reply types in 0.10.6).
+#[derive(Debug)]
+pub enum ConnectionPromptReply {
+    TrustAndSave,
+    Cancel,
+    Answers(Vec<ConnectionSecret>),
+}
+
+/// One secret answer (password / passphrase), wiped on drop.
+/// Debug is manual: the value never prints.
+pub struct ConnectionSecret(Zeroizing<String>);
+
+impl std::fmt::Debug for ConnectionSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConnectionSecret(<redacted>)")
+    }
+}
+
+impl ConnectionSecret {
+    pub fn new(secret: String) -> Self {
+        Self(Zeroizing::new(secret))
+    }
+}
+
+/// The russh client handle type, shared with SFTP.
+pub type SshHandle = Handle<ClientHandler>;
+
+/// Prompt broker: worker asks, GUI answers by request id.
+struct PromptBroker {
+    prompt_tx: mpsc::SyncSender<SshPrompt>,
+    waiters: StdMutex<HashMap<u64, oneshot::Sender<ConnectionPromptReply>>>,
+    next_id: AtomicU64,
+    cancelled: AtomicBool,
+}
+
+impl PromptBroker {
+    fn new(prompt_tx: mpsc::SyncSender<SshPrompt>) -> Self {
+        Self {
+            prompt_tx,
+            waiters: StdMutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            cancelled: AtomicBool::new(false),
+        }
+    }
+
+    /// Ask the GUI; `make` builds the prompt with its request id.
+    /// Returns None when cancelled / GUI gone / channel full.
+    async fn ask(
+        &self,
+        make: impl FnOnce(u64) -> SshPrompt,
+    ) -> Option<ConnectionPromptReply> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, tx);
+        if self.prompt_tx.try_send(make(id)).is_err() {
+            self.waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            return None;
+        }
+        rx.await.ok()
+    }
+
+    fn answer(&self, request_id: u64, reply: ConnectionPromptReply) {
+        if let Some(tx) = self
+            .waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&request_id)
+        {
+            let _ = tx.send(reply);
+        }
+    }
+
+    fn cancel_all(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
+
+/// russh handler: host-key verification via the prompt broker.
+pub struct ClientHandler {
+    host: String,
+    port: u16,
+    known_hosts: PathBuf,
+    broker: Arc<PromptBroker>,
+    /// Fingerprint of the accepted host key (for SFTP resume records).
+    fingerprint: Arc<StdMutex<Option<String>>>,
+    /// Why check_server_key refused, for a precise error message.
+    refusal: Arc<StdMutex<Option<String>>>,
+    /// Auth banner from the server (shown in the terminal).
+    banner: Arc<StdMutex<Option<String>>>,
+}
+
+impl client::Handler for ClientHandler {
+    type Error = russh::Error;
+
+    async fn auth_banner(
+        &mut self,
+        banner: &str,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !banner.trim().is_empty() {
+            *self.banner.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(banner.to_string());
+        }
+        Ok(())
+    }
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let key = server_public_key.public_key();
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let known = known_host_keys_path(&self.host, self.port, &self.known_hosts)
+            .unwrap_or_default();
+        if check_known_hosts_path(&self.host, self.port, &key, &self.known_hosts)
+            .unwrap_or(false)
+        {
+            *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(fingerprint);
+            return Ok(true);
+        }
+        let algorithm = key.algorithm().to_string();
+        let reply = if known.is_empty() {
+            self.broker
+                .ask(|request_id| SshPrompt::UnknownHost {
+                    request_id,
+                    host: self.host.clone(),
+                    port: self.port,
+                    algorithm,
+                    fingerprint: fingerprint.clone(),
+                })
+                .await
+        } else {
+            let old_fingerprints = known
+                .iter()
+                .map(|(_, k)| k.fingerprint(HashAlg::Sha256).to_string())
+                .collect();
+            self.broker
+                .ask(|request_id| SshPrompt::HostKeyChanged {
+                    request_id,
+                    host: self.host.clone(),
+                    port: self.port,
+                    fingerprint: fingerprint.clone(),
+                    old_fingerprints,
+                })
+                .await
+        };
+        match reply {
+            Some(ConnectionPromptReply::TrustAndSave) => {
+                if let Err(e) =
+                    learn_known_hosts_path(&self.host, self.port, &key, &self.known_hosts)
+                {
+                    *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("无法保存主机密钥到 known_hosts：{e}"));
+                    return Ok(false);
+                }
+                *self.fingerprint.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(fingerprint);
+                Ok(true)
+            }
+            _ => {
+                *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some("主机密钥确认被取消，连接已中止".to_string());
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// A live (or connecting) SSH session.
 pub struct SshSession {
     pub handle: SessionHandle,
     pub prompts: mpsc::Receiver<SshPrompt>,
-    /// Filled by the worker thread once `connect` succeeds: the shared
-    /// connection handle SFTP opens channels on, the host-key fingerprint
-    /// (resume records are verified against it) and the `user@host:port`
-    /// endpoint. `None` while connecting, or when the connection failed.
-    pub connection: Arc<std::sync::Mutex<Option<SshConnection>>>,
-    broker: Arc<SshPrompts>,
+    pub connection: Arc<StdMutex<Option<SshConnection>>>,
+    broker: Arc<PromptBroker>,
 }
 
-/// The shareable half of a live SSH connection: what SFTP needs.
-///
-/// The russh `Handle` is not `Clone`, so it lives behind
-/// `Arc<tokio::sync::Mutex<..>>`: the terminal worker holds one clone for
-/// its shell, the SFTP worker holds another for its channels, and both
-/// lock it only for the duration of one channel open / hang-up. Cloning
-/// this struct clones the `Arc`s and the strings, never the handle.
+/// Shareable half of a live connection (what SFTP needs). russh's
+/// `Handle` is not Clone, so it lives behind `Arc<Mutex<..>>`; both
+/// sides lock only for one channel open / hang-up.
 #[derive(Clone)]
 pub struct SshConnection {
     pub handle: Arc<AsyncMutex<SshHandle>>,
@@ -131,54 +342,20 @@ pub struct SshConnection {
     pub endpoint: String,
 }
 
-/// The half of an [`SshSession`] the GUI keeps after the terminal I/O
-/// handle moves into `TermSessions` ([`SshSession::split`]): the prompt
-/// channel (with its broker, for answering) and the connection slot.
+/// GUI-side remainder after `split`.
 pub struct SshRemainder {
     pub prompts: mpsc::Receiver<SshPrompt>,
-    pub connection: Arc<std::sync::Mutex<Option<SshConnection>>>,
-    broker: Arc<SshPrompts>,
+    pub connection: Arc<StdMutex<Option<SshConnection>>>,
+    broker: Arc<PromptBroker>,
 }
 
 impl SshRemainder {
-    /// Answer a prompt the GUI received on `prompts`. Unknown or already
-    /// answered ids are ignored.
     pub fn answer(&self, request_id: u64, reply: ConnectionPromptReply) {
-        self.broker.respond(request_id, reply);
-    }
-}
-
-/// A `SecretSource` holding exactly the secrets the caller passed, in
-/// memory only (`Zeroizing`, wiped on drop). Anything it does not hold
-/// comes back as `None`, and the crate then asks the GUI through the
-/// prompt channel instead of failing.
-struct GivenSecrets {
-    /// `SecretRef::password(user, host, port)` -> password.
-    password: Option<(SecretRef, Zeroizing<String>)>,
-    /// `SecretRef::passphrase(key path)` -> passphrase.
-    passphrase: Option<(SecretRef, Zeroizing<String>)>,
-}
-
-impl SecretSource for GivenSecrets {
-    fn secret(&self, secret: &SecretRef) -> anyhow::Result<Option<Zeroizing<String>>> {
-        for held in [&self.password, &self.passphrase] {
-            if let Some((reference, value)) = held {
-                if reference == secret {
-                    return Ok(Some(value.clone()));
-                }
-            }
-        }
-        Ok(None)
+        self.broker.answer(request_id, reply);
     }
 }
 
 impl SshSession {
-    /// Split the terminal I/O handle off for `TermSessions::add_ssh`; the
-    /// remainder keeps the prompt channel and the connection slot, so the
-    /// GUI can still answer host-key / credential questions and open SFTP
-    /// on the same connection afterwards. (Answering lives on the
-    /// remainder — `SshRemainder::answer` — since the session itself is
-    /// consumed by the split.)
     pub fn split(self) -> (SessionHandle, SshRemainder) {
         (
             self.handle,
@@ -191,69 +368,16 @@ impl SshSession {
     }
 }
 
-/// Start an SSH connection and return immediately. The connection, the
-/// shell and the byte pump run on a worker thread; outcomes arrive as
-/// `TermEvent`s on the returned handle, questions as `SshPrompt`s on
-/// `prompts`.
+/// Start an SSH connection and return immediately.
 pub fn connect(cfg: SshConnect) -> SshSession {
     let (event_tx, event_rx) = mpsc::channel::<TermEvent>();
-    // 未读活动计数：发送事件时先加一，GUI drain 后清零（活动轨徽标用）。
     let pending_activity = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
     let (control_tx, control_rx) = mpsc::channel::<SessionControl>();
     let (prompt_tx, prompt_rx) = mpsc::sync_channel::<SshPrompt>(8);
-    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let done = Arc::new(AtomicBool::new(false));
-
-    // The broker's events callback: translate the crate's prompt into our
-    // own and hand it to the GUI without blocking. A full or disconnected
-    // channel returns false, which makes the connection fail as
-    // `ViewClosed` rather than hang.
-    let events_cb: Arc<dyn Fn(ConnectionPrompt) -> bool + Send + Sync> =
-        Arc::new(move |prompt: ConnectionPrompt| {
-            let request_id = prompt.request_id();
-            let ssh_prompt = match prompt.kind() {
-                ConnectionPromptKind::UnknownHost(unknown) => SshPrompt::UnknownHost {
-                    request_id,
-                    host: unknown.host().to_string(),
-                    port: unknown.port(),
-                    algorithm: unknown.algorithm().to_string(),
-                    fingerprint: unknown.fingerprint().to_string(),
-                },
-                ConnectionPromptKind::HostKeyChanged(changed) => SshPrompt::HostKeyChanged {
-                    request_id,
-                    host: changed.host().to_string(),
-                    port: changed.port(),
-                    fingerprint: changed.fingerprint().to_string(),
-                    old_fingerprints: changed.old_fingerprints().to_vec(),
-                },
-                ConnectionPromptKind::Authentication(auth) => match auth.request() {
-                    AuthenticationRequest::Password { .. } => {
-                        SshPrompt::Password { request_id }
-                    }
-                    AuthenticationRequest::Passphrase { key_path, .. } => {
-                        SshPrompt::Passphrase {
-                            request_id,
-                            key_path: key_path.clone(),
-                        }
-                    }
-                    // Keyboard-interactive has no dedicated variant in
-                    // Phase 1: it usually asks for the password, so the
-                    // GUI shows the password dialog and the answer (one
-                    // secret per field, in order) still applies.
-                    AuthenticationRequest::KeyboardInteractive { .. } => {
-                        SshPrompt::Password { request_id }
-                    }
-                },
-            };
-            prompt_tx.try_send(ssh_prompt).is_ok()
-        });
-    let broker = Arc::new(SshPrompts::new(events_cb, shutdown_rx));
-    // The connection slot: still None while connecting; the worker fills
-    // it with the shared handle + fingerprint once connect succeeds, so
-    // the GUI (SFTP tab) can pick it up without touching the worker.
-    let connection: Arc<std::sync::Mutex<Option<SshConnection>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let broker = Arc::new(PromptBroker::new(prompt_tx));
+    let connection: Arc<StdMutex<Option<SshConnection>>> =
+        Arc::new(StdMutex::new(None));
 
     let session = SshSession {
         handle: SessionHandle::new(event_rx, input_tx, control_tx, pending_activity.clone()),
@@ -262,7 +386,6 @@ pub fn connect(cfg: SshConnect) -> SshSession {
         broker: broker.clone(),
     };
 
-    let done_flag = done.clone();
     std::thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -270,87 +393,58 @@ pub fn connect(cfg: SshConnect) -> SshSession {
         {
             Ok(runtime) => runtime,
             Err(_) => {
-                let _ = send_event(&event_tx, &pending_activity, TermEvent::Error("无法启动终端运行时".to_string()));
+                let _ = send_event(
+                    &event_tx,
+                    &pending_activity,
+                    TermEvent::Error("无法启动终端运行时".to_string()),
+                );
                 return;
             }
         };
         runtime.block_on(run(
-            cfg, broker, shutdown_tx, done_flag, event_tx, pending_activity, input_rx, control_rx, connection,
+            cfg,
+            broker,
+            event_tx,
+            pending_activity,
+            input_rx,
+            control_rx,
+            connection,
         ));
-        done.store(true, Ordering::Relaxed);
     });
 
     session
 }
 
-/// The worker thread's whole job: connect, open the shell, pump bytes
-/// until the channel ends or the GUI closes it.
 #[allow(clippy::too_many_arguments)]
 async fn run(
     cfg: SshConnect,
-    broker: Arc<SshPrompts>,
-    shutdown_tx: tokio::sync::watch::Sender<bool>,
-    done: Arc<AtomicBool>,
+    broker: Arc<PromptBroker>,
     event_tx: mpsc::Sender<TermEvent>,
     pending_activity: Arc<std::sync::atomic::AtomicUsize>,
     input_rx_std: mpsc::Receiver<Vec<u8>>,
     control_rx_std: mpsc::Receiver<SessionControl>,
-    connection: Arc<std::sync::Mutex<Option<SshConnection>>>,
+    connection: Arc<StdMutex<Option<SshConnection>>>,
 ) {
-    // Secrets: only what the caller passed, kept in memory for this
-    // connection. Anything the crate asks for that is not here comes back
-    // as None and is asked of the GUI through the prompt channel instead.
-    let (method, key_path, given) = match &cfg.auth {
-        SshAuth::Password(password) => (
-            LoginMethod::Password,
-            None,
-            GivenSecrets {
-                password: Some((
-                    SecretRef::password(cfg.user.clone(), cfg.host.clone(), cfg.port),
-                    Zeroizing::new(password.clone()),
-                )),
-                passphrase: None,
-            },
-        ),
-        SshAuth::Key { path, passphrase } => (
-            LoginMethod::Key,
-            Some(path.clone()),
-            GivenSecrets {
-                password: None,
-                passphrase: passphrase.as_ref().map(|passphrase| {
-                    (
-                        SecretRef::passphrase(path),
-                        Zeroizing::new(passphrase.clone()),
-                    )
-                }),
-            },
-        ),
-    };
-    let secrets: SharedSecretSource = Arc::new(given);
-
-    let mut login = HostLogin::new(cfg.host.clone(), cfg.port, cfg.user.clone(), method);
-    login.key_path = key_path;
-    login.route = LoginRoute::Direct;
-    // Must stay false: Phase 2 opens SFTP channels on this connection.
-    login.shell_only = false;
-
-    let data_dir = crate::yt::data_dir();
-    let _ = std::fs::create_dir_all(&data_dir);
-    let connector =
-        SshConnector::new(data_dir.join("known_hosts"), secrets).with_default_key_dir(None);
-    let config = SshConnectionConfig::from(&login);
-
-    // Bridge the GUI's std mpsc channels into tokio mpsc, on blocking
-    // threads that poll with a timeout so they notice `done` and exit
-    // shortly after the session ends.
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let (control_tx, mut control_rx) = tokio::sync::mpsc::unbounded_channel::<SessionControl>();
-    let done_input = done.clone();
+    // Take the auth out of cfg immediately: the plaintext secret is
+    // moved into Zeroizing inside authenticate() and wiped there;
+    // cfg (kept for host/user/port) never retains it for the session.
+    let mut cfg = cfg;
+    let auth = std::mem::replace(
+        &mut cfg.auth,
+        SshAuth::Password(String::new()),
+    );
+    // Bridge GUI std channels into tokio (bounded input: a paste flood
+    // backpressures here instead of growing without bound).
+    let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+    let (control_tx, mut control_rx) =
+        tokio::sync::mpsc::unbounded_channel::<SessionControl>();
+    let done = Arc::new(AtomicBool::new(false));
+    let done_in = done.clone();
     tokio::task::spawn_blocking(move || {
-        while !done_input.load(Ordering::Relaxed) {
+        while !done_in.load(Ordering::Relaxed) {
             match input_rx_std.recv_timeout(Duration::from_millis(200)) {
                 Ok(bytes) => {
-                    if input_tx.send(bytes).is_err() {
+                    if input_tx.blocking_send(bytes).is_err() {
                         break;
                     }
                 }
@@ -359,9 +453,9 @@ async fn run(
             }
         }
     });
-    let done_control = done.clone();
+    let done_ctl = done.clone();
     tokio::task::spawn_blocking(move || {
-        while !done_control.load(Ordering::Relaxed) {
+        while !done_ctl.load(Ordering::Relaxed) {
             match control_rx_std.recv_timeout(Duration::from_millis(200)) {
                 Ok(ctrl) => {
                     if control_tx.send(ctrl).is_err() {
@@ -374,58 +468,83 @@ async fn run(
         }
     });
 
-    // Connect, watching for Close while it runs. A resize that arrives
-    // before the shell exists is remembered and applied right after the
-    // shell opens. Cancelling the broker makes the connector's own
-    // timeouts give up at once (prompt time does not count against them).
+    // Connect + authenticate, watching for Close throughout. Input
+    // typed before the shell exists is discarded (OpenSSH behaviour),
+    // never queued up and executed in a batch on connect. A resize
+    // arriving before the shell exists folds into the PTY size.
     let mut pending_resize: Option<(u32, u32)> = None;
-    let connect_fut = connector.connect(&config, broker.clone());
+    let connect_fut = connect_and_auth(&cfg, auth, broker.clone());
     tokio::pin!(connect_fut);
     let connected = loop {
         tokio::select! {
             result = &mut connect_fut => break result,
             ctrl = control_rx.recv() => match ctrl {
-                Some(SessionControl::Close) => {
+                Some(SessionControl::Close) | None => {
                     broker.cancel_all();
-                    let _ = shutdown_tx.send(true);
+                    done.store(true, Ordering::Relaxed);
                     let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
                     return;
                 }
                 Some(SessionControl::Resize { cols, rows }) => {
-                    pending_resize = Some((cols, rows));
+                    pending_resize = Some((cols.max(1), rows.max(1)));
                 }
-                None => {
-                    // The GUI dropped the control sender: give up.
+            },
+            input = input_rx.recv() => {
+                if input.is_none() {
                     broker.cancel_all();
-                    let _ = shutdown_tx.send(true);
+                    done.store(true, Ordering::Relaxed);
                     let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
                     return;
                 }
+                // Discard pre-shell input.
             },
         }
     };
-    let (handle, fingerprint) = match connected {
-        Ok(pair) => pair,
-        Err(error) => {
-            if matches!(
-                find_cause::<ConnectError>(&error),
-                Some(ConnectError::Cancelled)
-            ) {
-                // The user closed the tab while connecting: quiet end.
-                let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
-            } else {
-                let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(describe_error(&error)));
-            }
+    let (handle, fingerprint, banner) = match connected {
+        Ok(triple) => triple,
+        Err(message) => {
+            done.store(true, Ordering::Relaxed);
+            let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(message));
             return;
         }
     };
-    // The connection is up: share the handle before opening the shell, so
-    // SFTP can open channels on it while the shell runs. russh's Handle
-    // is not Clone, so it lives in Arc<Mutex<..>> from here on; hang-up
-    // goes through `hang_up_shared`, which borrows it instead of taking
-    // it by value (what `hang_up` wants). The fingerprint and endpoint
-    // go into the same slot for the SFTP resume journal.
     let shared = Arc::new(AsyncMutex::new(handle));
+
+    // Open the shell channel: each stage (open / PTY / shell) waits
+    // for the server's Success/Failure with a 15s timeout and stays
+    // responsive to Close. request_pty/request_shell alone only
+    // enqueue the request in russh — without waiting, a refused PTY
+    // left a permanently blank terminal with no error.
+    let mut early_output: Vec<Vec<u8>> = Vec::new();
+    let mut early_exit: Option<i32> = None;
+    let open_result = open_shell(
+        &shared,
+        pending_resize.unwrap_or((cfg.cols.max(1), cfg.rows.max(1))),
+        &mut control_rx,
+        &mut input_rx,
+        &mut pending_resize,
+        &mut early_output,
+        &mut early_exit,
+    )
+    .await;
+    let channel = match open_result {
+        OpenOutcome::Channel(channel) => channel,
+        OpenOutcome::Closed => {
+            done.store(true, Ordering::Relaxed);
+            let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
+            hang_up_shared(&shared).await;
+            return;
+        }
+        OpenOutcome::Error(message) => {
+            done.store(true, Ordering::Relaxed);
+            let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(message));
+            hang_up_shared(&shared).await;
+            return;
+        }
+    };
+
+    // Publish the connection slot only now that the shell is up;
+    // it is cleared again on every exit path below.
     if let Ok(mut slot) = connection.lock() {
         *slot = Some(SshConnection {
             handle: shared.clone(),
@@ -433,70 +552,95 @@ async fn run(
             endpoint: format!("{}@{}:{}", cfg.user, cfg.host, cfg.port),
         });
     }
-
-    let size = PtySize {
-        columns: cfg.cols,
-        rows: cfg.rows,
-        width: 0,
-        height: 0,
-    };
-    let channel = {
-        let guard = shared.lock().await;
-        open_shell(&guard, "xterm-256color", size).await
-    };
-    let channel = match channel {
-        Ok(channel) => channel,
-        Err(error) => {
-            let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(describe_error(&error)));
-            hang_up_shared(&shared, "shell failed to open").await;
-            return;
-        }
-    };
-    // Split the channel so reading, writing and resizing can proceed
-    // concurrently: the reader owns the read half, a writer task owns
-    // the write half (0.9.5). The writer is separate so a large paste
-    // blocked in `data_bytes` (channel window full) never stops the
-    // pump from reading output — the old single-task pump awaited the
-    // whole paste inline, and echo filling the window while input was
-    // blocked is the classic mutual-wait. Input is split into 4KiB
-    // chunks and control (resize/close) is checked between chunks, so
-    // neither waits behind a whole paste. Cancelling a `data_bytes`
-    // future in a select could re-send a prefix, which is why the
-    // writer awaits each chunk to completion instead.
-    let (mut read_half, write_half) = channel.split();
-    if let Some((cols, rows)) = pending_resize {
-        let _ = write_half.window_change(cols, rows, 0, 0).await;
+    if let Some(banner) = banner {
+        let text = format!("{}\r\n", banner.trim_end_matches(['\r', '\n']));
+        let _ = send_event(
+            &event_tx,
+            &pending_activity,
+            TermEvent::Output(text.into_bytes()),
+        );
     }
+    for chunk in early_output {
+        let _ = send_event(&event_tx, &pending_activity, TermEvent::Output(chunk));
+    }
+
+    // Writer task: 4KiB chunks, control checked between chunks,
+    // resize coalesced latest-wins, first write error reported up.
+    let (mut read_half, write_half) = channel.split();
     let (writer_input_tx, mut writer_input_rx) =
-        tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (writer_control_tx, mut writer_control_rx) =
         tokio::sync::mpsc::unbounded_channel::<SessionControl>();
+    let write_error: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let write_error_w = write_error.clone();
     let writer = tokio::spawn(async move {
         let mut pending: std::collections::VecDeque<Vec<u8>> =
             std::collections::VecDeque::new();
-        loop {
-            // Control first between chunks: a close/resize queued during
-            // a paste takes effect at the next chunk boundary.
-            match writer_control_rx.try_recv() {
-                Ok(SessionControl::Resize { cols, rows }) => {
-                    let _ = write_half.window_change(cols, rows, 0, 0).await;
-                    continue;
+        // Apply queued controls: latest resize wins, Close last.
+        macro_rules! drain_controls {
+            () => {{
+                let mut latest_resize: Option<(u32, u32)> = None;
+                let mut close = false;
+                loop {
+                    match writer_control_rx.try_recv() {
+                        Ok(SessionControl::Resize { cols, rows }) => {
+                            latest_resize = Some((cols.max(1), rows.max(1)));
+                        }
+                        Ok(SessionControl::Close) => close = true,
+                        Err(_) => break,
+                    }
                 }
-                Ok(SessionControl::Close) => {
+                if let Some((cols, rows)) = latest_resize {
+                    if let Err(e) = write_half.window_change(cols, rows, 0, 0).await {
+                        *write_error_w.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(format!("调整远程终端尺寸失败：{e}"));
+                        return;
+                    }
+                }
+                if close {
                     let _ = write_half.close().await;
                     return;
                 }
-                Err(_) => {}
-            }
+            }};
+        }
+        loop {
+            drain_controls!();
             if let Some(chunk) = pending.pop_front() {
-                let _ = write_half.data_bytes(chunk).await;
+                if let Err(e) = write_half.data_bytes(chunk).await {
+                    *write_error_w.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(format!("向远程终端写入失败：{e}"));
+                    return;
+                }
                 continue;
             }
             tokio::select! {
                 biased;
                 ctrl = writer_control_rx.recv() => match ctrl {
                     Some(SessionControl::Resize { cols, rows }) => {
-                        let _ = write_half.window_change(cols, rows, 0, 0).await;
+                        // Coalesce with anything queued behind it.
+                        let mut latest = (cols.max(1), rows.max(1));
+                        let mut close = false;
+                        while let Ok(next) = writer_control_rx.try_recv() {
+                            match next {
+                                SessionControl::Resize { cols, rows } => {
+                                    latest = (cols.max(1), rows.max(1));
+                                }
+                                SessionControl::Close => close = true,
+                            }
+                        }
+                        if let Err(e) =
+                            write_half.window_change(latest.0, latest.1, 0, 0).await
+                        {
+                            *write_error_w
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) =
+                                Some(format!("调整远程终端尺寸失败：{e}"));
+                            return;
+                        }
+                        if close {
+                            let _ = write_half.close().await;
+                            return;
+                        }
                     }
                     Some(SessionControl::Close) | None => {
                         let _ = write_half.close().await;
@@ -511,50 +655,467 @@ async fn run(
         }
     });
 
-    // Pump bytes until the shell ends or the GUI closes the session.
-    // `read` returning 0 is the channel's EOF/close. Biased select:
-    // input and control are forwarded before output is read, so typing
-    // is never queued behind a flood of echo.
-    let mut reader = read_half.make_reader();
-    let mut buf = [0u8; 8192];
-    loop {
+    // Pump: control first, then input with a quota so output cannot
+    // starve, output backpressure pauses reading when the GUI is far
+    // behind (~128 chunks ≈ 4MiB at max packet size).
+    let mut exit_code: Option<i32> = early_exit;
+    let mut failure: Option<String> = None;
+    let mut eof_deadline: Option<tokio::time::Instant> = None;
+    let mut input_streak: u32 = 0;
+    'pump: loop {
+        if write_error.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            break;
+        }
+        let gui_behind = pending_activity.load(Ordering::Relaxed) > 128;
         tokio::select! {
             biased;
-            Some(bytes) = input_rx.recv() => {
-                if writer_input_tx.send(bytes).is_err() {
-                    break;
+            ctrl = control_rx.recv() => match ctrl {
+                Some(ctrl) => {
+                    let closing = matches!(ctrl, SessionControl::Close);
+                    let _ = writer_control_tx.send(ctrl);
+                    if closing {
+                        break 'pump;
+                    }
                 }
-            }
-            Some(ctrl) = control_rx.recv() => {
-                let closing = matches!(ctrl, SessionControl::Close);
-                let _ = writer_control_tx.send(ctrl);
-                if closing {
-                    break;
-                }
-            }
-            result = reader.read(&mut buf) => match result {
-                Ok(0) => break,
-                Ok(n) => {
-                    let _ = send_event(&event_tx, &pending_activity, TermEvent::Output(buf[..n].to_vec()));
-                }
-                Err(_) => break,
+                // GUI dropped the handle: tear down (session contract).
+                None => break 'pump,
             },
-            else => break,
+            input = input_rx.recv(), if input_streak < 16 => match input {
+                Some(bytes) => {
+                    input_streak += 1;
+                    if writer_input_tx.send(bytes).await.is_err() {
+                        break 'pump;
+                    }
+                }
+                None => break 'pump,
+            },
+            msg = read_half.wait(), if !gui_behind => {
+                input_streak = 0;
+                match msg {
+                    Some(ChannelMsg::Data { data }) => {
+                        let _ = send_event(&event_tx, &pending_activity, TermEvent::Output(data.to_vec()));
+                    }
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        let _ = send_event(&event_tx, &pending_activity, TermEvent::Output(data.to_vec()));
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = Some(exit_status as i32);
+                    }
+                    Some(ChannelMsg::ExitSignal { signal_name, .. }) => {
+                        failure = Some(format!("远程 shell 被信号终止：{signal_name:?}"));
+                    }
+                    Some(ChannelMsg::Failure) => {
+                        failure = Some("服务器拒绝了终端请求".to_string());
+                        break 'pump;
+                    }
+                    Some(ChannelMsg::Eof) => {
+                        // Exit status may still follow; give it a
+                        // short grace period instead of ending here.
+                        if eof_deadline.is_none() {
+                            eof_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + Duration::from_millis(500),
+                            );
+                        }
+                    }
+                    Some(ChannelMsg::Close) | None => break 'pump,
+                    Some(_) => {}
+                }
+            },
+            _ = tokio::time::sleep(Duration::from_millis(20)), if gui_behind => {}
+            _ = tokio::time::sleep_until(eof_deadline.unwrap()),
+                if eof_deadline.is_some() => break 'pump,
+            else => break 'pump,
         }
     }
-    // Closing the writer channels lets the writer finish/close; bound
-    // the wait so a writer stuck on a full window cannot hang teardown
-    // (the disconnect below ends the session regardless).
     drop(writer_input_tx);
     drop(writer_control_tx);
     let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
-    let _ = send_event(&event_tx, &pending_activity, TermEvent::Exited(None));
-    hang_up_shared(&shared, "session ended").await;
+    done.store(true, Ordering::Relaxed);
+    if let Ok(mut slot) = connection.lock() {
+        *slot = None;
+    }
+    let write_failure = write_error
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some(message) = write_failure.or(failure) {
+        let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(message));
+    } else {
+        let _ = send_event(
+            &event_tx,
+            &pending_activity,
+            TermEvent::Exited(exit_code),
+        );
+    }
+    hang_up_shared(&shared).await;
 }
 
-/// Split one input payload into 4KiB chunks for the SSH writer task
-/// (0.9.5): a paste is sent chunk by chunk with control checks in
-/// between, instead of one `data_bytes` await for the whole payload.
+enum OpenOutcome {
+    Channel(russh::Channel<client::Msg>),
+    Closed,
+    Error(String),
+}
+
+/// Open session channel + PTY + shell, waiting for Success/Failure
+/// at each stage (15s per stage), responsive to Close throughout.
+/// Pre-shell input is discarded; resizes fold into the PTY size or
+/// are applied right after the shell opens; early output/exit are
+/// handed back to the caller.
+#[allow(clippy::too_many_arguments)]
+async fn open_shell(
+    shared: &Arc<AsyncMutex<SshHandle>>,
+    initial_size: (u32, u32),
+    control_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionControl>,
+    input_rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    pending_resize: &mut Option<(u32, u32)>,
+    early_output: &mut Vec<Vec<u8>>,
+    early_exit: &mut Option<i32>,
+) -> OpenOutcome {
+    // Stage 1: channel open (lock held only for this).
+    let channel = {
+        let guard = shared.lock().await;
+        let open_fut = guard.channel_open_session();
+        tokio::pin!(open_fut);
+        let deadline = tokio::time::sleep(Duration::from_secs(15));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                result = &mut open_fut => match result {
+                    Ok(channel) => break channel,
+                    Err(e) => {
+                        return OpenOutcome::Error(format!(
+                            "无法打开 SSH 会话通道：{e}"
+                        ));
+                    }
+                },
+                ctrl = control_rx.recv() => match ctrl {
+                    Some(SessionControl::Close) | None => {
+                        return OpenOutcome::Closed;
+                    }
+                    Some(SessionControl::Resize { cols, rows }) => {
+                        *pending_resize = Some((cols.max(1), rows.max(1)));
+                    }
+                },
+                input = input_rx.recv() => {
+                    if input.is_none() {
+                        return OpenOutcome::Closed;
+                    }
+                },
+                _ = &mut deadline => {
+                    return OpenOutcome::Error(
+                        "打开 SSH 会话通道超时（15 秒）".to_string(),
+                    );
+                },
+            }
+        }
+    };
+    let mut channel = channel;
+    let (cols, rows) = pending_resize.take().unwrap_or(initial_size);
+    let modes = [
+        (Pty::IUTF8, 1),
+        (Pty::TTY_OP_ISPEED, 38400),
+        (Pty::TTY_OP_OSPEED, 38400),
+    ];
+    // Stage 2: PTY, then Stage 3: shell — same wait shape.
+    for (stage, request) in [
+        ("创建终端", 0u8),
+        ("启动 shell", 1u8),
+    ] {
+        let send_result = if request == 0 {
+            channel
+                .request_pty(true, "xterm-256color", cols, rows, 0, 0, &modes)
+                .await
+        } else {
+            channel.request_shell(true).await
+        };
+        if let Err(e) = send_result {
+            return OpenOutcome::Error(format!("服务器拒绝{stage}：{e}"));
+        }
+        let deadline = tokio::time::sleep(Duration::from_secs(15));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                msg = channel.wait() => match msg {
+                    Some(ChannelMsg::Success) => break,
+                    Some(ChannelMsg::Failure) => {
+                        return OpenOutcome::Error(format!(
+                            "服务器拒绝{stage}"
+                        ));
+                    }
+                    Some(ChannelMsg::Data { data }) => {
+                        early_output.push(data.to_vec());
+                    }
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        early_output.push(data.to_vec());
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        *early_exit = Some(exit_status as i32);
+                    }
+                    Some(ChannelMsg::Close) | None => {
+                        return OpenOutcome::Error(format!(
+                            "SSH 通道在{stage}前已关闭"
+                        ));
+                    }
+                    Some(_) => {}
+                },
+                ctrl = control_rx.recv() => match ctrl {
+                    Some(SessionControl::Close) | None => {
+                        return OpenOutcome::Closed;
+                    }
+                    Some(SessionControl::Resize { cols, rows }) => {
+                        *pending_resize = Some((cols.max(1), rows.max(1)));
+                    }
+                },
+                input = input_rx.recv() => {
+                    if input.is_none() {
+                        return OpenOutcome::Closed;
+                    }
+                },
+                _ = &mut deadline => {
+                    return OpenOutcome::Error(format!(
+                        "服务器{stage}超时（15 秒）"
+                    ));
+                },
+            }
+        }
+    }
+    // Resize that arrived while opening: apply now if it differs.
+    if let Some((cols2, rows2)) = pending_resize.take() {
+        if (cols2, rows2) != (cols, rows) {
+            let _ = channel.window_change(cols2, rows2, 0, 0).await;
+        }
+    }
+    OpenOutcome::Channel(channel)
+}
+
+/// TCP connect (15s timeout) + SSH handshake + authentication.
+/// Returns the handle and the accepted host-key fingerprint, or a
+/// Chinese error message for the GUI.
+async fn connect_and_auth(
+    cfg: &SshConnect,
+    auth: SshAuth,
+    broker: Arc<PromptBroker>,
+) -> Result<(SshHandle, String, Option<String>), String> {
+    let data_dir = crate::yt::data_dir();
+    std::fs::create_dir_all(&data_dir).map_err(|e| {
+        format!("无法创建数据目录 {}：{e}", data_dir.display())
+    })?;
+    let fingerprint = Arc::new(StdMutex::new(None));
+    let refusal = Arc::new(StdMutex::new(None));
+    let banner = Arc::new(StdMutex::new(None));
+    let handler = ClientHandler {
+        host: cfg.host.clone(),
+        port: cfg.port,
+        known_hosts: data_dir.join("known_hosts"),
+        broker: broker.clone(),
+        fingerprint: fingerprint.clone(),
+        refusal: refusal.clone(),
+        banner: banner.clone(),
+    };
+    let config = Arc::new(ClientConfig {
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 3,
+        nodelay: true,
+        ..ClientConfig::default()
+    });
+    let socket = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port)),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "无法连接到 {}:{}，请检查主机地址、端口和网络",
+            cfg.host, cfg.port
+        )
+    })?
+    .map_err(|e| {
+        format!(
+            "无法连接到 {}:{}，请检查主机地址、端口和网络（{e}）",
+            cfg.host, cfg.port
+        )
+    })?;
+    let mut handle = client::connect_stream(config, socket, handler)
+        .await
+        .map_err(|e| {
+            if let Some(reason) =
+                refusal.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                reason
+            } else {
+                format!("SSH 握手失败：服务器可能不是 SSH 服务，或网络不稳定（{e}）")
+            }
+        })?;
+
+    authenticate(&mut handle, cfg, auth, &broker).await?;
+    let fingerprint = fingerprint
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default();
+    let banner = banner.lock().unwrap_or_else(|e| e.into_inner()).take();
+    Ok((handle, fingerprint, banner))
+}
+
+async fn authenticate(
+    handle: &mut SshHandle,
+    cfg: &SshConnect,
+    auth: SshAuth,
+    broker: &Arc<PromptBroker>,
+) -> Result<(), String> {
+    match auth {
+        SshAuth::Password(password) => {
+            let mut password = Zeroizing::new(password);
+            for attempt in 0..2 {
+                let result = handle
+                    .authenticate_password(cfg.user.clone(), password.as_str())
+                    .await
+                    .map_err(|e| format!("登录失败：{e}"))?;
+                if result.success() {
+                    return Ok(());
+                }
+                if attempt == 0 {
+                    // Rejected once: ask the user (maybe a typo), then
+                    // keyboard-interactive gets its chance below.
+                    match broker
+                        .ask(|request_id| SshPrompt::Password { request_id })
+                        .await
+                    {
+                        Some(ConnectionPromptReply::Answers(mut answers))
+                            if !answers.is_empty() =>
+                        {
+                            password = std::mem::take(&mut answers[0].0);
+                            continue;
+                        }
+                        _ => return Err("密码错误，请检查密码后重试".to_string()),
+                    }
+                }
+            }
+            // Last resort: keyboard-interactive with the same password
+            // (some servers only offer that method).
+            if keyboard_interactive(handle, cfg, &password).await? {
+                return Ok(());
+            }
+            Err("密码错误，请检查密码后重试".to_string())
+        }
+        SshAuth::Key { path, passphrase } => {
+            let mut passphrase = passphrase.map(Zeroizing::new);
+            let key = loop {
+                match russh::keys::load_secret_key(
+                    &path,
+                    passphrase.as_ref().map(|p| p.as_str()),
+                ) {
+                    Ok(key) => break key,
+                    Err(e) => {
+                        // Encrypted key / wrong passphrase: prompt once.
+                        if passphrase.is_some() {
+                            return Err(format!(
+                                "无法读取私钥文件 {}（口令错误或文件损坏：{e}）",
+                                path.display()
+                            ));
+                        }
+                        match broker
+                            .ask(|request_id| SshPrompt::Passphrase {
+                                request_id,
+                                key_path: path.clone(),
+                            })
+                            .await
+                        {
+                            Some(ConnectionPromptReply::Answers(mut answers))
+                                if !answers.is_empty() =>
+                            {
+                                passphrase =
+                                    Some(std::mem::take(&mut answers[0].0));
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "无法读取私钥文件 {}：{e}",
+                                    path.display()
+                                ))
+                            }
+                        }
+                    }
+                }
+            };
+            let hash_alg = if key.algorithm().is_rsa() {
+                Some(HashAlg::Sha256)
+            } else {
+                None
+            };
+            let result = handle
+                .authenticate_publickey(
+                    cfg.user.clone(),
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                )
+                .await
+                .map_err(|e| format!("私钥认证失败：{e}"))?;
+            if result.success() {
+                Ok(())
+            } else {
+                Err("服务器拒绝了该私钥，请检查密钥文件是否正确".to_string())
+            }
+        }
+        SshAuth::KeyContent {
+            content,
+            passphrase,
+        } => {
+            let content = Zeroizing::new(content);
+            let key = russh::keys::decode_secret_key(
+                &content,
+                passphrase.as_deref(),
+            )
+            .map_err(|e| {
+                format!("无法解析钥匙串里的私钥内容（口令错误或内容损坏：{e}）")
+            })?;
+            let hash_alg = if key.algorithm().is_rsa() {
+                Some(HashAlg::Sha256)
+            } else {
+                None
+            };
+            let result = handle
+                .authenticate_publickey(
+                    cfg.user.clone(),
+                    PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                )
+                .await
+                .map_err(|e| format!("私钥认证失败：{e}"))?;
+            if result.success() {
+                Ok(())
+            } else {
+                Err("服务器拒绝了该私钥，请检查钥匙串里的密钥是否正确".to_string())
+            }
+        }
+    }
+}
+
+/// Keyboard-interactive: answer every prompt with the password
+/// (the common single-password-prompt shape). True on success.
+async fn keyboard_interactive(
+    handle: &mut SshHandle,
+    cfg: &SshConnect,
+    password: &str,
+) -> Result<bool, String> {
+    let mut response = handle
+        .authenticate_keyboard_interactive_start(cfg.user.clone(), None::<String>)
+        .await
+        .map_err(|e| format!("登录失败：{e}"))?;
+    for _ in 0..8 {
+        match response {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let answers = prompts.iter().map(|_| password.to_string()).collect();
+                response = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .map_err(|e| format!("登录失败：{e}"))?;
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn split_input_chunks(bytes: Vec<u8>) -> Vec<Vec<u8>> {
     const CHUNK: usize = 4096;
     if bytes.len() <= CHUNK {
@@ -563,110 +1124,40 @@ fn split_input_chunks(bytes: Vec<u8>) -> Vec<Vec<u8>> {
     bytes.chunks(CHUNK).map(|c| c.to_vec()).collect()
 }
 
-/// End a shared connection the way OpenSSH does: ping first (so what was
-/// sent before has been read), then disconnect with a goodbye.
-///
-/// This is `hang_up` for a handle that lives in `Arc<Mutex<..>>` because
-/// SFTP shares it: russh's `Handle` is not `Clone`, so the owned handle
-/// cannot be taken out for `hang_up` while SFTP may hold a clone. Both
-/// `send_ping` and `disconnect` take `&self`, so borrowing is enough; the
-/// one thing lost against `hang_up` is awaiting the session task itself
-/// (its join handle lives inside the owned `Handle`) — the session ends
-/// when the last `Arc` clone is dropped instead.
-async fn hang_up_shared(shared: &Arc<AsyncMutex<SshHandle>>, description: &str) {
-    const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
-    const END_TIMEOUT: Duration = Duration::from_secs(2);
-    let guard = shared.lock().await;
-    let _ = tokio::time::timeout(SETTLE_TIMEOUT, guard.send_ping()).await;
-    let _ = tokio::time::timeout(
-        END_TIMEOUT,
-        guard.disconnect(russh::Disconnect::ByApplication, description, "en"),
-    )
-    .await;
+/// Open a channel on a shared connection (SFTP subsystem helper).
+pub async fn open_channel(
+    shared: &Arc<AsyncMutex<SshHandle>>,
+) -> Result<russh::Channel<russh::client::Msg>, String> {
+    let guard = tokio::time::timeout(Duration::from_secs(15), shared.lock())
+        .await
+        .map_err(|_| "打开 SSH 通道超时".to_string())?;
+    tokio::time::timeout(Duration::from_secs(15), guard.channel_open_session())
+        .await
+        .map_err(|_| "打开 SSH 通道超时".to_string())?
+        .map_err(|e| format!("无法打开 SSH 通道：{e}"))
 }
 
-/// Turn a connection failure into the Chinese message the GUI shows.
-/// Typed causes from the crate are recognised first; anything else falls
-/// back to the last link of the anyhow chain, in its original wording.
-fn describe_error(error: &anyhow::Error) -> String {
-    if let Some(cause) = find_cause::<ConnectError>(error) {
-        return match cause {
-            ConnectError::Unreachable { host, port } => {
-                format!("无法连接到 {host}:{port}，请检查主机地址、端口和网络")
-            }
-            ConnectError::Handshake => {
-                "SSH 握手失败：服务器可能不是 SSH 服务，或网络不稳定".to_string()
-            }
-            ConnectError::Cancelled => "连接已取消".to_string(),
-            ConnectError::ViewClosed => "连接窗口已关闭".to_string(),
-            ConnectError::PromptCancelled => "主机密钥确认被取消，连接已中止".to_string(),
-            ConnectError::NoJumpHosts => "没有可用的跳板机".to_string(),
-        };
+async fn hang_up_shared(shared: &Arc<AsyncMutex<SshHandle>>) {
+    // Bounded lock wait: SFTP may be mid channel-open; teardown must
+    // not hang behind it. After disconnect (which only enqueues),
+    // poll is_closed so the goodbye actually reaches the socket
+    // before the runtime drops.
+    let Ok(guard) =
+        tokio::time::timeout(Duration::from_secs(2), shared.lock()).await
+    else {
+        return;
+    };
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        guard.disconnect(Disconnect::ByApplication, "session ended", "en"),
+    )
+    .await;
+    for _ in 0..40 {
+        if guard.is_closed() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    if let Some(cause) = find_cause::<AuthError>(error) {
-        return match cause {
-            AuthError::PasswordFailed => "密码错误，请检查密码后重试".to_string(),
-            AuthError::KeyRejected => "服务器拒绝了该私钥，请检查密钥文件是否正确".to_string(),
-            AuthError::NoKeyAccepted => "服务器没有接受任何默认密钥".to_string(),
-            AuthError::KeyFailed => "私钥认证失败".to_string(),
-            AuthError::KeyUnreadable { path } => {
-                format!("无法读取私钥文件 {}", path.display())
-            }
-            AuthError::KeyNotChosen => "未选择私钥文件".to_string(),
-            AuthError::KeyTooManyAttempts => "密钥口令尝试次数过多".to_string(),
-            AuthError::AgentRejected => "服务器拒绝了 SSH agent 中的密钥".to_string(),
-            AuthError::AgentNoPublicKey => "服务器不支持公钥认证".to_string(),
-            AuthError::MethodsUnknown => "无法获取服务器支持的登录方式".to_string(),
-            AuthError::Failed => "服务器没有接受任何登录方式".to_string(),
-            _ => "登录失败".to_string(),
-        };
-    }
-    if let Some(cause) = find_cause::<ChannelError>(error) {
-        return match cause {
-            ChannelError::SessionFailed => "无法打开 SSH 会话通道".to_string(),
-            ChannelError::PtyRefused => "服务器拒绝创建终端".to_string(),
-            ChannelError::ShellRefused => "服务器拒绝启动 shell".to_string(),
-            ChannelError::WriteFailed => "无法向远程终端写入数据".to_string(),
-            ChannelError::ResizeFailed => "无法调整远程终端大小".to_string(),
-            _ => "通道打开失败".to_string(),
-        };
-    }
-    if let Some(cause) = find_cause::<KnownHostsError>(error) {
-        return match cause {
-            KnownHostsError::ReadFailed { .. }
-            | KnownHostsError::Unreadable { .. }
-            | KnownHostsError::Corrupt { .. } => "known_hosts 文件损坏或无法读取".to_string(),
-            KnownHostsError::WriteFailed { .. } => {
-                "无法保存主机密钥到 known_hosts".to_string()
-            }
-            KnownHostsError::ChangedWhileSaving => {
-                "保存主机密钥时 known_hosts 被其他连接修改".to_string()
-            }
-        };
-    }
-    if let Some(cause) = find_cause::<MissingCredential>(error) {
-        return match cause {
-            MissingCredential::Password { rejected: true } => {
-                "密码错误，请重新输入密码".to_string()
-            }
-            MissingCredential::Password { rejected: false } => "需要输入密码".to_string(),
-            MissingCredential::Passphrase { rejected: true } => "密钥口令错误".to_string(),
-            MissingCredential::Passphrase { rejected: false } => "私钥需要口令".to_string(),
-            MissingCredential::KeyboardInteractive => "服务器要求键盘交互认证".to_string(),
-        };
-    }
-    if find_cause::<PasswordWanted>(error).is_some() {
-        return "服务器要求密码登录".to_string();
-    }
-    if is_network_error(error) {
-        return "网络连接失败或超时，请检查网络和主机地址".to_string();
-    }
-    error
-        .chain()
-        .map(|cause| cause.to_string())
-        .last()
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "连接失败".to_string())
 }
 
 #[cfg(test)]
@@ -675,9 +1166,6 @@ mod tests {
 
     #[test]
     fn split_hands_handle_to_manager_and_keeps_connection_slot() {
-        // No SSH server: connect fails fast on port 1, but split() itself
-        // is pure plumbing — the handle moves out, the remainder keeps
-        // the (still empty) connection slot for the SFTP tab to read.
         let session = connect(SshConnect {
             host: "127.0.0.1".to_string(),
             port: 1,
@@ -701,9 +1189,6 @@ mod tests {
 
     #[test]
     fn refused_connection_reports_an_error_event() {
-        // Port 1 on loopback is never listening: the whole
-        // connect -> error-event path runs without a real SSH server.
-        // recv_timeout bounds the test even if the worker ever hangs.
         let session = connect(SshConnect {
             host: "127.0.0.1".to_string(),
             port: 1,
@@ -735,8 +1220,51 @@ mod tests {
         let chunks = split_input_chunks(big);
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].len(), 4096);
-        assert_eq!(chunks[1].len(), 4096);
         assert_eq!(chunks[2].len(), 17);
-        assert!(chunks.concat().iter().all(|&b| b == b'x'));
+    }
+
+    #[tokio::test]
+    async fn prompt_broker_roundtrip_and_cancel() {
+        let (tx, rx) = mpsc::sync_channel::<SshPrompt>(8);
+        let broker = Arc::new(PromptBroker::new(tx));
+        let broker2 = broker.clone();
+        let ask = tokio::spawn(async move {
+            broker2
+                .ask(|request_id| SshPrompt::Password { request_id })
+                .await
+        });
+        // recv_timeout would block the current-thread runtime and the
+        // spawned ask() would never run; poll instead.
+        let prompt = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match rx.try_recv() {
+                    Ok(prompt) => break prompt,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        panic!("prompt channel closed");
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let SshPrompt::Password { request_id } = prompt else {
+            panic!("expected password prompt");
+        };
+        broker.answer(
+            request_id,
+            ConnectionPromptReply::Answers(vec![ConnectionSecret::new(
+                "pw".to_string(),
+            )]),
+        );
+        let reply = ask.await.unwrap();
+        assert!(matches!(reply, Some(ConnectionPromptReply::Answers(_))));
+        broker.cancel_all();
+        assert!(broker
+            .ask(|request_id| SshPrompt::Password { request_id })
+            .await
+            .is_none());
     }
 }

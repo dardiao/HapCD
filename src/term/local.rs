@@ -112,7 +112,19 @@ impl LocalSession {
     /// Dropping the returned handle tears the session down
     /// synchronously (see the module docs); there is no separate
     /// close call to remember.
+    #[cfg(test)]
     pub fn spawn(cols: u32, rows: u32) -> std::io::Result<SessionHandle> {
+        Self::spawn_with(cols, rows, None)
+    }
+
+    /// Spawn a chosen shell/command (0.12.0 本地终端设置：默认终端 /
+    /// 自定义终端）。`command` 是完整命令字符串（程序 + 参数，简单
+    /// 空格分词、支持引号段由调用方保证）；None = 平台默认 shell。
+    pub fn spawn_with(
+        cols: u32,
+        rows: u32,
+        command: Option<&str>,
+    ) -> std::io::Result<SessionHandle> {
         // Windows: serialize pseudoconsole creation and snapshot
         // this process's conhost children before/after, so
         // teardown can force-terminate this session's conhost if
@@ -145,9 +157,24 @@ impl LocalSession {
         #[cfg(windows)]
         drop(conhost_spawn_guard);
 
-        let mut cmd = CommandBuilder::new(shell_program());
-        #[cfg(unix)]
-        cmd.arg("-i");
+        let parts: Vec<String> = match command {
+            Some(c) if !c.trim().is_empty() => split_command(c),
+            _ => Vec::new(),
+        };
+        let program: String = if parts.is_empty() {
+            shell_program().to_string()
+        } else {
+            parts[0].clone()
+        };
+        let mut cmd = CommandBuilder::new(&program);
+        if parts.len() > 1 {
+            for a in &parts[1..] {
+                cmd.arg(a);
+            }
+        } else {
+            #[cfg(unix)]
+            cmd.arg("-i");
+        }
         cmd.env("TERM", "xterm-256color");
         // Explicit cwd: portable-pty otherwise defaults to $HOME, which is
         // a process-global env var that other code (tests) may mutate; the
@@ -172,7 +199,7 @@ impl LocalSession {
                 }
                 return Err(io_error(format!(
                     "无法启动 shell（{}）：{e}",
-                    shell_program()
+                    program
                 )));
             }
         };
@@ -690,6 +717,28 @@ fn shell_program() -> &'static str {
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 fn shell_program() -> &'static str {
     "/bin/sh"
+}
+
+/// 简单命令分词：空格分隔，双引号段保留为一个参数。
+fn split_command(c: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for ch in c.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            ' ' | '\t' if !quoted => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn io_error(message: String) -> std::io::Error {

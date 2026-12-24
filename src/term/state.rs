@@ -8,14 +8,19 @@
 //! A monotonically increasing [`TermState::version`] bumps on every feed /
 //! resize / scroll, so the canvas cache knows when to redraw.
 
-use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::event::{Event, EventListener, WindowSize};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::test::TermSize;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Processor};
 use iced::Size;
+use std::cell::Cell as StdCell;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use crate::term::theme::{keyword_matches, TermPalette, HAPCD_DARK};
 use crate::yt::KeywordRule;
@@ -32,6 +37,41 @@ pub const CELL_WIDTH_RATIO: f32 = 0.6;
 
 /// Line height as a multiple of the font size.
 pub const CELL_HEIGHT_RATIO: f32 = 1.3;
+
+/// Default line-height setting value. The pre-setting renderer always
+/// used [`CELL_HEIGHT_RATIO`] (1.3, not 1.4), so the setting defaults
+/// to exactly that and existing rendering is unchanged until the user
+/// moves it.
+pub const DEFAULT_LINE_HEIGHT: f32 = CELL_HEIGHT_RATIO;
+
+/// Cursor blink half-period (ms): visible 530ms, hidden 530ms.
+pub const CURSOR_BLINK_MS: u64 = 530;
+
+/// Longest selection (chars) eligible for same-text highlighting;
+/// longer / multi-line selections never highlight.
+pub const SAME_TEXT_MAX_CHARS: usize = 128;
+
+/// Display options from settings (0.11.3). `cursor_blink` is mirrored
+/// into the blink state by [`TermState::set_display_opts`];
+/// [`TermState::set_cursor_blink`] toggles it on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermDisplayOpts {
+    pub line_numbers: bool,
+    pub timestamps: bool,
+    pub same_text_highlight: bool,
+    pub cursor_blink: bool,
+}
+
+impl Default for TermDisplayOpts {
+    fn default() -> Self {
+        Self {
+            line_numbers: false,
+            timestamps: false,
+            same_text_highlight: true,
+            cursor_blink: false,
+        }
+    }
+}
 
 // Since 0.10.0 each `TermState` carries its own [`TermPalette`]
 // (see `term::theme`), starting from HAPCD_DARK — the pre-0.10.0
@@ -51,17 +91,89 @@ pub const CELL_HEIGHT_RATIO: f32 = 1.3;
 /// drains them for forwarding to the session input. All other events
 /// are ignored for now, as before — including the reply-shaped
 /// `ColorRequest` / `TextAreaSizeRequest` / `ClipboardLoad`, whose
-/// queries (OSC color, pixel size, OSC 52) stay unanswered; nothing
-/// in the close path depends on those.
+/// queries (OSC color, pixel size, OSC 52) are answered by the
+/// listener below (0.10.6); clipboard reads are never answered.
+/// Shared query-answer context: the listener needs the current palette
+/// and cell pixel size to answer OSC color / text-area-size queries in
+/// emission order with the PtyWrite replies. `TermState` refreshes it
+/// whenever palette / font size / grid size changes.
+#[derive(Clone, Copy)]
+struct QueryContext {
+    palette: TermPalette,
+    cols: u16,
+    rows: u16,
+    cell_w: u16,
+    cell_h: u16,
+}
+
+/// OSC 52 clipboard-store payloads larger than this are dropped
+/// (a runaway program must not balloon the clipboard / memory).
+pub const OSC52_MAX_BYTES: usize = 1024 * 1024;
+
 struct ReplyListener {
     replies: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// OSC 52 clipboard-store payloads queued by the listener,
+    /// drained by [`TermState::take_clipboard`] for the GUI to write
+    /// to the system clipboard.
+    clipboard: Arc<Mutex<Vec<String>>>,
+    /// Query-answer context shared with the listener.
+    query: Arc<Mutex<QueryContext>>,
 }
 
 impl EventListener for ReplyListener {
     fn send_event(&self, event: Event) {
-        if let Event::PtyWrite(text) = event {
-            let mut queue = self.replies.lock().unwrap_or_else(|e| e.into_inner());
-            queue.push(text.into_bytes());
+        match event {
+            Event::PtyWrite(text) => {
+                let mut queue = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+                queue.push(text.into_bytes());
+            }
+            // OSC 52 write (Config osc52 = OnlyCopy, the default):
+            // queue for the GUI to put on the system clipboard.
+            // ClipboardLoad (read) is never answered — a program must
+            // not be able to read the user's clipboard.
+            Event::ClipboardStore(_, text) => {
+                if text.len() <= OSC52_MAX_BYTES {
+                    let mut queue =
+                        self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.push(text);
+                }
+            }
+            // OSC 4/10/11 color query: answer with the resolved color
+            // (theme palette; OSC overrides already applied by the
+            // grid are not visible here, matching what a fresh query
+            // after a palette change should report). Index mapping:
+            // 0-15 ANSI, 256 = foreground, 257 = background,
+            // 258 = cursor (alacritty's NamedColor indices).
+            Event::ColorRequest(index, formatter) => {
+                let ctx = *self.query.lock().unwrap_or_else(|e| e.into_inner());
+                let rgb = match index {
+                    0..=15 => ctx.palette.ansi[index],
+                    256 => ctx.palette.fg,
+                    257 => ctx.palette.bg,
+                    258 => ctx.palette.cursor,
+                    _ => indexed_color(&ctx.palette, index.min(255) as u8),
+                };
+                let reply = formatter(alacritty_terminal::vte::ansi::Rgb {
+                    r: rgb[0],
+                    g: rgb[1],
+                    b: rgb[2],
+                });
+                let mut queue = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+                queue.push(reply.into_bytes());
+            }
+            // CSI 14/18 t text-area pixel / cell size queries.
+            Event::TextAreaSizeRequest(formatter) => {
+                let ctx = *self.query.lock().unwrap_or_else(|e| e.into_inner());
+                let reply = formatter(WindowSize {
+                    num_lines: ctx.rows,
+                    num_cols: ctx.cols,
+                    cell_width: ctx.cell_w,
+                    cell_height: ctx.cell_h,
+                });
+                let mut queue = self.replies.lock().unwrap_or_else(|e| e.into_inner());
+                queue.push(reply.into_bytes());
+            }
+            _ => {}
         }
     }
 }
@@ -78,6 +190,12 @@ pub struct RenderCell {
     pub bg: iced::Color,
     /// Bold flag (rendered with a bold font weight).
     pub bold: bool,
+    /// Italic flag (rendered with an italic font style).
+    pub italic: bool,
+    /// Strikethrough flag.
+    pub strikeout: bool,
+    /// Inside the current text selection (renderer inverts colors).
+    pub selected: bool,
     /// Underline flag (rendered as a 1px line under the cell).
     pub underline: bool,
     /// Leading half of a wide (CJK) character; occupies this cell and the
@@ -86,6 +204,10 @@ pub struct RenderCell {
     /// Trailing spacer half of a wide character; renderer skips drawing
     /// text here (background still painted).
     pub spacer: bool,
+    /// This cell's text run equals the current single-line selection
+    /// (same-text highlight, when enabled; selected cells themselves
+    /// are not marked).
+    pub same_text: bool,
 }
 
 /// Cursor position + shape, in visible-grid coordinates (0-based).
@@ -104,6 +226,15 @@ pub struct TermState {
     /// by [`TermState::take_replies`] for forwarding to the session
     /// input. Shared with the listener inside `term`.
     replies: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// OSC 52 clipboard-store payloads queued by the listener,
+    /// drained by [`TermState::take_clipboard`] for the GUI to write
+    /// to the system clipboard.
+    clipboard: Arc<Mutex<Vec<String>>>,
+    /// Query-answer context shared with the listener.
+    query: Arc<Mutex<QueryContext>>,
+    /// Effective font size (px) for cell-pixel answers; the GUI sets
+    /// it from settings via [`TermState::set_font_size`].
+    font_size: f32,
     version: u64,
     cols: u16,
     rows: u16,
@@ -114,6 +245,30 @@ pub struct TermState {
     /// Keyword highlight rules (0.10.0), applied as a post-process
     /// over each visible row in `visible_cells`.
     keyword_rules: Vec<KeywordRule>,
+    /// Scrollback cap (lines), mirrored into the alacritty config by
+    /// [`TermState::set_scrollback`]. Default = alacritty's 10000.
+    scrollback: usize,
+    /// Line-height multiple from settings; cell height =
+    /// font_size * line_height. Default [`DEFAULT_LINE_HEIGHT`].
+    line_height: f32,
+    /// Display options (line numbers / timestamps / same-text /
+    /// cursor blink) from settings.
+    display_opts: TermDisplayOpts,
+    /// First-appeared wall-clock label ("HH:MM:SS", local) per
+    /// absolute line index (0 = oldest retained history line).
+    /// Only maintained while timestamps are enabled; pruned to the
+    /// retained range. Approximation: a line is stamped when the
+    /// cursor first reaches/passes it in a feed, so lines scrolled
+    /// through inside one huge feed share that feed's time, and
+    /// in-place redraws keep the original stamp.
+    line_timestamps: HashMap<i64, String>,
+    /// Highest absolute line already stamped (watermark).
+    stamped_through: i64,
+    /// Blink phase epoch; reset on feed / enabling blink so the
+    /// cursor starts solid.
+    blink_epoch: Instant,
+    /// Last blink visibility reported by `blink_phase_changed`.
+    last_blink_visible: StdCell<bool>,
 }
 
 impl TermState {
@@ -123,19 +278,47 @@ impl TermState {
         let rows = rows.max(1);
         let size = TermSize::new(cols as usize, rows as usize);
         let replies = Arc::new(Mutex::new(Vec::new()));
+        let clipboard = Arc::new(Mutex::new(Vec::new()));
+        let (cw, ch) = cell_size(FONT_SIZE);
+        let query = Arc::new(Mutex::new(QueryContext {
+            palette: HAPCD_DARK,
+            cols,
+            rows,
+            cell_w: cw.round() as u16,
+            cell_h: ch.round() as u16,
+        }));
+        // kitty_keyboard on (0.10.6): programs that ask for the kitty
+        // protocol get DISAMBIGUATE_ESC_CODES mode and the encoder in
+        // view.rs answers with CSI u forms; programs that never ask
+        // see no change. osc52 stays OnlyCopy (write-only).
+        let config = Config { kitty_keyboard: true, ..Config::default() };
         Self {
             term: Term::new(
-                Config::default(),
+                config,
                 &size,
-                ReplyListener { replies: replies.clone() },
+                ReplyListener {
+                    replies: replies.clone(),
+                    clipboard: clipboard.clone(),
+                    query: query.clone(),
+                },
             ),
             parser: Processor::new(),
             replies,
+            clipboard,
+            query,
+            font_size: FONT_SIZE,
             version: 0,
             cols,
             rows,
             palette: HAPCD_DARK,
             keyword_rules: Vec::new(),
+            scrollback: Config::default().scrolling_history,
+            line_height: DEFAULT_LINE_HEIGHT,
+            display_opts: TermDisplayOpts::default(),
+            line_timestamps: HashMap::new(),
+            stamped_through: -1,
+            blink_epoch: Instant::now(),
+            last_blink_visible: StdCell::new(true),
         }
     }
 
@@ -144,8 +327,215 @@ impl TermState {
         if bytes.is_empty() {
             return;
         }
+        let old_history = self.term.grid().history_size();
         self.parser.advance(&mut self.term, bytes);
+        // Output keeps the cursor solid; blinking resumes from here.
+        self.blink_epoch = Instant::now();
+        self.stamp_new_lines(old_history);
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// Stamp first-appeared times for absolute lines the cursor has
+    /// newly reached (see `line_timestamps`). No-op unless the
+    /// timestamps display option is on. A history shrink inside a
+    /// feed (CSI 3J clear, RIS) renumbers every line, so the map
+    /// restarts instead of pointing at the wrong lines.
+    fn stamp_new_lines(&mut self, old_history: usize) {
+        if !self.display_opts.timestamps {
+            return;
+        }
+        let history = self.term.grid().history_size();
+        if history < old_history {
+            self.line_timestamps.clear();
+            self.stamped_through = -1;
+        }
+        // Prune lines dropped from the top of a full history.
+        let retained = (history + self.rows as usize) as i64;
+        self.line_timestamps.retain(|abs, _| *abs >= 0 && *abs < retained);
+        if self
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            return;
+        }
+        let cursor_row = self.term.renderable_content().cursor.point.line.0;
+        if cursor_row < 0 {
+            return;
+        }
+        let hi = history as i64 + cursor_row as i64;
+        if hi <= self.stamped_through {
+            return;
+        }
+        let now = chrono::Local::now().format("%H:%M:%S").to_string();
+        for abs in (self.stamped_through + 1)..=hi {
+            self.line_timestamps.entry(abs).or_insert_with(|| now.clone());
+        }
+        self.stamped_through = hi;
+    }
+
+    /// Set the scrollback cap (lines of history kept). Applies live
+    /// via alacritty's `Term::set_options`, which resizes the
+    /// (inactive, when in alt-screen) normal grid's history in
+    /// place — shrinking drops the oldest lines, growing only
+    /// raises the cap. Clamped to 0..=1_000_000.
+    pub fn set_scrollback(&mut self, lines: usize) {
+        let lines = lines.min(1_000_000);
+        if lines == self.scrollback {
+            return;
+        }
+        self.scrollback = lines;
+        // Same config as `new` (kitty on, rest default) with the new
+        // history cap; set_options preserves grid contents/mode.
+        self.term.set_options(Config {
+            scrolling_history: lines,
+            kitty_keyboard: true,
+            ..Config::default()
+        });
+        if !self
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            let retained = (self.term.grid().history_size() + self.rows as usize) as i64;
+            self.line_timestamps.retain(|abs, _| *abs >= 0 && *abs < retained);
+            self.stamped_through = self.stamped_through.min(retained - 1);
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Current scrollback cap (lines).
+    pub fn scrollback(&self) -> usize {
+        self.scrollback
+    }
+
+    /// Set the line-height multiple (cell height = font * this).
+    /// Non-finite / out-of-range values clamp to 0.8..=3.0 (invalid
+    /// falls back to [`DEFAULT_LINE_HEIGHT`]). The GUI must re-derive
+    /// rows with [`cols_rows_for_with`] and resize; this only stores
+    /// the value (and refreshes pixel-size query answers).
+    pub fn set_line_height(&mut self, line_height: f32) {
+        let line_height = sanitize_line_height(line_height);
+        if (self.line_height - line_height).abs() > f32::EPSILON {
+            self.line_height = line_height;
+            self.refresh_query();
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Current line-height multiple.
+    pub fn line_height(&self) -> f32 {
+        self.line_height
+    }
+
+    /// Apply display options. Enabling timestamps starts stamping
+    /// from the next feed (lines already on screen get stamped then
+    /// if the cursor is at/past them); disabling drops the map.
+    pub fn set_display_opts(&mut self, opts: TermDisplayOpts) {
+        if self.display_opts == opts {
+            return;
+        }
+        let blink_was = self.display_opts.cursor_blink;
+        self.display_opts = opts;
+        if !opts.timestamps {
+            self.line_timestamps.clear();
+            self.stamped_through = -1;
+        }
+        if opts.cursor_blink && !blink_was {
+            self.blink_epoch = Instant::now();
+            self.last_blink_visible.set(true);
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Current display options.
+    pub fn display_opts(&self) -> TermDisplayOpts {
+        self.display_opts
+    }
+
+    /// Toggle cursor blinking on its own (also reflected in
+    /// [`TermState::display_opts`]).
+    #[allow(dead_code)]
+    pub fn set_cursor_blink(&mut self, blink: bool) {
+        if self.display_opts.cursor_blink == blink {
+            return;
+        }
+        self.display_opts.cursor_blink = blink;
+        if blink {
+            self.blink_epoch = Instant::now();
+            self.last_blink_visible.set(true);
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Whether the cursor is in its visible blink phase right now.
+    /// Always true when blinking is disabled. The GUI polls this (or
+    /// [`TermState::blink_phase_changed`]) on its tick to repaint.
+    pub fn cursor_visible_now(&self) -> bool {
+        if !self.display_opts.cursor_blink {
+            return true;
+        }
+        (self.blink_epoch.elapsed().as_millis() as u64 / CURSOR_BLINK_MS) % 2 == 0
+    }
+
+    /// True once per blink phase flip (poll on the GUI tick; a true
+    /// result means repaint). Consumes the flip.
+    #[allow(dead_code)]
+    pub fn blink_phase_changed(&self) -> bool {
+        let now = self.cursor_visible_now();
+        if now != self.last_blink_visible.get() {
+            self.last_blink_visible.set(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Gutter label per visible row (`rows` entries), for the GUI to
+    /// draw left of the grid when line numbers and/or timestamps are
+    /// enabled (the GUI reserves the gutter width and shrinks cols
+    /// accordingly). Line number = absolute line index + 1 (1 =
+    /// oldest retained history line; stable while scrolling, grows
+    /// as new output arrives). Timestamp = first-appeared local
+    /// "HH:MM:SS" when known. Both on: `"<num> <time>"`; a row with
+    /// neither part (options off, or timestamp unknown and numbers
+    /// off) is `None`.
+    pub fn gutter_labels(&self) -> Vec<Option<String>> {
+        let history = self.term.grid().history_size() as i64;
+        let offset = self.term.grid().display_offset() as i64;
+        (0..self.rows as i64)
+            .map(|row| {
+                let abs = history - offset + row;
+                let mut parts: Vec<String> = Vec::new();
+                if self.display_opts.line_numbers {
+                    parts.push((abs + 1).to_string());
+                }
+                if self.display_opts.timestamps {
+                    if let Some(ts) = self.line_timestamps.get(&abs) {
+                        parts.push(ts.clone());
+                    }
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            })
+            .collect()
+    }
+
+    /// DECSET 2026 synchronized-output timeout: if a program opened a
+    /// sync frame and then died / went quiet mid-frame, alacritty
+    /// holds the frame back; once its sync deadline passes, flush it
+    /// so the screen never freezes on a half frame. Called from the
+    /// GUI's fast terminal drain; returns true when it flushed.
+    pub fn flush_expired_sync(&mut self) -> bool {
+        match self.parser.sync_timeout().sync_timeout() {
+            Some(deadline) if std::time::Instant::now() >= deadline => {
+                self.parser.stop_sync(&mut self.term);
+                self.version = self.version.wrapping_add(1);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Drain the terminal replies (`Event::PtyWrite` payloads) queued
@@ -160,6 +550,34 @@ impl TermState {
         std::mem::take(&mut *queue)
     }
 
+    /// Drain OSC 52 clipboard-store payloads queued since the last
+    /// drain. The GUI writes the last one to the system clipboard.
+    pub fn take_clipboard(&mut self) -> Vec<String> {
+        let mut queue = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
+    }
+
+    /// Record the effective font size so pixel-size query answers
+    /// match what is actually drawn.
+    pub fn set_font_size(&mut self, font_size: f32) {
+        if (self.font_size - font_size).abs() > f32::EPSILON {
+            self.font_size = font_size;
+            self.refresh_query();
+        }
+    }
+
+    fn refresh_query(&self) {
+        let (cw, ch) = cell_size_with(self.font_size, self.line_height);
+        let mut ctx = self.query.lock().unwrap_or_else(|e| e.into_inner());
+        *ctx = QueryContext {
+            palette: self.palette,
+            cols: self.cols,
+            rows: self.rows,
+            cell_w: cw.round().max(1.0) as u16,
+            cell_h: ch.round().max(1.0) as u16,
+        };
+    }
+
     /// Resize the grid to `cols` x `rows` cells.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         let cols = cols.max(1);
@@ -167,9 +585,16 @@ impl TermState {
         if cols == self.cols && rows == self.rows {
             return;
         }
+        if cols != self.cols {
+            // Reflow renumbers absolute lines; old stamps would
+            // point at the wrong lines. Restamp from the next feed.
+            self.line_timestamps.clear();
+            self.stamped_through = -1;
+        }
         self.cols = cols;
         self.rows = rows;
         self.term.resize(TermSize::new(cols as usize, rows as usize));
+        self.refresh_query();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -212,6 +637,7 @@ impl TermState {
             return;
         }
         self.palette = palette;
+        self.refresh_query();
         self.version = self.version.wrapping_add(1);
     }
 
@@ -255,7 +681,7 @@ impl TermState {
     /// Cursor position + shape, or `None` when the cursor is hidden or the
     /// viewport is scrolled back (cursor is off-screen then).
     pub fn cursor(&self) -> Option<CursorInfo> {
-        if self.is_scrolled_back() {
+        if self.is_scrolled_back() || !self.cursor_visible_now() {
             return None;
         }
         let content = self.term.renderable_content();
@@ -270,11 +696,127 @@ impl TermState {
         Some(CursorInfo { col, row: row as usize, shape: content.cursor.shape })
     }
 
+    /// Total scrollback lines currently held (for the scrollbar).
+    pub fn history_size(&self) -> usize {
+        self.term.grid().history_size()
+    }
+
+    /// Start a text selection at visible-grid (`col`, `row`).
+    /// `kind`: 0 = simple drag, 1 = word (double click),
+    /// 2 = line (triple click). Coordinates are clamped to the grid;
+    /// the display offset is folded in so selecting while scrolled
+    /// back selects the history text actually shown.
+    pub fn selection_start(&mut self, col: usize, row: usize, kind: u8) {
+        let point = self.grid_point(col, row);
+        let ty = match kind {
+            1 => SelectionType::Semantic,
+            2 => SelectionType::Lines,
+            _ => SelectionType::Simple,
+        };
+        self.term.selection = Some(Selection::new(ty, point, Side::Left));
+        self.version = self.version.wrapping_add(1);
+    }
+
+    /// Extend the running selection to visible-grid (`col`, `row`).
+    pub fn selection_update(&mut self, col: usize, row: usize) {
+        let point = self.grid_point(col, row);
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(point, Side::Right);
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// Clear any selection (plain click, typing, program output
+    /// rotation is handled by alacritty itself).
+    pub fn selection_clear(&mut self) {
+        if self.term.selection.take().is_some() {
+            self.version = self.version.wrapping_add(1);
+        }
+    }
+
+    /// The selected text, if the selection covers anything.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term.selection_to_string().filter(|t| !t.is_empty())
+    }
+
+    /// All retained lines as text, oldest first: scrollback history
+    /// followed by the visible rows (0.14.0 find). Wide-char spacer
+    /// cells are skipped so columns count characters, matching the
+    /// find logic in `term_panel`. Trailing blanks are trimmed.
+    pub fn all_lines(&self) -> Vec<String> {
+        let grid = self.term.grid();
+        let history = grid.history_size() as i32;
+        let mut lines = Vec::with_capacity((history + self.rows as i32) as usize);
+        for line in -history..self.rows as i32 {
+            let row = &grid[Line(line)];
+            let mut text = String::new();
+            for col in 0..self.cols as usize {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                text.push(cell.c);
+            }
+            lines.push(text.trim_end().to_string());
+        }
+        lines
+    }
+
+    /// Scroll so absolute line `abs` (0 = oldest retained, as in
+    /// [`Self::all_lines`]) is visible, preferring it near the
+    /// bottom of the viewport (0.14.0 find next/prev).
+    pub fn scroll_to_abs_line(&mut self, abs: usize) {
+        let history = self.history_size();
+        let total = history + self.rows as usize;
+        if total == 0 {
+            return;
+        }
+        let abs = abs.min(total - 1);
+        // display_offset d shows abs lines [history-d, history-d+rows).
+        // Smallest d that includes abs: d >= history+rows-1-abs... wait
+        // abs <= history-d+rows-1  =>  d <= history+rows-1-abs, and
+        // abs >= history-d  =>  d >= history-abs. Prefer the largest
+        // valid d (line near bottom), clamped to [0, history].
+        let target = (history + self.rows as usize - 1)
+            .saturating_sub(abs)
+            .min(history);
+        let current = self.display_offset();
+        if target != current {
+            self.scroll_lines(target as i32 - current as i32);
+        }
+    }
+
+    /// Select `len` characters starting at (`abs_line`, `col`) in
+    /// absolute coordinates (0.14.0 find highlight). The caller
+    /// scrolls the line into view first; selection itself is
+    /// offset-independent.
+    pub fn select_abs_range(&mut self, abs_line: usize, col: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let history = self.history_size() as i32;
+        let line = abs_line as i32 - history;
+        let start = GridPoint::new(Line(line), Column(col));
+        let end = GridPoint::new(Line(line), Column(col + len - 1));
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        self.term.selection = Some(selection);
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn grid_point(&self, col: usize, row: usize) -> GridPoint {
+        let col = col.min(self.cols.saturating_sub(1) as usize);
+        let row = row.min(self.rows.saturating_sub(1) as usize);
+        let line = row as i32 - self.term.grid().display_offset() as i32;
+        GridPoint::new(Line(line), Column(col))
+    }
+
     /// The visible grid, row-major, `cols * rows` cells, colors resolved.
     /// Wide-character spacer cells carry `spacer == true` and `ch == ' '`.
     pub fn visible_cells(&self) -> Vec<RenderCell> {
         let content = self.term.renderable_content();
         let colors = content.colors;
+        let selection = content.selection;
         let mut cells = Vec::with_capacity(self.cols as usize * self.rows as usize);
         for indexed in content.display_iter {
             let cell: &Cell = indexed.cell;
@@ -284,17 +826,27 @@ impl TermState {
             let inverse = flags.contains(Flags::INVERSE);
             let mut fg = resolve_color(colors, &self.palette, cell.fg, bold);
             let mut bg = resolve_color(colors, &self.palette, cell.bg, false);
+            if flags.contains(Flags::DIM) {
+                fg = dim(fg);
+            }
             if inverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
+            let selected = selection
+                .map(|range| range.contains(indexed.point))
+                .unwrap_or(false);
             cells.push(RenderCell {
-                ch: cell.c,
+                ch: if flags.contains(Flags::HIDDEN) { ' ' } else { cell.c },
                 fg: rgb_to_iced(fg),
                 bg: rgb_to_iced(bg),
                 bold,
+                italic: flags.contains(Flags::ITALIC),
+                strikeout: flags.contains(Flags::STRIKEOUT),
+                selected,
                 underline,
                 wide: flags.contains(Flags::WIDE_CHAR),
                 spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
+                same_text: false,
             });
         }
         // The display iterator yields exactly cols*rows cells; pad defensively
@@ -305,13 +857,74 @@ impl TermState {
                 fg: rgb_to_iced(self.palette.fg),
                 bg: rgb_to_iced(self.palette.bg),
                 bold: false,
+                italic: false,
+                strikeout: false,
+                selected: false,
                 underline: false,
                 wide: false,
                 spacer: false,
+                same_text: false,
             });
         }
         self.apply_keyword_rules(&mut cells);
+        self.apply_same_text(&mut cells);
         cells
+    }
+
+    /// Same-text highlight post-process: when enabled and the
+    /// selection is a single line of 2..=[`SAME_TEXT_MAX_CHARS`]
+    /// chars, mark every other occurrence of that exact text in the
+    /// visible rows (`same_text = true`; the selected cells
+    /// themselves stay unmarked). Matching is per row over
+    /// non-spacer cells, so wide chars match as single chars; the
+    /// spacer half of a matched wide char is marked too.
+    fn apply_same_text(&self, cells: &mut [RenderCell]) {
+        if !self.display_opts.same_text_highlight {
+            return;
+        }
+        let Some(selected) = self.selection_text() else {
+            return;
+        };
+        let needle: Vec<char> = selected.chars().collect();
+        if needle.len() < 2
+            || needle.len() > SAME_TEXT_MAX_CHARS
+            || needle.contains(&'\n')
+            || needle.iter().all(|c| *c == ' ')
+        {
+            return;
+        }
+        let cols = self.cols as usize;
+        if cols == 0 {
+            return;
+        }
+        for row in cells.chunks_mut(cols) {
+            let positions: Vec<usize> = row
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !c.spacer)
+                .map(|(i, _)| i)
+                .collect();
+            if positions.len() < needle.len() {
+                continue;
+            }
+            let hay: Vec<char> = positions.iter().map(|&i| row[i].ch).collect();
+            let mut start = 0;
+            while start + needle.len() <= hay.len() {
+                if hay[start..start + needle.len()] == needle[..] {
+                    for &pos in &positions[start..start + needle.len()] {
+                        if !row[pos].selected {
+                            row[pos].same_text = true;
+                            if row[pos].wide && pos + 1 < row.len() {
+                                row[pos + 1].same_text = true;
+                            }
+                        }
+                    }
+                    start += needle.len();
+                } else {
+                    start += 1;
+                }
+            }
+        }
     }
 
     /// Keyword highlight post-process (0.10.0): per visible row, build
@@ -349,13 +962,40 @@ impl TermState {
 /// The renderer and the resize math share this, so grid and drawing can
 /// never drift apart.
 pub fn cell_size(font_size: f32) -> (f32, f32) {
-    (font_size * CELL_WIDTH_RATIO, font_size * CELL_HEIGHT_RATIO)
+    cell_size_with(font_size, DEFAULT_LINE_HEIGHT)
+}
+
+/// Cell size (width, height) in px at `font_size` with an explicit
+/// line-height multiple (height = font_size * line_height; width is
+/// line-height independent). Invalid line heights sanitize to
+/// [`DEFAULT_LINE_HEIGHT`] / clamp 0.8..=3.0, same as
+/// [`TermState::set_line_height`].
+pub fn cell_size_with(font_size: f32, line_height: f32) -> (f32, f32) {
+    (
+        font_size * CELL_WIDTH_RATIO,
+        font_size * sanitize_line_height(line_height),
+    )
+}
+
+/// Sanitize a line-height setting value.
+pub fn sanitize_line_height(line_height: f32) -> f32 {
+    if line_height.is_finite() && line_height > 0.0 {
+        line_height.clamp(0.8, 3.0)
+    } else {
+        DEFAULT_LINE_HEIGHT
+    }
 }
 
 /// How many whole cells fit in a pixel area at `font_size` (at least 1x1).
 /// The GUI uses this to size the PTY when the canvas area changes.
+#[cfg(test)]
 pub fn cols_rows_for(area: Size, font_size: f32) -> (u16, u16) {
-    let (cw, ch) = cell_size(font_size);
+    cols_rows_for_with(area, font_size, DEFAULT_LINE_HEIGHT)
+}
+
+/// [`cols_rows_for`] with an explicit line-height multiple.
+pub fn cols_rows_for_with(area: Size, font_size: f32, line_height: f32) -> (u16, u16) {
+    let (cw, ch) = cell_size_with(font_size, line_height);
     let cols = (area.width / cw).floor() as u16;
     let rows = (area.height / ch).floor() as u16;
     (cols.max(1), rows.max(1))
@@ -665,9 +1305,219 @@ mod tests {
     }
 
     #[test]
+    fn selection_simple_word_line_and_clear() {
+        let mut term = TermState::new(30, 5);
+        term.feed(b"hello world\r\nsecond line");
+        term.selection_start(0, 0, 0);
+        term.selection_update(4, 0);
+        assert_eq!(term.selection_text().as_deref(), Some("hello"));
+        assert!(term.visible_cells()[0].selected);
+        assert!(!term.visible_cells()[6].selected);
+        // Double-click word selection expands to the whole word.
+        term.selection_start(7, 0, 1);
+        assert_eq!(term.selection_text().as_deref(), Some("world"));
+        // Triple-click line selection takes the line text.
+        term.selection_start(1, 1, 2);
+        assert_eq!(term.selection_text().as_deref(), Some("second line\n"));
+        term.selection_clear();
+        assert_eq!(term.selection_text(), None);
+    }
+
+    #[test]
+    fn osc52_store_queues_clipboard_and_caps_size() {
+        let mut term = TermState::new(20, 5);
+        // OSC 52 write: base64("hello").
+        term.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(term.take_clipboard(), vec!["hello".to_string()]);
+        assert!(term.take_clipboard().is_empty());
+        // A payload over the cap is dropped, not queued.
+        let big = "A".repeat((OSC52_MAX_BYTES + 3) / 3 * 4);
+        term.feed(format!("\x1b]52;c;{big}\x07").as_bytes());
+        assert!(term.take_clipboard().is_empty());
+    }
+
+    #[test]
+    fn osc_color_and_pixel_size_queries_are_answered() {
+        let mut term = TermState::new(80, 24);
+        term.feed(b"\x1b]10;?\x07");
+        let replies = term.take_replies();
+        assert_eq!(replies.len(), 1);
+        let reply = String::from_utf8_lossy(&replies[0]).into_owned();
+        assert!(reply.starts_with("\x1b]10;rgb:"), "reply: {reply:?}");
+        term.feed(b"\x1b]4;1;?\x07\x1b]11;?\x07");
+        let replies = term.take_replies();
+        assert_eq!(replies.len(), 2, "replies: {replies:?}");
+        assert!(String::from_utf8_lossy(&replies[0]).starts_with("\x1b]4;1;rgb:"));
+        assert!(String::from_utf8_lossy(&replies[1]).starts_with("\x1b]11;rgb:"));
+        // CSI 18 t: text area size in cells; CSI 14 t: size in pixels.
+        // (CSI 16 t cell-size is not dispatched by vte/alacritty.)
+        term.feed(b"\x1b[18t\x1b[14t");
+        let replies = term.take_replies();
+        assert_eq!(replies.len(), 2, "replies: {replies:?}");
+        assert_eq!(replies[0], b"\x1b[8;24;80t".to_vec());
+        let (cw, ch) = cell_size(FONT_SIZE);
+        assert_eq!(
+            replies[1],
+            format!(
+                "\x1b[4;{};{}t",
+                24 * ch.round() as u16,
+                80 * cw.round() as u16
+            )
+            .into_bytes()
+        );
+    }
+
+    #[test]
+    fn kitty_keyboard_push_sets_disambiguate_mode() {
+        use alacritty_terminal::term::TermMode;
+        let mut term = TermState::new(20, 5);
+        assert!(!term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        // Kitty progressive enhancement: push flags (1 = disambiguate).
+        term.feed(b"\x1b[>1u");
+        assert!(term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+        // Pop restores legacy encoding.
+        term.feed(b"\x1b[<u");
+        assert!(!term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
+    }
+
+    #[test]
+    fn dim_italic_hidden_strikeout_flags_render() {
+        let mut term = TermState::new(20, 5);
+        // dim + italic + hidden + strikeout on X, plain Y after reset.
+        term.feed(b"\x1b[2;3;8;9mX\x1b[0mY");
+        let cells = term.visible_cells();
+        assert_eq!(cells[0].ch, ' ', "hidden text must not show");
+        assert!(cells[0].italic);
+        assert!(cells[0].strikeout);
+        assert_eq!(cells[1].ch, 'Y');
+        assert!(!cells[1].italic && !cells[1].strikeout);
+    }
+
+    #[test]
     fn plain_text_produces_no_replies() {
         let mut term = TermState::new(20, 5);
         term.feed(b"hello\r\nworld");
         assert!(term.take_replies().is_empty());
+    }
+
+    #[test]
+    fn scrollback_resize_applies_live() {
+        let mut term = TermState::new(10, 2);
+        assert_eq!(term.scrollback(), 10000);
+        term.set_scrollback(3);
+        assert_eq!(term.scrollback(), 3);
+        for i in 0..10 {
+            term.feed(format!("l{i}\r\n").as_bytes());
+        }
+        assert!(term.history_size() <= 3, "history {}", term.history_size());
+        // Shrink further drops oldest immediately; grow raises cap.
+        term.set_scrollback(1);
+        assert!(term.history_size() <= 1);
+        term.set_scrollback(100);
+        for i in 0..10 {
+            term.feed(format!("m{i}\r\n").as_bytes());
+        }
+        assert!(term.history_size() > 3);
+        // Clamp absurd values.
+        term.set_scrollback(usize::MAX);
+        assert_eq!(term.scrollback(), 1_000_000);
+    }
+
+    #[test]
+    fn line_height_math_preserves_default() {
+        // Default rendering unchanged: 1.3 ratio, not 1.4.
+        assert_eq!(DEFAULT_LINE_HEIGHT, 1.3);
+        assert_eq!(cell_size(13.0), cell_size_with(13.0, DEFAULT_LINE_HEIGHT));
+        assert_eq!(cell_size_with(10.0, 2.0), (6.0, 20.0));
+        assert_eq!(cell_size_with(10.0, f32::NAN).1, 13.0);
+        assert_eq!(cols_rows_for_with(Size::new(60.0, 200.0), 10.0, 2.0), (10, 10));
+        let mut term = TermState::new(20, 5);
+        assert_eq!(term.line_height(), DEFAULT_LINE_HEIGHT);
+        term.set_line_height(1.6);
+        assert_eq!(term.line_height(), 1.6);
+        term.set_line_height(-1.0);
+        assert_eq!(term.line_height(), DEFAULT_LINE_HEIGHT);
+    }
+
+    #[test]
+    fn gutter_labels_numbers_and_timestamps() {
+        let mut term = TermState::new(10, 3);
+        term.feed(b"a\r\nb\r\nc\r\nd\r\n");
+        // Options off: all None, one per row.
+        assert_eq!(term.gutter_labels(), vec![None, None, None]);
+        term.set_display_opts(TermDisplayOpts {
+            line_numbers: true,
+            timestamps: true,
+            ..TermDisplayOpts::default()
+        });
+        term.feed(b"e\r\n");
+        let labels = term.gutter_labels();
+        assert_eq!(labels.len(), 3);
+        // Absolute numbers increase downwards; stamped rows carry HH:MM:SS.
+        let nums: Vec<i64> = labels
+            .iter()
+            .map(|l| l.as_ref().unwrap().split(' ').next().unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(nums, vec![nums[0], nums[0] + 1, nums[0] + 2]);
+        assert!(labels.iter().any(|l| l.as_ref().unwrap().len() > 9), "{labels:?}");
+        // Scrolled back: numbers shift down by the offset.
+        term.scroll_lines(1);
+        let back = term.gutter_labels();
+        let back0: i64 = back[0].as_ref().unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert_eq!(back0, nums[0] - 1);
+    }
+
+    #[test]
+    fn same_text_highlight_marks_other_occurrences() {
+        let mut term = TermState::new(30, 3);
+        term.feed(b"foo bar foo\r\nbaz foo qux");
+        term.selection_start(0, 0, 1); // word "foo"
+        assert_eq!(term.selection_text().as_deref(), Some("foo"));
+        let cells = term.visible_cells();
+        let at = |r: usize, c: usize| cells[r * 30 + c];
+        assert!(!at(0, 0).same_text, "selected cells unmarked");
+        assert!(at(0, 8).same_text && at(0, 10).same_text);
+        assert!(at(1, 4).same_text && at(1, 6).same_text);
+        assert!(!at(0, 4).same_text);
+        // Option off: no marks.
+        term.set_display_opts(TermDisplayOpts {
+            same_text_highlight: false,
+            ..TermDisplayOpts::default()
+        });
+        assert!(term.visible_cells().iter().all(|c| !c.same_text));
+        // Multi-line selection never highlights.
+        term.set_display_opts(TermDisplayOpts::default());
+        term.selection_start(0, 0, 0);
+        term.selection_update(5, 1);
+        assert!(term.visible_cells().iter().all(|c| !c.same_text));
+    }
+
+    #[test]
+    fn cursor_blink_gates_cursor() {
+        let mut term = TermState::new(20, 5);
+        term.feed(b"x");
+        assert!(term.cursor_visible_now());
+        assert!(term.cursor().is_some());
+        term.set_cursor_blink(true);
+        assert!(term.display_opts().cursor_blink);
+        // Fresh epoch: solid phase first.
+        assert!(term.cursor_visible_now());
+        assert!(term.cursor().is_some());
+        assert!(!term.blink_phase_changed());
+        // Simulate elapsed phase by rewinding the epoch.
+        term.blink_epoch = Instant::now() - std::time::Duration::from_millis(CURSOR_BLINK_MS + 10);
+        assert!(!term.cursor_visible_now());
+        assert!(term.cursor().is_none());
+        assert!(term.blink_phase_changed());
+        assert!(!term.blink_phase_changed(), "flip consumed once");
+        term.set_cursor_blink(false);
+        assert!(term.cursor_visible_now());
+        assert!(term.cursor().is_some());
+    }
+
+    #[test]
+    fn display_opts_defaults() {
+        let d = TermDisplayOpts::default();
+        assert!(!d.line_numbers && !d.timestamps && d.same_text_highlight && !d.cursor_blink);
     }
 }
