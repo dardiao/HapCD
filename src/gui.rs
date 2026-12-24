@@ -49,6 +49,13 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// 主题色 8 个（照 Gopeed，egui 版 THEME_COLORS 原样搬）：名字 + 亮色版 + 暗色版。
+/// 0.10.5 控件统一规格（用户标注：输入框/下拉框大小与框内字体和外面不一致）。
+/// 根源是 text_input/pick_list/无字号按钮都吃 iced 默认字号 16，而正文多为
+/// 12–13；run_gui 把应用默认字号定为 13，所有未显式设字号的控件与正文
+/// 同档，输入类控件内边距再统一为 INPUT_PADDING，高度随之齐平。
+const INPUT_TEXT_SIZE: f32 = 13.0;
+const INPUT_PADDING: [u16; 2] = [6, 8];
+
 const THEME_COLORS: [(&str, (u8, u8, u8), (u8, u8, u8)); 9] = [
     // 0.9.0：默认强调色换成设计稿的青蓝（原绿退居普通选项语义不变，
     // 已保存的 theme_color=0 直接落到新默认色）。
@@ -622,6 +629,12 @@ fn tg_truncate_title(text: &str, max_width_px: f32) -> (String, bool) {
 pub fn run_gui() -> anyhow::Result<()> {
     iced::application(App::new, App::update, App::view)
         .title("HapCD")
+        // 0.10.5：默认字号 16 → 13，未显式设字号的输入框/下拉/按钮/勾选
+        // 标签与正文（12–13）同档，不再框大字大（见 INPUT_TEXT_SIZE）。
+        .settings(iced::Settings {
+            default_text_size: INPUT_TEXT_SIZE.into(),
+            ..iced::Settings::default()
+        })
         .window(window_settings())
         .subscription(App::subscription)
         .theme(App::theme)
@@ -1318,6 +1331,11 @@ struct App {
     // ---- 0.10.3 文件传输面板（终端页下半部，拖动调高、持久化） ----
     sftp_panel_h: f32,       // 面板高（140–640，渲染时再按窗口高钳制）
     sftp_panel_dragging: bool, // 正在拖面板上边缘分隔条
+    // 0.10.5 跟随系统：系统明暗缓存（启动读一次，Tick 每秒复查）。
+    // 此前 is_dark() 每次调用都 spawn `defaults` 子进程（每帧多次），
+    // Windows 更是写死深色、根本不读系统——用户标注「跟随系统好像不能」。
+    system_dark: bool,
+    last_system_check: Instant,
 }
 
 /// 0.9.0 下载侧栏状态筛选。
@@ -1498,8 +1516,11 @@ fn ghost_style(theme: &Theme, status: button::Status) -> button::Style {
         background: Some(iced::Background::Color(bg)),
         text_color: p.text,
         border: iced::Border {
+            // 0.10.5：次级按钮加一圈描边（用户标注「发送验证码没形成按键
+            // 样子」：弱底色在浅色卡片上几乎看不见，必须有边框才像按钮）。
+            color: ext.background.strong.color,
+            width: 1.0,
             radius: 6.0.into(),
-            ..Default::default()
         },
         ..Default::default()
     }
@@ -1845,6 +1866,8 @@ impl App {
             titlebar_tuned: false,
             sftp_panel_h: clamp_sftp_panel_height(auth.sftp_panel_height),
             sftp_panel_dragging: false,
+            system_dark: system_is_dark(),
+            last_system_check: Instant::now(),
         };
         app
     }
@@ -1957,8 +1980,23 @@ impl App {
         match self.store.auth.theme.as_str() {
             "light" => false,
             "dark" => true,
-            _ => system_is_dark(),
+            _ => self.system_dark,
         }
+    }
+
+    /// 跟随系统时复查系统明暗（Tick 调用，每秒至多 spawn 一次子进程；
+    /// 变了才更新缓存，theme()/view 下一帧自然换色，终端配色由
+    /// apply_term_appearance 跟上）。切到跟随系统时立即复查一次，
+    /// 不等下一秒。
+    fn refresh_system_dark(&mut self, force: bool) {
+        if self.store.auth.theme == "light" || self.store.auth.theme == "dark" {
+            return;
+        }
+        if !force && self.last_system_check.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_system_check = Instant::now();
+        self.system_dark = system_is_dark();
     }
 
     fn theme(&self) -> Theme {
@@ -2116,8 +2154,9 @@ impl App {
                     self.sftp_poll();
                 }
                 self.term_poll_prompts();
-                // 跟随系统外观时，系统明暗变了终端配色要跟上（无变化
-                // 时是空操作，不重画）。
+                // 跟随系统外观时每秒复查系统明暗（0.10.5），变了
+                // theme()/view 换色、终端配色跟上（无变化时空操作）。
+                self.refresh_system_dark(false);
                 self.apply_term_appearance();
                 // 0.9.0：速度历史采样（任务行与状态栏火花线；300ms 一点，留 24 点）。
                 {
@@ -2573,6 +2612,7 @@ impl App {
             Message::SetThemeMode(v) => {
                 self.settings_draft.theme = v;
                 self.apply_settings();
+                self.refresh_system_dark(true);
                 Task::none()
             }
             Message::SetUiFontSize(v) => {
@@ -2786,6 +2826,7 @@ impl App {
                     _ => "light".to_string(),
                 };
                 self.apply_settings();
+                self.refresh_system_dark(true);
                 Task::none()
             }
             Message::StartServe => {
@@ -2941,14 +2982,23 @@ impl App {
                 let save_dir = self.tg.save_dir.clone();
                 let remember = self.tg.remember_session;
                 let proxy_url = self.tg.proxy_url.trim().to_string();
-                self.tg.status_line = "代理已保存，正在用新代理重新连接…".to_string();
+                // 0.10.5：未登录时只落盘、登录时生效，不发 list_dialogs
+                // （没登录刷新群列表只会报错）；已登录才重连验证。
+                let logged_in = self.tg.authorized == Some(true);
+                self.tg.status_line = if logged_in {
+                    "代理已保存，正在用新代理重新连接…".to_string()
+                } else {
+                    "代理已保存，登录时生效。".to_string()
+                };
                 self.tg_send(serde_json::json!({
                     "cmd": "save_config",
                     "api_id": api_id, "api_hash": api_hash, "phone": phone,
                     "save_dir": save_dir, "remember_session": remember,
                     "proxy_url": proxy_url,
                 }));
-                self.tg_send(serde_json::json!({"cmd": "list_dialogs"}));
+                if logged_in {
+                    self.tg_send(serde_json::json!({"cmd": "list_dialogs"}));
+                }
                 Task::none()
             }
             Message::TgSendCode => {
@@ -4060,7 +4110,7 @@ impl App {
                     text_input("搜索任务…", &self.search)
                         .on_input(Message::Search)
                         .width(Length::Fixed(240.0))
-                        .padding(6),
+                        .padding(INPUT_PADDING),
                     button(text("全部暂停").size(12)).style(ghost_style).on_press(Message::PauseAll),
                     button(text("全部继续").size(12)).style(ghost_style).on_press(Message::ResumeAll),
                     button(text(if self.batch_mode { "完成选择" } else { "批量选择" }).size(12))
@@ -4327,7 +4377,7 @@ impl App {
                 .id(iced::widget::Id::new("palette-input"))
                 .on_input(Message::PaletteInput)
                 .on_submit(Message::PaletteSubmit)
-                .padding(10),
+                .padding(INPUT_PADDING),
         ]
         .spacing(6);
         if items.is_empty() {
@@ -5909,9 +5959,9 @@ impl App {
                     text("TG 代理").size(11.5),
                     text_input("socks5://127.0.0.1:20170", &self.tg.proxy_url)
                         .on_input(Message::TgProxy)
-                        .padding(5)
+                        .padding(INPUT_PADDING)
                         .width(Fill),
-                    button(text("应用代理").size(11.5).wrapping(iced::widget::text::Wrapping::None)).on_press(Message::TgApplyProxy),
+                    button(text("应用代理").size(12).wrapping(iced::widget::text::Wrapping::None)).padding([6, 12]).style(ghost_style).on_press(Message::TgApplyProxy),
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center),
@@ -5942,7 +5992,7 @@ impl App {
                 "在 my.telegram.org 申请",
                 text_input("12345678", &self.tg.api_id)
                     .on_input(Message::TgApiId)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Length::Fixed(110.0))
                     .into(),
             ),
@@ -5951,7 +6001,7 @@ impl App {
                 "与 api_id 同页获取",
                 text_input("32 位哈希", &self.tg.api_hash)
                     .on_input(Message::TgApiHash)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Length::Fixed(200.0))
                     .into(),
             ),
@@ -5960,13 +6010,14 @@ impl App {
                 "带国家码，如 +86…",
                 text_input("+86 138…", &self.tg.phone)
                     .on_input(Message::TgPhone)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Length::Fixed(150.0))
                     .into(),
             ),
             column![
                 text("").size(10.5),
                 button(text("发送验证码").size(12))
+                    .padding([6, 14])
                     .style(ghost_style)
                     .on_press_maybe((!busy).then_some(Message::TgSendCode)),
                 text("").size(10),
@@ -5980,13 +6031,14 @@ impl App {
                 "保存目录",
                 "视频下载落点",
                 text_input("", &self.tg.save_dir)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Length::Fixed(180.0))
                     .into(),
             ),
             column![
                 text("").size(10.5),
-                button(text("选择…").size(11.5))
+                button(text("选择…").size(12))
+                    .padding([6, 14])
                     .style(ghost_style)
                     .on_press(Message::TgPickSaveDir),
                 text("").size(10),
@@ -5997,7 +6049,7 @@ impl App {
                 "Telegram 官方账号发来",
                 text_input("5 位数字", &self.tg.code)
                     .on_input(Message::TgCode)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Length::Fixed(110.0))
                     .into(),
             ),
@@ -6011,7 +6063,7 @@ impl App {
                 text_input("", &self.tg.password)
                     .on_input(Message::TgPassword)
                     .secure(true)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Length::Fixed(150.0))
                     .into(),
             ),
@@ -6026,6 +6078,7 @@ impl App {
             column![
                 text("").size(10.5),
                 button(text("登录").size(12))
+                    .padding([6, 14])
                     .on_press_maybe(
                         (!busy && !self.tg.code.trim().is_empty())
                             .then_some(Message::TgSignIn),
@@ -6039,15 +6092,28 @@ impl App {
         .align_y(iced::alignment::Vertical::Top);
         // 第三行：TG 代理（0.9.2）。grammers 直连不走系统代理，直连被重置时
         // 在这里填 HapFQ 的 SOCKS 地址；留空直连。
-        let row3 = row![field(
-            "TG 代理（SOCKS5）",
-            "留空直连；连不上时填 HapFQ 的 SOCKS 地址",
-            text_input("socks5://127.0.0.1:20170", &self.tg.proxy_url)
-                .on_input(Message::TgProxy)
-                .padding(6)
-                .width(Length::Fixed(230.0))
-                .into(),
-        )]
+        // 0.10.5：未登录也要有「应用代理」（用户标注按键没了——此前只有
+        // 已登录账号条里有，未登录登录带只有输入框、改了无处应用）。
+        let row3 = row![
+            field(
+                "TG 代理（SOCKS5）",
+                "留空直连；连不上时填 HapFQ 的 SOCKS 地址",
+                text_input("socks5://127.0.0.1:20170", &self.tg.proxy_url)
+                    .on_input(Message::TgProxy)
+                    .padding(INPUT_PADDING)
+                    .width(Length::Fixed(230.0))
+                    .into(),
+            ),
+            column![
+                text("").size(10.5),
+                button(text("应用代理").size(12))
+                    .padding([6, 12])
+                    .style(ghost_style)
+                    .on_press(Message::TgApplyProxy),
+                text("").size(10),
+            ]
+            .spacing(2),
+        ]
         .spacing(8)
         .align_y(iced::alignment::Vertical::Top);
         let mut col = column![
@@ -6058,6 +6124,9 @@ impl App {
                 .size(11),
         ]
         .spacing(8);
+        if self.tg.status_line.starts_with("代理已保存") {
+            col = col.push(text(self.tg.status_line.clone()).size(11));
+        }
         if busy {
             col = col.push(text("正在联系 Telegram…").size(12));
         }
@@ -6249,7 +6318,7 @@ impl App {
             })
             .width(Length::Fixed(240.0))
             .menu_height(Length::Fixed(320.0))
-            .padding([5, 8]);
+            .padding(INPUT_PADDING);
         container(
             column![
                 row![
@@ -6264,7 +6333,7 @@ impl App {
                     text_input("搜消息 id 或标题", &self.tg.video_search)
                         .on_input(Message::TgVideoSearch)
                         .width(Length::Fixed(130.0))
-                        .padding(6),
+                        .padding(INPUT_PADDING),
                 ]
                 .spacing(6)
                 .align_y(iced::alignment::Vertical::Center),
@@ -6857,7 +6926,7 @@ impl App {
                     icon(Icon::Search, 16.0),
                     text_input("搜索名字 / 主机 / 用户名…", &self.term.host_search)
                         .on_input(Message::TermHostSearch)
-                        .padding(6)
+                        .padding(INPUT_PADDING)
                         .width(Fill),
                 ]
                 .spacing(6)
@@ -6915,7 +6984,7 @@ impl App {
                 text("名称：").size(14).width(Length::Fixed(80.0)),
                 text_input("可空，空了就用 user@host", &f.name)
                     .on_input(Message::TermSshName)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Fill),
             ]
             .spacing(8)
@@ -6924,7 +6993,7 @@ impl App {
                 text("主机：").size(14).width(Length::Fixed(80.0)),
                 text_input("example.com 或 IP", &f.host)
                     .on_input(Message::TermSshHost)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Fill),
             ]
             .spacing(8)
@@ -6933,7 +7002,7 @@ impl App {
                 text("端口：").size(14).width(Length::Fixed(80.0)),
                 text_input("22", &f.port)
                     .on_input(Message::TermSshPort)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Length::Fixed(80.0)),
             ]
             .spacing(8)
@@ -6942,7 +7011,7 @@ impl App {
                 text("用户名：").size(14).width(Length::Fixed(80.0)),
                 text_input("root", &f.user)
                     .on_input(Message::TermSshUser)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
                     .width(Fill),
             ]
             .spacing(8)
@@ -6954,7 +7023,8 @@ impl App {
                     Some(f.auth_kind),
                     Message::TermSshAuthKind,
                 )
-                .width(Length::Fixed(140.0)),
+                .width(Length::Fixed(140.0))
+                .padding(INPUT_PADDING),
             ]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Center),
@@ -6968,7 +7038,7 @@ impl App {
                         text_input("", &f.password)
                             .on_input(Message::TermSshPassword)
                             .secure(true)
-                            .padding(6)
+                            .padding(INPUT_PADDING)
                             .width(Fill),
                     ]
                     .spacing(8)
@@ -6981,7 +7051,7 @@ impl App {
                         text("密钥文件：").size(14).width(Length::Fixed(80.0)),
                         text_input("~/.ssh/id_ed25519", &f.key_path)
                             .on_input(Message::TermSshKeyPath)
-                            .padding(6)
+                            .padding(INPUT_PADDING)
                             .width(Fill),
                         button(text("浏览…")).on_press(Message::TermSshPickKey),
                     ]
@@ -6994,7 +7064,7 @@ impl App {
                         text_input("没有口令就留空", &f.password)
                             .on_input(Message::TermSshPassword)
                             .secure(true)
-                            .padding(6)
+                            .padding(INPUT_PADDING)
                             .width(Fill),
                     ]
                     .spacing(8)
@@ -7487,7 +7557,7 @@ impl App {
                     .on_input(Message::TermPromptPassword)
                     .on_submit(Message::TermPromptSubmit)
                     .secure(true)
-                    .padding(6),
+                    .padding(INPUT_PADDING),
                 row![
                     space::horizontal(),
                     button(text("取消")).on_press(Message::TermPromptCancel),
@@ -7506,7 +7576,7 @@ impl App {
                     .on_input(Message::TermPromptPassword)
                     .on_submit(Message::TermPromptSubmit)
                     .secure(true)
-                    .padding(6),
+                    .padding(INPUT_PADDING),
                 row![
                     space::horizontal(),
                     button(text("取消")).on_press(Message::TermPromptCancel),
@@ -7578,7 +7648,8 @@ impl App {
                         row![
                             text("浏览器：").size(14),
                             pick_list(browsers, Some(selected_browser), ext_browser_opt)
-                                .width(Length::Fixed(140.0)),
+                                .width(Length::Fixed(140.0))
+                                .padding(INPUT_PADDING),
                             button(text("安装扩展"))
                             .on_press(Message::InstallExtension)
                             .style(button::primary),
@@ -7613,7 +7684,7 @@ impl App {
                         .on_action(Message::CreateUrlsAction)
                         .placeholder("https://… 或粘贴视频链接")
                         .height(Length::Fixed(80.0))
-                        .padding(6),
+                        .padding(INPUT_PADDING),
                 ]
                 .spacing(4),
                 column![
@@ -7622,7 +7693,7 @@ impl App {
                         text_input("默认下载目录", &self.create_form.dir)
                             .on_input(Message::CreateDir)
                             .on_submit(Message::SubmitCreate)
-                            .padding(6)
+                            .padding(INPUT_PADDING)
                             .width(Fill),
                         button(text("浏览…"))
                         .on_press(Message::PickFolder(PickTarget::CreateDir)),
@@ -7635,7 +7706,7 @@ impl App {
                     text_input("不填就用链接里的文件名", &self.create_form.rename)
                         .on_input(Message::CreateRename)
                         .on_submit(Message::SubmitCreate)
-                        .padding(6),
+                        .padding(INPUT_PADDING),
                 ]
                 .spacing(4),
                 row![
@@ -7643,7 +7714,7 @@ impl App {
                         text("线程数").size(12),
                         text_input("", &self.create_form.threads)
                             .on_input(Message::CreateThreads)
-                            .padding(6)
+                            .padding(INPUT_PADDING)
                             .width(Length::Fixed(80.0)),
                     ]
                     .spacing(4),
@@ -7651,7 +7722,7 @@ impl App {
                         text("限速（可选，如 1M）").size(12),
                         text_input("", &self.create_form.limit)
                             .on_input(Message::CreateLimit)
-                            .padding(6)
+                            .padding(INPUT_PADDING)
                             .width(Length::Fixed(120.0)),
                     ]
                     .spacing(4),
@@ -8107,7 +8178,8 @@ impl App {
             row![
                 text_input("图片文件路径（空 = 无背景图）", path)
                     .on_input(on_input)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                     .width(Fill),
                 button(text("浏览…").size(self.set_fs(12.5)))
                     .on_press(Message::PickFolder(pick)),
@@ -8144,7 +8216,8 @@ impl App {
                 row![
                     text_input("默认下载目录", &self.settings_draft.out_dir)
                         .on_input(Message::SetOutDir)
-                        .padding(6)
+                        .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                         .width(Fill),
                     button(text("浏览…").size(self.set_fs(12.5)))
                         .on_press(Message::PickFolder(PickTarget::SettingsOutDir)),
@@ -8161,7 +8234,8 @@ impl App {
                     text("全局限速").size(self.set_fs(12.0)),
                     text_input("如 1M", &self.settings_draft.global_limit)
                         .on_input(Message::SetGlobalLimit)
-                        .padding(6)
+                        .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                         .width(Length::Fixed(100.0)),
                 ]
                 .spacing(8)
@@ -8177,7 +8251,8 @@ impl App {
                             text("同时下载数").size(self.set_fs(12.0)),
                             text_input("", &self.max_concurrent_text)
                                 .on_input(Message::SetMaxConcurrent)
-                                .padding(6)
+                                .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                                 .width(Length::Fixed(80.0)),
                         ]
                         .spacing(4),
@@ -8185,7 +8260,8 @@ impl App {
                             text("默认线程数").size(self.set_fs(12.0)),
                             text_input("", &self.threads_text)
                                 .on_input(Message::SetThreads)
-                                .padding(6)
+                                .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                                 .width(Length::Fixed(80.0)),
                         ]
                         .spacing(4),
@@ -8322,7 +8398,8 @@ impl App {
                         text("每个任务的最大重试次数").size(self.set_fs(12.0)),
                         text_input("", &self.max_retries_text)
                             .on_input(Message::SetMaxRetries)
-                            .padding(6)
+                            .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                             .width(Length::Fixed(80.0)),
                     ]
                     .spacing(4),
@@ -8335,7 +8412,8 @@ impl App {
                 Some("HTTP 下载时发给服务器的浏览器标识。"),
                 text_input("", &self.settings_draft.user_agent)
                     .on_input(Message::SetUserAgent)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                     .into(),
             ),
         ]
@@ -8402,7 +8480,8 @@ impl App {
                 Some("留空 = 系统等宽字体；填已安装的字体名（如 Menlo、Consolas、JetBrains Mono），改完所有终端会话立刻生效。字体不存在时系统会回退到默认字体。"),
                 text_input("系统等宽字体", &draft.term_font_family)
                     .on_input(Message::SetTermFontFamily)
-                    .padding(6)
+                    .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                     .into(),
             ),
             self.settings_card(
@@ -8635,7 +8714,8 @@ impl App {
                         .on_toggle(move |v| Message::KeywordEnabled(i, v)),
                     text_input("关键字，如 ERROR", &rule.keyword)
                         .on_input(move |v| Message::KeywordText(i, v))
-                        .padding(6)
+                        .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
                         .width(Length::Fixed(180.0)),
                     dots,
                     button(text("删除").size(self.set_fs(12.5)))
@@ -8811,7 +8891,10 @@ fn truncate_name(name: &str) -> String {
     }
 }
 
-/// 系统是不是暗色（macOS 读 AppleInterfaceStyle；其它系统默认暗色）
+/// 系统是不是暗色（0.10.5：macOS 读 AppleInterfaceStyle，Windows 读
+/// 注册表 AppsUseLightTheme——此前 Windows 写死 true，跟随系统在
+/// Windows 上永远深色；其它系统默认暗色）。只在启动与 Tick 每秒
+/// 复查时调用，不再每帧 spawn。
 fn system_is_dark() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -8821,7 +8904,22 @@ fn system_is_dark() -> bool {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "Dark")
             .unwrap_or(true)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        // HKCU\...\Themes\Personalize\AppsUseLightTheme：0 = 深色，
+        // 1 = 浅色。reg query 输出含 "0x0"/"0x1"；读不到按深色。
+        std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "/v",
+                "AppsUseLightTheme",
+            ])
+            .output()
+            .map(|o| !String::from_utf8_lossy(&o.stdout).contains("0x1"))
+            .unwrap_or(true)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         true
     }

@@ -31,8 +31,8 @@
 //!   `Extension`（拼图：顶部凸块 + 右侧凹口）、`Terminal`（`>_` 提示符）、
 //!   `Plus`（两根相交直线，画法对照 `draw_glyph` 的 `"plus"`）、
 //!   `SidebarCollapse`（ShellS 顶栏式的两个长方形）、`NewHost`（带 `+` 的
-//!   显示器：屏幕 + 底座 + 屏内加号）、`Settings`（齿轮：中心小圆 + 外圈
-//!   圆环 + 8 个径向短齿；HapDNS 的 icons.tsx 里没有齿轮）。
+//!   显示器：屏幕 + 底座 + 屏内加号）、`Settings`（齿轮：8 齿梯形齿形轮廓 + 中心轴孔 + 盘心点；
+//!   HapDNS 的 icons.tsx 里没有齿轮，0.10.5 重画去太阳感）。
 //!
 //! # 给 UI 子任务的用法
 //! ```ignore
@@ -97,7 +97,7 @@ pub enum Icon {
     Moon,
     /// 跟随系统：描边圆 + 右半边实心圆（移植 HapDNS SystemIcon）。
     System,
-    /// 设置：齿轮，中心小圆 + 外圈 8 个径向短齿（新画）。
+    /// 设置：齿轮，8 齿齿形轮廓 + 中心轴孔 + 盘心点（0.10.5 重画）。
     Settings,
     /// 活动：脉搏折线（0.9.0 新 UI 活动轨用）。
     Activity,
@@ -407,27 +407,25 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
             },
         ],
         Icon::Settings => vec![
-            // 新画：齿轮。中心小圆 r3（轴孔）+ 外圈圆环 r5.5（轮体）+
-            // 8 个径向短齿（齿从 r5.5 到 r8.5，均布在 r7 的圆上，0° 起每 45° 一根）。
-            // 只画中心圆 + 短齿会和 Sun 长得一样（0.6.2 Xvfb 截图抓到）：
-            // 齿轮必须有轮体圆环，齿从环上伸出来才一眼认得出是齿轮；
-            // Sun 是中心实心圆盘 + 短射线、没有圆环，两者不混淆。
-            Segment::Circle {
-                center: p(12.0, 12.0),
-                radius: 3.0,
+            // 0.10.5 重画真齿轮（用户标注旧图「像太阳」：中心圆 + 圆环 +
+            // 径向短齿在 18px 下与 Sun 的射线分不清）。改齿形轮廓：8 齿
+            // 梯形齿（齿顶 r8.9、齿根 r6.9，闭合折线一笔画）+ 中心轴孔
+            // 圆 r3 + 盘心点（光盘细线系母题），与 Sun 彻底分开。
+            Segment::Polyline {
+                points: vec![
+                    p(18.70, 10.33), p(20.81, 10.76), p(20.81, 13.24), p(18.70, 13.67),
+                    p(17.91, 15.55), p(19.11, 17.36), p(17.36, 19.11), p(15.55, 17.91),
+                    p(13.67, 18.70), p(13.24, 20.81), p(10.76, 20.81), p(10.33, 18.70),
+                    p(8.45, 17.91), p(6.64, 19.11), p(4.89, 17.36), p(6.09, 15.55),
+                    p(5.30, 13.67), p(3.19, 13.24), p(3.19, 10.76), p(5.30, 10.33),
+                    p(6.09, 8.45), p(4.89, 6.64), p(6.64, 4.89), p(8.45, 6.09),
+                    p(10.33, 5.30), p(10.76, 3.19), p(13.24, 3.19), p(13.67, 5.30),
+                    p(15.55, 6.09), p(17.36, 4.89), p(19.11, 6.64), p(17.91, 8.45),
+                ],
+                closed: true,
             },
-            Segment::Circle {
-                center: p(12.0, 12.0),
-                radius: 5.5,
-            },
-            Segment::Line(p(17.5, 12.0), p(20.5, 12.0)),
-            Segment::Line(p(15.89, 15.89), p(18.01, 18.01)),
-            Segment::Line(p(12.0, 17.5), p(12.0, 20.5)),
-            Segment::Line(p(8.11, 15.89), p(5.99, 18.01)),
-            Segment::Line(p(6.5, 12.0), p(3.5, 12.0)),
-            Segment::Line(p(8.11, 8.11), p(5.99, 5.99)),
-            Segment::Line(p(12.0, 6.5), p(12.0, 3.5)),
-            Segment::Line(p(15.89, 8.11), p(18.01, 5.99)),
+            Segment::Circle { center: p(12.0, 12.0), radius: 3.0 },
+            Segment::Dot { center: p(12.0, 12.0), radius: 0.9 },
         ],
         Icon::Pause => vec![Segment::Line(p(9.5,5.0),p(9.5,19.0)),Segment::Line(p(14.5,5.0),p(14.5,19.0))],
         Icon::Play => vec![Segment::Polyline{points:vec![p(7.5,5.5),p(18.0,12.0),p(7.5,18.5)],closed:true}],
@@ -715,30 +713,42 @@ impl<Message> canvas::Program<Message> for IconProgram {
 // alpha 起点 x=314），即边长的 315/1600，40px 下约 7.9px。
 // ===========================================================================
 
+/// 0.10.5：以下 disc_logo 一组自 0.10.4 去顶栏品牌组后暂无使用点，
+/// 几何与单测保留备复用，dead_code 逐项 allow 保零 warning。
 /// 光盘标志底色（源图实测 (12,25,58)，深海军蓝）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_BG: Color = Color::from_rgb8(0x14, 0x2A, 0x5C);
 /// 光盘标志底方块圆角（边长的 315/1600：源图 alpha 实测半径约 315px，
 /// 与 .icns 遮罩一致；40px 下约 7.9px）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_BG_RADIUS_FRAC: f32 = 315.0 / 1600.0;
 /// 光盘圆环渐变左端色（源图实测 (46,146,255)，蓝）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_RING_BLUE: Color = Color::from_rgb8(0x40, 0xA5, 0xFF);
 /// 光盘圆环渐变右端色（源图实测 (38,190,251)，青）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_RING_CYAN: Color = Color::from_rgb8(0x22, 0xE0, 0xEE);
 /// 下载箭头绿（源图实测 (34,197,94)）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_GREEN: Color = Color::from_rgb8(0x2E, 0xD5, 0x73);
 /// 盘心孔小环色（源图实测浅蓝白，取 (168,216,240)）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_HOLE: Color = Color::from_rgb8(0xC3, 0xEE, 0xFF);
 /// 盘心孔小环线宽（24 网格单位；源图约 22px / 1600px ≈ 0.33 格，
 /// 40px 下约 0.55px——太细会发灰，取 0.5 格（40px 下 0.83px）保可见）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_HOLE_WIDTH: f32 = 0.62;
 /// 终端 `>_` 白色（纯白 #FFFFFF）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_TERM_WHITE: Color = Color::WHITE;
 /// 终端 `>` 线宽（24 网格单位；源图约 55px / 1600px ≈ 0.83 格，
 /// 40px 下约 1.4px，好认）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_TERM_WIDTH: f32 = 1.0;
 
 /// 光盘圆环（24 网格坐标，源图 1600px 实测换算）。
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub struct DiscRing {
     /// 圆心（源图 (800,752)）。
     pub center: Point,
@@ -749,6 +759,7 @@ pub struct DiscRing {
 }
 
 /// 光盘圆环（24 网格坐标，源图 1600px 实测换算）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub fn disc_logo_ring() -> DiscRing {
     DiscRing {
         center: Point::new(12.0, 11.28),
@@ -760,6 +771,7 @@ pub fn disc_logo_ring() -> DiscRing {
 /// 盘心孔小环（24 网格坐标）：圆心与半径。
 /// 源图外接框 x 685~915、y 691~865（上半被箭头盖住，圆心 y 取
 /// 可见段中心约 778px）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub fn disc_logo_hole() -> (Point, f32) {
     (Point::new(12.0, 11.67), 1.72)
 }
@@ -770,6 +782,7 @@ pub fn disc_logo_hole() -> (Point, f32) {
 /// 顶 y 3.5（源图 234px，贴圆环上沿）；头最宽 x 9.56~14.44
 /// （源图 637~962px），头顶 y 9.6；下尖 (12.0, 12.17)
 /// （源图 (800,811)），落进盘心孔里。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub fn disc_logo_arrow() -> Segment {
     let p = Point::new;
     Segment::Polyline {
@@ -788,6 +801,7 @@ pub fn disc_logo_arrow() -> Segment {
 
 /// 终端 `>_`（24 网格坐标，源图 1600px 实测换算，左下角）。
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub struct DiscTerminal {
     /// `>` 上臂端。
     pub chevron_start: Point,
@@ -802,6 +816,7 @@ pub struct DiscTerminal {
 }
 
 /// 终端 `>_`（24 网格坐标，源图 1600px 实测换算，左下角）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub fn disc_logo_terminal() -> DiscTerminal {
     let p = Point::new;
     DiscTerminal {
@@ -816,6 +831,7 @@ pub fn disc_logo_terminal() -> DiscTerminal {
 /// 渲染一个光盘标志，`size` 为边长（像素，dock 顶部约 40）。
 /// 先画深海军蓝圆角方块底，再画蓝→青渐变圆环 + 盘心孔 + 绿箭头 +
 /// 左下白色终端 `>_`，无文字；颜色是写死的源图实测值，不跟主题走。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub fn disc_logo<Message>(size: f32) -> Element<'static, Message>
 where
     Message: 'static,
@@ -831,11 +847,13 @@ where
 
 /// canvas 上的光盘标志绘制程序（24 网格 → 像素换算复用
 /// `IconProgram::map_point` / `IconProgram::to_path` / `arc_points`）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 struct DiscProgram {
     cache: Cache,
 }
 
 /// 两个颜色按 t（0..=1）线性插值（圆环渐变分段上色用）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     let t = t.clamp(0.0, 1.0);
     Color::from_rgb(
@@ -845,6 +863,7 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     )
 }
 
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 impl<Message> canvas::Program<Message> for DiscProgram {
     type State = ();
 
@@ -1268,18 +1287,25 @@ mod tests {
     }
 
     #[test]
-    fn settings_gear_has_body_ring_unlike_sun() {
-        // 齿轮必须有轮体圆环，否则只剩中心圆 + 短齿、和太阳长得一样
-        //（0.6.2 Xvfb 截图抓到：dock 底部两个太阳）。太阳只有一个
-        // 中心圆（r4）+ 射线，齿轮是中心小圆（r3）+ 轮体圆环（r5.5）+ 齿。
-        let gear_circles: Vec<f32> = segments(Icon::Settings)
+    fn settings_gear_has_toothed_outline_unlike_sun() {
+        // 0.10.5：齿轮是齿形轮廓（32 点闭合折线）+ 轴孔圆 r3 + 盘心点，
+        // 不再是圆环 + 径向短齿（18px 下像太阳，用户标注）。太阳只有
+        // 中心圆 r4 + 射线、无闭合轮廓，两者分得开。
+        let segs = segments(Icon::Settings);
+        let outline_pts = segs.iter().find_map(|s| match s {
+            Segment::Polyline { points, closed: true } => Some(points.len()),
+            _ => None,
+        });
+        assert_eq!(outline_pts, Some(32));
+        let gear_circles: Vec<f32> = segs
             .iter()
             .filter_map(|s| match s {
                 Segment::Circle { radius, .. } => Some(*radius),
                 _ => None,
             })
             .collect();
-        assert_eq!(gear_circles, vec![3.0, 5.5]);
+        assert_eq!(gear_circles, vec![3.0]);
+        assert!(segs.iter().any(|s| matches!(s, Segment::Dot { .. })));
         let sun_circles: Vec<f32> = segments(Icon::Sun)
             .iter()
             .filter_map(|s| match s {
