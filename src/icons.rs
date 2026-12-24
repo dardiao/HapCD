@@ -708,33 +708,34 @@ impl<Message> canvas::Program<Message> for IconProgram {
 // 317px（y=800 行实测蓝段 287~484 与 1117~1314）；箭头杆 x 733~866、
 // 顶 y 234、头最宽 x 637~962、下尖 y 811；盘心孔小环外接框
 // x 685~915、y 691~865；白色终端外接框 x 206~512、y 1220~1457。
-// 颜色是写死的源图实测值，不跟主题走：底 (12,25,58) 深海军蓝、
-// 环左 (46,146,255) 蓝 → 环右 (38,190,251) 青、箭头 (34,197,94) 绿。
+// 颜色写死、不跟主题走（0.10.4 提亮保小尺寸深浅底都清晰，主体
+// 构图不变）：底 (20,42,92) 海军蓝、环左 (64,165,255) 蓝 →
+// 环右 (34,224,238) 青、箭头 (46,213,115) 绿。
 // 底方块圆角与源图 alpha 实测一致：半径约 315px（顶边 y=2 时
 // alpha 起点 x=314），即边长的 315/1600，40px 下约 7.9px。
 // ===========================================================================
 
 /// 光盘标志底色（源图实测 (12,25,58)，深海军蓝）。
-const DISC_BG: Color = Color::from_rgb8(0x0C, 0x19, 0x3A);
+const DISC_BG: Color = Color::from_rgb8(0x14, 0x2A, 0x5C);
 /// 光盘标志底方块圆角（边长的 315/1600：源图 alpha 实测半径约 315px，
 /// 与 .icns 遮罩一致；40px 下约 7.9px）。
 const DISC_BG_RADIUS_FRAC: f32 = 315.0 / 1600.0;
 /// 光盘圆环渐变左端色（源图实测 (46,146,255)，蓝）。
-const DISC_RING_BLUE: Color = Color::from_rgb8(0x2E, 0x92, 0xFF);
+const DISC_RING_BLUE: Color = Color::from_rgb8(0x40, 0xA5, 0xFF);
 /// 光盘圆环渐变右端色（源图实测 (38,190,251)，青）。
-const DISC_RING_CYAN: Color = Color::from_rgb8(0x26, 0xBE, 0xFB);
+const DISC_RING_CYAN: Color = Color::from_rgb8(0x22, 0xE0, 0xEE);
 /// 下载箭头绿（源图实测 (34,197,94)）。
-const DISC_GREEN: Color = Color::from_rgb8(0x22, 0xC5, 0x5E);
+const DISC_GREEN: Color = Color::from_rgb8(0x2E, 0xD5, 0x73);
 /// 盘心孔小环色（源图实测浅蓝白，取 (168,216,240)）。
-const DISC_HOLE: Color = Color::from_rgb8(0xA8, 0xD8, 0xF0);
+const DISC_HOLE: Color = Color::from_rgb8(0xC3, 0xEE, 0xFF);
 /// 盘心孔小环线宽（24 网格单位；源图约 22px / 1600px ≈ 0.33 格，
 /// 40px 下约 0.55px——太细会发灰，取 0.5 格（40px 下 0.83px）保可见）。
-const DISC_HOLE_WIDTH: f32 = 0.5;
+const DISC_HOLE_WIDTH: f32 = 0.62;
 /// 终端 `>_` 白色（纯白 #FFFFFF）。
 const DISC_TERM_WHITE: Color = Color::WHITE;
 /// 终端 `>` 线宽（24 网格单位；源图约 55px / 1600px ≈ 0.83 格，
 /// 40px 下约 1.4px，好认）。
-const DISC_TERM_WIDTH: f32 = 0.85;
+const DISC_TERM_WIDTH: f32 = 1.0;
 
 /// 光盘圆环（24 网格坐标，源图 1600px 实测换算）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1336,10 +1337,10 @@ mod tests {
         let dx = hole_center.x - ring.center.x;
         let dy = hole_center.y - ring.center.y;
         assert!((dx * dx + dy * dy).sqrt() < 0.5, "盘心孔圆心应贴近圆环圆心");
-        // 盘心孔线宽 40px 下约 0.83px：源图原粗 0.33 格只有 0.55px
-        // 会发灰，取 0.5 格保可见，但仍明显比圆环带细。
+        // 盘心孔线宽 40px 下约 1.03px（0.10.4 加粗保小尺寸清晰）：
+        // 明显可见，但仍比圆环带细。
         let w40 = DISC_HOLE_WIDTH * 40.0 / GRID_SIZE;
-        assert!(w40 > 0.7 && w40 < 1.0, "40px 下盘心孔线宽应在 (0.7, 1.0)px，实测 {w40}");
+        assert!(w40 > 0.9 && w40 < 1.3, "40px 下盘心孔线宽应在 (0.9, 1.3)px，实测 {w40}");
         assert!(DISC_HOLE_WIDTH < band, "盘心孔线应比圆环带细");
     }
 
@@ -1412,12 +1413,12 @@ mod tests {
 
     #[test]
     fn disc_logo_colors_are_fixed_not_theme() {
-        // 颜色是写死的源图实测值，不跟主题走：底 (12,25,58) 深海军蓝、
-        // 环左 (46,146,255) 蓝 → 环右 (38,190,251) 青、箭头 (34,197,94) 绿。
-        assert_eq!(DISC_BG, Color::from_rgb8(0x0C, 0x19, 0x3A));
-        assert_eq!(DISC_RING_BLUE, Color::from_rgb8(0x2E, 0x92, 0xFF));
-        assert_eq!(DISC_RING_CYAN, Color::from_rgb8(0x26, 0xBE, 0xFB));
-        assert_eq!(DISC_GREEN, Color::from_rgb8(0x22, 0xC5, 0x5E));
+        // 颜色写死不跟主题走（0.10.4 提亮）：底 (20,42,92)、
+        // 环左 (64,165,255) → 环右 (34,224,238)、箭头 (46,213,115)。
+        assert_eq!(DISC_BG, Color::from_rgb8(0x14, 0x2A, 0x5C));
+        assert_eq!(DISC_RING_BLUE, Color::from_rgb8(0x40, 0xA5, 0xFF));
+        assert_eq!(DISC_RING_CYAN, Color::from_rgb8(0x22, 0xE0, 0xEE));
+        assert_eq!(DISC_GREEN, Color::from_rgb8(0x2E, 0xD5, 0x73));
         assert_ne!(DISC_RING_BLUE, DISC_RING_CYAN, "渐变两端必须不同色");
         // 底是深海军蓝：蓝通道最大、整体暗，且比环、箭头都暗。
         assert!(DISC_BG.b > DISC_BG.r && DISC_BG.b > DISC_BG.g, "底色应是蓝调");

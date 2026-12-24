@@ -13,7 +13,7 @@
 //! 第二阶段：Telegram 页接真实 grammers 引擎（登录、群/频道、视频列表、
 //! 下载队列全是真的）；扩展页还留“迁移中”占位。
 
-use crate::icons::{disc_logo, icon_accent, Icon, icon, icon_colored};
+use crate::icons::{icon_accent, Icon, icon, icon_colored};
 use crate::progress::{fmt_speed, human_size};
 use crate::tasks::{eta_text, fmt_eta_secs, task_display_name, GuiTask, TaskStore};
 use crate::telegram::{TelegramBridge, TgDialog, TgQueueItem, TgVideo};
@@ -3773,7 +3773,7 @@ impl App {
         container(
             column![
                 // 0.10.2：rail 顶部 V2 logo 去除（用户标注），图标上移
-                // 补位；顶栏 HapCD 旁的图标保留。
+                // 补位（0.10.4 顶栏品牌组亦去除）。
                 rail_btn(
                     Icon::Download,
                     format!("下载 {}1", cmd_key_label()),
@@ -4041,10 +4041,8 @@ impl App {
                         }
                     }),
                 space::horizontal(),
-                button(text(if self.show_panel { "活动面板 ✓" } else { "活动面板" }).size(11.5))
-                    .padding([4, 8])
-                    .style(button::text)
-                    .on_press(Message::ShellTogglePanel),
+                // 0.10.4：右上「活动面板」按钮去除（用户标注）；
+                // ⌘J 快捷键、底部面板本身与状态栏提示保留。
             ]
             .spacing(6)
             .align_y(iced::alignment::Vertical::Center),
@@ -6558,8 +6556,8 @@ impl App {
             tooltip::Position::Bottom,
         )
         .style(tooltip_style);
-        bar = bar.push(disc_logo(22.0));
-        bar = bar.push(text("HapCD").size(13));
+        // 0.10.4：左上角图标 + HapCD 文字去除（用户标注），顶栏以
+        // 隐藏键起头；macOS 红绿灯 88px 避让保留。
         bar = bar.push(collapse);
         if self.page == Page::Terminal {
             // 0.9.9：>_ 新建本地终端移到隐藏键后面（用户标注），
