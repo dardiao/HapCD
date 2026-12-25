@@ -62,7 +62,11 @@ pub(crate) fn term_font(family: &str, bold: bool) -> Font {
 
 /// Embedded icon font family name (assets/fonts, loaded in
 /// `run_gui` via Settings.fonts). Nerd Font PUA glyphs live here.
-pub const ICON_FONT_NAME: &str = "Symbols Nerd Font Mono";
+/// Renamed family (1.0.2): a unique name so fontdb can never match a
+/// user-installed "Symbols Nerd Font Mono" (possibly an older subset
+/// missing glyphs -> tofu on Mac ls --icons) instead of the embedded
+/// font. The name table inside the TTF carries this same family.
+pub const ICON_FONT_NAME: &str = "HapCD Symbols Nerd Font Mono";
 
 /// Which font a cell glyph should be drawn with (0.10.6 tofu fix).
 /// iced/cosmic-text fallback follows script + a platform common list
@@ -122,12 +126,15 @@ pub fn font_for(ch: char, family: &str, bold: bool, italic: bool) -> Font {
             { Font::with_name("Noto Sans Symbols 2") }
         }
     };
-    if bold {
-        font.weight = Weight::Bold;
-    }
-    if italic {
-        font.style = Style::Italic;
-    }
+    // 1.0.2 tofu regression: fallback fonts must stay Regular/Normal.
+    // The embedded icon font ships only Regular; asking cosmic-text
+    // for Bold/Italic in that family can fail the match and fall back
+    // to a font without PUA glyphs, drawing .notdef boxes for ls/eza
+    // icons (bold directory entries). CJK/symbol fallbacks likewise
+    // keep their plain face; emphasis is carried by color.
+    let _ = (bold, italic);
+    font.weight = Weight::Normal;
+    font.style = Style::Normal;
     font
 }
 
@@ -1611,6 +1618,34 @@ mod tests {
         assert_eq!(glyph_font('→'), GlyphFont::Symbol);
         assert_eq!(glyph_font('a'), GlyphFont::Main);
         assert_eq!(glyph_font('é'), GlyphFont::Main);
+        // PUA boundaries (BMP + supplementary planes).
+        assert_eq!(glyph_font('\u{e000}'), GlyphFont::Icon);
+        assert_eq!(glyph_font('\u{f8ff}'), GlyphFont::Icon);
+        assert_eq!(glyph_font('\u{ffffd}'), GlyphFont::Icon);
+        assert_eq!(glyph_font('\u{10fffd}'), GlyphFont::Icon);
+    }
+
+    #[test]
+    fn icon_font_stays_regular_and_embedded_bytes_present() {
+        // Bold/italic cells must not push the Regular-only embedded
+        // icon font out of the match (tofu regression, 1.0.2).
+        let f = font_for('\u{f07b}', "Menlo", true, true);
+        assert_eq!(f.weight, Weight::Normal);
+        assert_eq!(f.style, Style::Normal);
+        // Embedded font bytes are in the binary and carry the unique
+        // renamed family (UTF-16BE in the name table).
+        let bytes: &[u8] =
+            include_bytes!("../../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
+        assert!(bytes.len() > 2_000_000, "icon font truncated: {}", bytes.len());
+        assert_eq!(&bytes[0..4], &[0, 1, 0, 0], "not a TrueType font");
+        let needle: Vec<u8> = ICON_FONT_NAME
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        assert!(
+            bytes.windows(needle.len()).any(|w| w == needle.as_slice()),
+            "embedded font family name must match ICON_FONT_NAME"
+        );
     }
 
     #[test]

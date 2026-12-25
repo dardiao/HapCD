@@ -1,5 +1,10 @@
 # HapCD 更新日志
 
+
+## 1.0.2
+
+- 修复终端 Nerd Font 图标豆腐块回归（Mac `ls` 图标显示为方框）：内嵌图标字体改用唯一家族名「HapCD Symbols Nerd Font Mono」，避免与用户系统已装的同名字体子集冲突被误匹配；PUA/CJK/符号 fallback 字体固定 Regular，不再因粗体/斜体匹配失败回退到无图标字形字体。
+
 ## 1.0.1
 
 - 补齐 MIT 许可：仓库根目录新增 LICENSE（Copyright (c) 2026 Hap Series Inc.），README 许可一节写明自有代码 MIT、第三方依赖与内嵌字体（OFL 1.1）保留各自许可；发布包（zip/setup/dmg）内附 LICENSE。本体代码为全新自写（Navop/ShellRS 仅设计参考），无 GPL 代码。若 1.0.0 尚未推送，可直接盖本版只打 v1.0.1 标签。
