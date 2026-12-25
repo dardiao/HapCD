@@ -91,9 +91,11 @@ pub struct CategorySetting {
     pub suffixes: String,
 }
 
-/// 关键字高亮规则（0.10.0）：终端输出里出现 `keyword` 的格子前景
-/// 换成 `color`（"#RRGGBB"）。子串匹配、区分大小写，见
-/// `term::theme::keyword_matches`。老设置文件没有这个字段也能读。
+/// 关键字高亮规则（0.10.0 子串；0.15.0 起 `keyword` 是正则表达式）：
+/// 终端输出里正则命中的格子前景换成 `color`（"#RRGGBB"），规则按
+/// 从上到下应用、同一处先命中的赢。`note` 是备注，`notify` 勾选后
+/// 看不到该终端时命中弹系统通知。老设置文件没有新字段也能读；
+/// 老子串规则（如 "ERROR"）本身就是合法正则，语义不变。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KeywordRule {
     #[serde(default)]
@@ -102,6 +104,36 @@ pub struct KeywordRule {
     pub color: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub notify: bool,
+}
+
+/// 0.15.0 默认 11 条规则（形态参照同类终端的关键字高亮设置页，
+/// 正则与文案自写）：错误/成功/警告/IPv4/IPv6/MAC/unspec/
+/// 带单位的大小/日期和时间/时间/数字。
+pub fn default_keyword_rules() -> Vec<KeywordRule> {
+    let mk = |keyword: &str, note: &str, color: &str| KeywordRule {
+        keyword: keyword.to_string(),
+        color: color.to_string(),
+        enabled: true,
+        note: note.to_string(),
+        notify: false,
+    };
+    vec![
+        mk(r"\b(?:ERROR|FAILED|FAIL|FATAL|PANIC)\b", "错误、故障、断线", "#e14646"),
+        mk(r"\b(?:SUCCESS|SUCCEEDED|OK|READY|DONE)\b", "成功、正常、连通", "#22913e"),
+        mk(r"\b(?:WARNING|WARN|CHANGED|DEPRECATED)\b", "警告、状态变化、备用", "#7b8312"),
+        mk(r"\b(?:(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\.){3}(?:25[0-5]|2[0-4][0-9]|1?[0-9]{1,2})\b", "IPv4 地址", "#1888a3"),
+        mk(r"\b(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}\b|\b(?:[0-9a-fA-F]{1,4}:)*::(?:[0-9a-fA-F]{1,4}:)*[0-9a-fA-F]{1,4}\b", "IPv6 地址", "#1888a3"),
+        mk(r"\b(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b", "MAC 地址", "#1888a3"),
+        mk(r"\bunspec\b", "unspec 字段", "#1888a3"),
+        mk(r"\b\d+(?:\.\d+)?\s*(?:[KMGT]i?B|bytes?)\b", "带单位的大小", "#1888a3"),
+        mk(r"\b\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?\b", "日期和时间", "#af7007"),
+        mk(r"\b\d{2}:\d{2}(?::\d{2})?\b", "时间", "#af7007"),
+        mk(r"\b\d+\b", "数字", "#5f74e8"),
+    ]
 }
 
 fn default_keyword_color() -> String {
@@ -242,6 +274,11 @@ pub struct AppSettings {
     /// 关键字高亮规则（终端输出上色）。
     #[serde(default)]
     pub keyword_rules: Vec<KeywordRule>,
+    /// 0.15.0 默认规则是否已播种：老设置（无此字段）首次加载时
+    /// 规则为空才播种默认 11 条，已有自定义规则原样保留；播种后
+    /// 用户删光规则也不会复活。
+    #[serde(default)]
+    pub keyword_rules_seeded: bool,
     /// SFTP 双栏是否显示隐藏文件（名字以 `.` 开头）。默认 true =
     /// 0.10.0 前的行为（不滤），关掉才过滤本地/远程两栏。
     #[serde(default = "default_true")]
@@ -557,7 +594,8 @@ impl Default for AppSettings {
             term_bg_light: String::new(),
             term_bg_dark: String::new(),
             keyword_highlight_enabled: true,
-            keyword_rules: Vec::new(),
+            keyword_rules: default_keyword_rules(),
+            keyword_rules_seeded: true,
             sftp_show_hidden: true,
             sftp_panel_height: default_sftp_panel_height(),
             notes_autosave: true,
@@ -696,7 +734,19 @@ pub fn load_settings() -> AppSettings {
     if s.threads == 8 {
         s.threads = 16;
     }
+    seed_keyword_rules(&mut s);
     s
+}
+
+/// 0.15.0：老设置首次加载播种默认关键字规则（已有自定义规则
+/// 原样保留）；播种标记置位后用户删光规则也不复活。
+pub fn seed_keyword_rules(s: &mut AppSettings) {
+    if !s.keyword_rules_seeded {
+        if s.keyword_rules.is_empty() {
+            s.keyword_rules = default_keyword_rules();
+        }
+        s.keyword_rules_seeded = true;
+    }
 }
 
 pub fn save_settings(s: &AppSettings) {
@@ -1304,7 +1354,8 @@ mod tests {
         assert_eq!(s.term_bg_light, "");
         assert_eq!(s.term_bg_dark, "");
         assert!(s.keyword_highlight_enabled);
-        assert!(s.keyword_rules.is_empty());
+        assert!(s.keyword_rules.is_empty(), "serde 层老文件无规则字段为空，播种在 load 时做");
+        assert!(!s.keyword_rules_seeded);
         assert!(s.sftp_show_hidden, "默认显示隐藏文件 = 升级前行为");
         // 0.11.0 笔记字段：老文件没有 → 全落默认值。
         assert!(s.notes_autosave);
@@ -1329,8 +1380,8 @@ mod tests {
     fn keyword_rules_round_trip_through_json() {
         let mut s = AppSettings::default();
         s.keyword_rules = vec![
-            KeywordRule { keyword: "ERROR".into(), color: "#FF0000".into(), enabled: true },
-            KeywordRule { keyword: "失败".into(), color: "#00FF00".into(), enabled: false },
+            KeywordRule { keyword: "ERROR".into(), color: "#FF0000".into(), enabled: true, note: "错".into(), notify: true },
+            KeywordRule { keyword: "失败".into(), color: "#00FF00".into(), enabled: false, note: String::new(), notify: false },
         ];
         s.term_theme_dark = "tokyo-night".into();
         let text = serde_json::to_string(&s).unwrap();
@@ -1342,6 +1393,30 @@ mod tests {
             serde_json::from_str(r#"{"keyword_rules":[{"keyword":"WARN"}]}"#).unwrap();
         assert_eq!(partial.keyword_rules[0].color, "#FF0000");
         assert!(partial.keyword_rules[0].enabled);
+        assert_eq!(partial.keyword_rules[0].note, "");
+        assert!(!partial.keyword_rules[0].notify);
+    }
+
+    #[test]
+    fn keyword_rules_seeding_migration() {
+        // 老设置无规则：播种默认 11 条。
+        let mut old: AppSettings = serde_json::from_str("{}").unwrap();
+        super::seed_keyword_rules(&mut old);
+        assert_eq!(old.keyword_rules.len(), 11);
+        assert!(old.keyword_rules_seeded);
+        // 已有自定义规则：原样保留，只置标记。
+        let mut custom: AppSettings =
+            serde_json::from_str(r##"{"keyword_rules":[{"keyword":"MYERR","color":"#123456"}]}"##)
+                .unwrap();
+        super::seed_keyword_rules(&mut custom);
+        assert_eq!(custom.keyword_rules.len(), 1);
+        assert_eq!(custom.keyword_rules[0].keyword, "MYERR");
+        // 播种后删光：不复活。
+        old.keyword_rules.clear();
+        super::seed_keyword_rules(&mut old);
+        assert!(old.keyword_rules.is_empty());
+        // 全新默认设置直接带 11 条。
+        assert_eq!(AppSettings::default().keyword_rules.len(), 11);
     }
 
     #[test]

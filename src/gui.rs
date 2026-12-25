@@ -30,7 +30,9 @@ use crate::term::ssh::{
     SshAuth, SshConnect, SshConnection, SshPrompt, SshRemainder, self as term_ssh,
 };
 use crate::term::state::TermState;
-use crate::term::theme::{all_themes, keyword_matches, palette_for, parse_hex_color, themes_by_dark};
+use crate::term::theme::{
+    all_themes, keyword_matches, keyword_regex_valid, palette_for, parse_hex_color, themes_by_dark,
+};
 use crate::term::view::{
     MouseButton, MouseKind, TermCanvasEvent, TermCanvasOpts, key_to_bytes, mouse_report_bytes, paste_bytes,
     term_canvas, wheel_report_bytes,
@@ -1446,6 +1448,9 @@ struct TermUi {
     compose: ComposeUi,
     files: FilesUi,
     recordings: HashMap<u64, Recording>,
+    // 0.15.0 关键字通知：编译缓存（规则指纹 -> 通知规则）+ 限频表
+    keyword_notify_cache: (u64, Vec<(usize, regex::Regex, String)>),
+    keyword_notify_last: HashMap<(u64, usize), std::time::Instant>,
 }
 
 /// 终端确认弹窗（多行粘贴 / 高危命令）。
@@ -1497,11 +1502,55 @@ impl Default for TermUi {
             compose: ComposeUi::default(),
             files: FilesUi::default(),
             recordings: HashMap::new(),
+            keyword_notify_cache: (0, Vec::new()),
+            keyword_notify_last: HashMap::new(),
         }
     }
 }
 
 
+
+/// 关键字通知限频判定：上次通知距今 >= 10 秒（或从未通知）才弹。
+fn keyword_notify_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_secs(10))
+}
+
+/// 粗剥 ANSI 转义（CSI/OSC/单字符转义），给关键字通知匹配纯文本用。
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for n in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    let mut prev = '\0';
+                    for n in chars.by_ref() {
+                        if n == '\u{7}' || (prev == '\u{1b}' && n == '\\') {
+                            break;
+                        }
+                        prev = n;
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c != '\r' {
+            out.push(c);
+        }
+    }
+    out
+}
 
 /// 终端输出按会话编码解码为 UTF-8 字节再喂 VT 解析器。
 fn decode_term_output(encoding: &str, bytes: &[u8]) -> Vec<u8> {
@@ -2107,6 +2156,9 @@ enum Message {
     KeywordText(usize, String),
     KeywordColor(usize, String),
     KeywordEnabled(usize, bool),
+    KeywordNote(usize, String),
+    KeywordNotify(usize, bool),
+    KeywordMove(usize, i32), // 规则上移(-1)/下移(+1)，顺序即优先级
     SetSftpShowHidden(bool),
     SetSftpDirectTransfer(bool),
     SetSftpFolderMerge(bool),
@@ -4270,6 +4322,8 @@ impl App {
                     keyword: String::new(),
                     color: KEYWORD_COLOR_PRESETS[0].to_string(),
                     enabled: true,
+                    note: String::new(),
+                    notify: false,
                 });
                 self.apply_settings();
                 Task::none()
@@ -4298,6 +4352,29 @@ impl App {
             Message::KeywordEnabled(i, v) => {
                 if let Some(rule) = self.settings_draft.keyword_rules.get_mut(i) {
                     rule.enabled = v;
+                    self.apply_settings();
+                }
+                Task::none()
+            }
+            Message::KeywordNote(i, v) => {
+                if let Some(rule) = self.settings_draft.keyword_rules.get_mut(i) {
+                    rule.note = v;
+                    self.apply_settings();
+                }
+                Task::none()
+            }
+            Message::KeywordNotify(i, v) => {
+                if let Some(rule) = self.settings_draft.keyword_rules.get_mut(i) {
+                    rule.notify = v;
+                    self.apply_settings();
+                }
+                Task::none()
+            }
+            Message::KeywordMove(i, delta) => {
+                let rules = &mut self.settings_draft.keyword_rules;
+                let j = i as i32 + delta;
+                if i < rules.len() && j >= 0 && (j as usize) < rules.len() {
+                    rules.swap(i, j as usize);
                     self.apply_settings();
                 }
                 Task::none()
@@ -9184,6 +9261,72 @@ impl App {
         Some(full[self.term.typed_line.len()..].to_string())
     }
 
+    /// 关键字通知扫描（0.15.0）：勾选「通知」的规则在看不到的
+    /// 会话（非当前标签/不在终端页/窗口未聚焦）输出里命中时弹
+    /// 系统通知；同一会话同一规则 10 秒内只弹一次，防刷屏。
+    fn keyword_notify_scan(&mut self, session_id: u64, name: &str, raw: &[u8]) {
+        let auth = &self.store.auth;
+        if !auth.keyword_highlight_enabled {
+            return;
+        }
+        let visible = self.page == Page::Terminal
+            && self.term.sessions.active_id == Some(session_id)
+            && self.term.focused;
+        if visible {
+            return;
+        }
+        // 规则指纹变了才重编译通知正则。
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for r in &auth.keyword_rules {
+            r.keyword.hash(&mut hasher);
+            r.enabled.hash(&mut hasher);
+            r.notify.hash(&mut hasher);
+            r.note.hash(&mut hasher);
+        }
+        let fingerprint = hasher.finish();
+        if self.term.keyword_notify_cache.0 != fingerprint {
+            let compiled = auth
+                .keyword_rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.enabled && r.notify && !r.keyword.trim().is_empty())
+                .filter_map(|(i, r)| {
+                    regex::Regex::new(&r.keyword)
+                        .ok()
+                        .map(|re| (i, re, r.note.clone()))
+                })
+                .collect();
+            self.term.keyword_notify_cache = (fingerprint, compiled);
+        }
+        if self.term.keyword_notify_cache.1.is_empty() {
+            return;
+        }
+        let text = strip_ansi(&String::from_utf8_lossy(raw));
+        let now = std::time::Instant::now();
+        let mut to_notify: Vec<(usize, String, String)> = Vec::new();
+        for (idx, re, note) in &self.term.keyword_notify_cache.1 {
+            if let Some(line) = text.lines().find(|l| re.is_match(l)) {
+                if keyword_notify_due(
+                    self.term.keyword_notify_last.get(&(session_id, *idx)).copied(),
+                    now,
+                ) {
+                    let snippet: String = line.trim().chars().take(120).collect();
+                    to_notify.push((*idx, note.clone(), snippet));
+                }
+            }
+        }
+        for (idx, note, snippet) in to_notify {
+            self.term.keyword_notify_last.insert((session_id, idx), now);
+            let title = if note.is_empty() {
+                format!("HapCD · {name}")
+            } else {
+                format!("HapCD · {name} · {note}")
+            };
+            self.term_system_notify(&title, &snippet, true);
+        }
+    }
+
     /// 系统通知（OSC 9/777 与测试按钮）：平台命令实现，无新依赖。
     fn term_system_notify(&self, title: &str, body: &str, force: bool) {
         let auth = &self.store.auth;
@@ -9601,6 +9744,7 @@ impl App {
             if !item.raw.is_empty() {
                 self.term_log_output(item.id, &item.name, &item.raw);
                 self.term_record_output(item.id, &item.raw);
+                self.keyword_notify_scan(item.id, &item.name, &item.raw);
                 // 0.13.0 自动登录（Expect）：把输出喂观察器，
                 // 命中的应答行发回会话（不写日志、不回显秘密）。
                 if let Some(watcher) = self.term.expect_watchers.get_mut(&item.id) {
@@ -14919,13 +15063,22 @@ impl App {
             .count();
         column![
             self.settings_card(
-                "关键字高亮",
-                Some("终端输出里出现关键字的部分前景换成规则颜色（背景不动）。子串匹配、区分大小写；多条规则命中同一处时后写的覆盖先写的。"),
+                "常规",
+                None,
                 column![
-                    checkbox(self.settings_draft.keyword_highlight_enabled)
-                        .label("启用关键字高亮")
-                        .on_toggle(Message::SetKeywordHighlightEnabled),
-                    text(format!("现有规则 {total} 条，其中生效 {enabled} 条。"))
+                    row![
+                        column![
+                            text("启用关键字高亮").size(self.set_fs(13.0)),
+                            text("全屏程序（vim、less、tmux 等）里不高亮。")
+                                .size(self.set_fs(12.0)),
+                        ]
+                        .spacing(2),
+                        iced::widget::Space::new().width(Length::Fill),
+                        checkbox(self.settings_draft.keyword_highlight_enabled)
+                            .on_toggle(Message::SetKeywordHighlightEnabled),
+                    ]
+                    .align_y(iced::alignment::Vertical::Center),
+                    text(format!("现有规则 {total} 条，其中生效 {enabled} 条。规则按从上到下应用，同一处先命中的赢。"))
                         .size(self.set_fs(12.5)),
                     row![
                         button(text("编辑规则").size(self.set_fs(12.5)))
@@ -14948,72 +15101,135 @@ impl App {
 
     // ---- 关键字高亮 · 规则 ----
     fn settings_keyword_rules_page(&self) -> Element<'_, Message> {
-        let mut list = column![].spacing(10);
-        if self.settings_draft.keyword_rules.is_empty() {
+        let total = self.settings_draft.keyword_rules.len();
+        let mut list = column![].spacing(8);
+        // 表头：启用 / 正则表达式 / 备注 / 颜色 / 通知
+        list = list.push(
+            row![
+                text("").width(Length::Fixed(44.0)),
+                text("启用").size(self.set_fs(12.0)).width(Length::Fixed(36.0)),
+                text("正则表达式").size(self.set_fs(12.0)).width(Length::Fixed(205.0)),
+                text("备注").size(self.set_fs(12.0)).width(Length::Fixed(105.0)),
+                text("颜色").size(self.set_fs(12.0)).width(Length::Fixed(110.0)),
+                text("通知").size(self.set_fs(12.0)).width(Length::Fixed(36.0)),
+                text("").width(Length::Fixed(44.0)),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center),
+        );
+        if total == 0 {
             list = list.push(
-                text("还没有规则。加一条，比如把 ERROR 标红，终端里出现这个词就会上色。")
+                text("还没有规则。点「添加规则」加一条，比如把 ERROR 标红。")
                     .size(self.set_fs(12.5)),
             );
         }
         for (i, rule) in self.settings_draft.keyword_rules.iter().enumerate() {
-            let mut dots = row![].spacing(5);
-            for preset in KEYWORD_COLOR_PRESETS {
-                let rgb = parse_hex_color(preset).unwrap_or([255, 0, 0]);
-                let color = iced::Color::from_rgb8(rgb[0], rgb[1], rgb[2]);
-                let selected = rule.color.eq_ignore_ascii_case(preset);
-                let btn = button(text("").size(12))
-                    .width(Length::Fixed(20.0))
-                    .height(Length::Fixed(20.0))
-                    .on_press(Message::KeywordColor(i, preset.to_string()))
-                    .style(move |_theme, _status| button::Style {
-                        background: Some(iced::Background::Color(color)),
-                        border: iced::Border {
-                            color: if selected {
-                                iced::Color::BLACK
-                            } else {
-                                iced::Color::TRANSPARENT
-                            },
-                            width: if selected { 2.0 } else { 0.0 },
-                            radius: 10.0.into(),
-                        },
-                        text_color: iced::Color::TRANSPARENT,
-                        ..button::Style::default()
-                    });
-                // 色点没有文字，提示报色值（纯图标才弹的规矩）。
-                dots = dots.push(tip(
-                    btn,
-                    text(format!("颜色 {preset}")).size(12),
-                    tooltip::Position::Top,
-                ));
+            let regex_ok = keyword_regex_valid(&rule.keyword);
+            let color_ok = parse_hex_color(&rule.color).is_some();
+            let swatch_rgb = parse_hex_color(&rule.color).unwrap_or([255, 0, 0]);
+            let swatch = container(text(""))
+                .width(Length::Fixed(20.0))
+                .height(Length::Fixed(20.0))
+                .style(move |_theme: &Theme| container::Style {
+                    background: Some(iced::Background::Color(iced::Color::from_rgb8(
+                        swatch_rgb[0], swatch_rgb[1], swatch_rgb[2],
+                    ))),
+                    border: iced::Border {
+                        radius: 4.0.into(),
+                        ..iced::Border::default()
+                    },
+                    ..container::Style::default()
+                });
+            let mut regex_input = text_input("正则，如 \\bERROR\\b", &rule.keyword)
+                .on_input(move |v| Message::KeywordText(i, v))
+                .padding(INPUT_PADDING)
+                .size(self.set_fs(INPUT_TEXT_SIZE))
+                .width(Length::Fixed(205.0));
+            if !regex_ok {
+                regex_input = regex_input.style(|theme: &Theme, status| {
+                    let mut st = iced::widget::text_input::default(theme, status);
+                    st.border.color = iced::Color::from_rgb8(0xe1, 0x46, 0x46);
+                    st.border.width = 1.5;
+                    st
+                });
             }
-            list = list.push(
-                row![
-                    checkbox(rule.enabled)
-                        .on_toggle(move |v| Message::KeywordEnabled(i, v)),
-                    text_input("关键字，如 ERROR", &rule.keyword)
-                        .on_input(move |v| Message::KeywordText(i, v))
-                        .padding(INPUT_PADDING)
-                    .size(self.set_fs(INPUT_TEXT_SIZE))
-                        .width(Length::Fixed(180.0)),
-                    dots,
-                    button(text("删除").size(self.set_fs(12.5)))
-                        .style(ghost_style)
-                        .on_press(Message::KeywordRemove(i)),
-                ]
-                .spacing(10)
-                .align_y(iced::alignment::Vertical::Center),
-            );
-        }
-        list = list.push(
-            button(text("＋ 添加规则").size(self.set_fs(12.5)))
+            let mut color_input = text_input("#RRGGBB", &rule.color)
+                .on_input(move |v| Message::KeywordColor(i, v))
+                .padding(INPUT_PADDING)
+                .size(self.set_fs(INPUT_TEXT_SIZE))
+                .width(Length::Fixed(84.0));
+            if !color_ok {
+                color_input = color_input.style(|theme: &Theme, status| {
+                    let mut st = iced::widget::text_input::default(theme, status);
+                    st.border.color = iced::Color::from_rgb8(0xe1, 0x46, 0x46);
+                    st.border.width = 1.5;
+                    st
+                });
+            }
+            let up = button(text("↑").size(self.set_fs(12.5)))
                 .style(ghost_style)
-                .on_press(Message::KeywordAdd),
-        );
+                .on_press_maybe((i > 0).then_some(Message::KeywordMove(i, -1)));
+            let down = button(text("↓").size(self.set_fs(12.5)))
+                .style(ghost_style)
+                .on_press_maybe((i + 1 < total).then_some(Message::KeywordMove(i, 1)));
+            let mut row_el = row![
+                row![up, down].spacing(2).width(Length::Fixed(44.0)),
+                container(
+                    checkbox(rule.enabled).on_toggle(move |v| Message::KeywordEnabled(i, v))
+                )
+                .width(Length::Fixed(36.0)),
+                regex_input,
+                text_input("备注", &rule.note)
+                    .on_input(move |v| Message::KeywordNote(i, v))
+                    .padding(INPUT_PADDING)
+                    .size(self.set_fs(INPUT_TEXT_SIZE))
+                    .width(Length::Fixed(105.0)),
+                row![swatch, color_input]
+                    .spacing(6)
+                    .align_y(iced::alignment::Vertical::Center)
+                    .width(Length::Fixed(110.0)),
+                container(
+                    checkbox(rule.notify).on_toggle(move |v| Message::KeywordNotify(i, v))
+                )
+                .width(Length::Fixed(36.0)),
+                button(text("删除").size(self.set_fs(12.5)))
+                    .style(ghost_style)
+                    .on_press(Message::KeywordRemove(i)),
+            ]
+            .spacing(8)
+            .align_y(iced::alignment::Vertical::Center);
+            if !regex_ok || !color_ok {
+                let hint = if !regex_ok {
+                    "正则不合法，这条规则暂不生效"
+                } else {
+                    "颜色要写 #RRGGBB，这条规则暂不生效"
+                };
+                row_el = row![
+                    row_el,
+                    text(hint)
+                        .size(self.set_fs(11.5))
+                        .color(iced::Color::from_rgb8(0xe1, 0x46, 0x46)),
+                ]
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center);
+            }
+            list = list.push(row_el);
+        }
         column![
             self.settings_card(
-                "高亮规则",
-                Some("终端输出里出现关键字的部分前景换成规则颜色（背景不动）。子串匹配、区分大小写；多条规则命中同一处时后写的覆盖先写的。改完所有会话立刻生效。"),
-                list.into(),
+                "规则",
+                Some("规则按从上到下应用，同一处先命中的赢；勾选「通知」的规则在看不到终端时弹出提醒。↑↓ 调顺序，改完所有会话立刻生效。"),
+                column![
+                    list,
+                    row![
+                        iced::widget::Space::new().width(Length::Fill),
+                        button(text("＋ 添加规则").size(self.set_fs(12.5)))
+                            .style(ghost_style)
+                            .on_press(Message::KeywordAdd),
+                    ],
+                ]
+                .spacing(10)
+                .into(),
             ),
             self.keyword_preview_card(),
         ]
@@ -15051,11 +15267,11 @@ impl App {
             dark,
         );
         let sample = [
-            "$ make build && ./run-tests",
-            "INFO  server started on port 8080",
-            "WARN  cache miss, retrying once",
-            "ERROR connection refused, build FAILED",
-            "下载完成，校验通过 ok",
+            "root@web-01:~# tail -f /var/log/orders/app.log",
+            "09:12:03 INFO  orders READY on 0.0.0.0:8080",
+            "09:12:41 WARN  slow query: 2.31s on table order_items",
+            "09:13:07 ERROR upstream 10.20.3.15:5432 refused connection",
+            "09:13:08 INFO  retrying in 5s (attempt 2/5)",
         ];
         let mut lines = column![].spacing(3);
         for line in sample {
@@ -15105,7 +15321,7 @@ impl App {
             });
         self.settings_card(
             "预览",
-            Some("示例日志按当前规则上色，和终端里看到的一致。"),
+            Some("使用当前终端主题，示例日志按当前规则实时上色，和终端里看到的一致。"),
             preview.into(),
         )
     }
@@ -15505,6 +15721,24 @@ mod tests {
 
     // 改 HOME 的锁在 crate::yt::lock_test_home()（共享的，telegram.rs
     // 的测试也要拿同一把；中毒时恢复，不让一个测试的 panic 连累其他测试）。
+    #[test]
+    fn keyword_notify_rate_limit_and_strip_ansi() {
+        let now = std::time::Instant::now();
+        assert!(keyword_notify_due(None, now));
+        assert!(!keyword_notify_due(Some(now), now), "刚通知过不重复弹");
+        assert!(!keyword_notify_due(
+            Some(now - std::time::Duration::from_secs(9)),
+            now
+        ));
+        assert!(keyword_notify_due(
+            Some(now - std::time::Duration::from_secs(10)),
+            now
+        ));
+        assert_eq!(strip_ansi("\u{1b}[31mERROR\u{1b}[0m plain\r\n"), "ERROR plain\n");
+        assert_eq!(strip_ansi("\u{1b}]0;title\u{7}after"), "after");
+        assert_eq!(strip_ansi("no escapes"), "no escapes");
+    }
+
     #[test]
     fn window_settings_carries_logo_icon() {
         // 0.8.11：窗口设置必须带 logo 图标，Windows 标题栏左上角和
@@ -16379,6 +16613,7 @@ mod tests {
         let _ = app.update(Message::SetTermBgLight("/tmp/a.png".to_string()));
         let _ = app.update(Message::SetTermBgDark("/tmp/b.png".to_string()));
         let _ = app.update(Message::ClearTermBg(false));
+        app.settings_draft.keyword_rules.clear(); // 0.15.0 默认播种 11 条，本测从空表起
         let _ = app.update(Message::KeywordAdd);
         let _ = app.update(Message::KeywordText(0, "ERROR".to_string()));
         let _ = app.update(Message::KeywordColor(0, "#FF8800".to_string()));
@@ -16440,6 +16675,7 @@ mod tests {
         let _ = app.update(Message::ShowSettings);
         let _ = app.update(Message::SetThemeMode("dark".to_string()));
         let _ = app.update(Message::SetTermTheme(true, "tokyo-night".to_string()));
+        app.settings_draft.keyword_rules.clear(); // 0.15.0 默认播种 11 条，本测从空表起
         let _ = app.update(Message::KeywordAdd);
         let _ = app.update(Message::KeywordText(0, "ERROR".to_string()));
         let tokyo = crate::term::theme::theme_by_id("tokyo-night").unwrap().palette;

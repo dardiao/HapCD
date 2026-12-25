@@ -22,7 +22,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::term::theme::{keyword_matches, TermPalette, HAPCD_DARK};
+use crate::term::theme::{
+    compile_keyword_rules, keyword_matches_compiled, CompiledKeywordRule, TermPalette, HAPCD_DARK,
+};
 use crate::yt::KeywordRule;
 
 /// Default terminal font size (px): the `term_font_size` setting's
@@ -245,6 +247,9 @@ pub struct TermState {
     /// Keyword highlight rules (0.10.0), applied as a post-process
     /// over each visible row in `visible_cells`.
     keyword_rules: Vec<KeywordRule>,
+    /// Compiled form of `keyword_rules` (0.15.0): regexes compile
+    /// once when rules change, never per frame.
+    keyword_compiled: Vec<CompiledKeywordRule>,
     /// Scrollback cap (lines), mirrored into the alacritty config by
     /// [`TermState::set_scrollback`]. Default = alacritty's 10000.
     scrollback: usize,
@@ -312,6 +317,7 @@ impl TermState {
             rows,
             palette: HAPCD_DARK,
             keyword_rules: Vec::new(),
+            keyword_compiled: Vec::new(),
             scrollback: Config::default().scrolling_history,
             line_height: DEFAULT_LINE_HEIGHT,
             display_opts: TermDisplayOpts::default(),
@@ -647,6 +653,7 @@ impl TermState {
         if self.keyword_rules == rules {
             return;
         }
+        self.keyword_compiled = compile_keyword_rules(&rules);
         self.keyword_rules = rules;
         self.version = self.version.wrapping_add(1);
     }
@@ -932,7 +939,11 @@ impl TermState {
     /// CJK keywords line up), find rule matches, and recolor the
     /// foreground of hit cells. Backgrounds are left untouched.
     fn apply_keyword_rules(&self, cells: &mut [RenderCell]) {
-        if self.keyword_rules.is_empty() {
+        if self.keyword_compiled.is_empty() {
+            return;
+        }
+        // 全屏程序（vim/less/tmux 等 alt-screen）里不高亮（0.15.0）。
+        if self.term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) {
             return;
         }
         let cols = self.cols as usize;
@@ -948,7 +959,7 @@ impl TermState {
                 .map(|(i, _)| i)
                 .collect();
             let line: String = positions.iter().map(|&i| row[i].ch).collect();
-            let matches = keyword_matches(&line, &self.keyword_rules);
+            let matches = keyword_matches_compiled(&line, &self.keyword_compiled);
             for (pos, color) in positions.iter().zip(matches.iter()) {
                 if let Some(rgb) = color {
                     row[*pos].fg = rgb_to_iced(*rgb);
@@ -1278,9 +1289,9 @@ mod tests {
         term.feed("build ERROR and 失败 done\r\nnext ERROR".as_bytes());
         let v = term.version();
         term.set_keyword_rules(vec![
-            KeywordRule { keyword: "ERROR".into(), color: "#FF8800".into(), enabled: true },
-            KeywordRule { keyword: "失败".into(), color: "#FF0000".into(), enabled: true },
-            KeywordRule { keyword: "done".into(), color: "#00FF00".into(), enabled: false },
+            KeywordRule { keyword: "ERROR".into(), color: "#FF8800".into(), enabled: true, note: String::new(), notify: false },
+            KeywordRule { keyword: "失败".into(), color: "#FF0000".into(), enabled: true, note: String::new(), notify: false },
+            KeywordRule { keyword: "done".into(), color: "#00FF00".into(), enabled: false, note: String::new(), notify: false },
         ]);
         assert_eq!(term.version(), v + 1);
         let cells = term.visible_cells();
@@ -1302,6 +1313,27 @@ mod tests {
         // 清空规则恢复原色。
         term.set_keyword_rules(Vec::new());
         assert_eq!(term.visible_cells()[6].fg, rgb_to_iced(HAPCD_DARK.fg));
+    }
+
+    #[test]
+    fn keyword_rules_skipped_in_alt_screen() {
+        // 全屏程序（alt-screen）里不高亮，退出后恢复。
+        let mut term = TermState::new(30, 5);
+        term.set_keyword_rules(vec![KeywordRule {
+            keyword: "ERROR".into(),
+            color: "#FF0000".into(),
+            enabled: true,
+            note: String::new(),
+            notify: false,
+        }]);
+        term.feed(b"ERROR normal");
+        assert_eq!(term.visible_cells()[0].fg, iced::Color::from_rgb8(0xff, 0, 0));
+        term.feed(b"\x1b[?1049hERROR alt");
+        let cells = term.visible_cells();
+        let e = cells.iter().find(|c| c.ch == 'E').unwrap();
+        assert_eq!(e.fg, rgb_to_iced(HAPCD_DARK.fg), "alt-screen 不上色");
+        term.feed(b"\x1b[?1049l");
+        assert_eq!(term.visible_cells()[0].fg, iced::Color::from_rgb8(0xff, 0, 0));
     }
 
     #[test]

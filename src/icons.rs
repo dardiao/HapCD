@@ -735,56 +735,59 @@ impl<Message> canvas::Program<Message> for IconProgram {
 }
 
 // ===========================================================================
-// 光盘标志（0.8.17，用户选定 V2「大光盘+箭头入盘心」，学 HapFQ 图标的
-// 粗几何语言：深海军蓝圆角底 + 蓝→青渐变粗字形）。
+// 光盘标志（0.15.1 V3 定稿，用户 2026-12-25 确认；原 V2 为 0.8.17
+// 「大光盘+箭头入盘心」）：深海军蓝圆角底 + 浅色细描边，蓝→青渐变
+// 粗圆环顶部断开露出底色，绿色下载箭头从缺口穿入，白色终端 `>_`
+// 移进圆环内、与箭头同在中轴线上，中心小孔环去掉（小尺寸噪点），
+// 箭头与终端加粗保 16–32px 可辨。
 //
-// 源图 `assets/icon.png`（1600px，V2 稿）：深海军蓝圆角方块上居中一张
-// CD 光盘（蓝→青渐变粗圆环 + 盘心小孔），绿色下载箭头自上而下落入盘心，
-// 左下角白色终端 `>_`。这里是 dock 顶部用的 canvas 手绘版（约 40px），
-// 坐标按源图 1600px 实测换算到 24 网格（×0.015）：圆环外接框
-// x 285~1315、y 239~1265（圆心 (800,752)、外半径 515px），内半径约
-// 317px（y=800 行实测蓝段 287~484 与 1117~1314）；箭头杆 x 733~866、
-// 顶 y 234、头最宽 x 637~962、下尖 y 811；盘心孔小环外接框
-// x 685~915、y 691~865；白色终端外接框 x 206~512、y 1220~1457。
-// 颜色写死、不跟主题走（0.10.4 提亮保小尺寸深浅底都清晰，主体
-// 构图不变）：底 (20,42,92) 海军蓝、环左 (64,165,255) 蓝 →
-// 环右 (34,224,238) 青、箭头 (46,213,115) 绿。
-// 底方块圆角与源图 alpha 实测一致：半径约 315px（顶边 y=2 时
-// alpha 起点 x=314），即边长的 315/1600，40px 下约 7.9px。
+// 源图 `assets/icon.png`（1600px，V3 稿，1024 设计稿等比放大）：
+// 坐标按 1024 设计稿换算到 24 网格（×24/1024）：底方块 32~992、
+// 圆角半径 210、描边内缩 48 线宽 10；圆环圆心 (512,500)、外半径
+// 338、内半径 212；顶部缺口 x 428~596（圆心 ±84）；箭头杆
+// x 456~568、顶 y 196、头最宽 x 384~640、头顶 y 416、下尖
+// (512,552)；终端 `>` (426,588)→(498,642)→(426,696) 线宽 40，
+// `_` x 536~616、y 中心 682 线宽 36。
+// 颜色写死、不跟主题走：底 (10,22,52) 深海军蓝、描边
+// (190,220,245)、环左 (37,140,235) 蓝 → 环右 (34,211,238) 青、
+// 箭头杆 (34,197,94) 绿、箭头头 (22,163,74) 深一档绿。
 // ===========================================================================
 
 /// 0.10.5：以下 disc_logo 一组自 0.10.4 去顶栏品牌组后暂无使用点，
 /// 几何与单测保留备复用，dead_code 逐项 allow 保零 warning。
 /// 光盘标志底色（源图实测 (12,25,58)，深海军蓝）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-const DISC_BG: Color = Color::from_rgb8(0x14, 0x2A, 0x5C);
+const DISC_BG: Color = Color::from_rgb8(0x0A, 0x16, 0x34);
 /// 光盘标志底方块圆角（边长的 315/1600：源图 alpha 实测半径约 315px，
 /// 与 .icns 遮罩一致；40px 下约 7.9px）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-const DISC_BG_RADIUS_FRAC: f32 = 315.0 / 1600.0;
+const DISC_BG_RADIUS_FRAC: f32 = 210.0 / 1024.0;
 /// 光盘圆环渐变左端色（源图实测 (46,146,255)，蓝）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-const DISC_RING_BLUE: Color = Color::from_rgb8(0x40, 0xA5, 0xFF);
+const DISC_RING_BLUE: Color = Color::from_rgb8(0x25, 0x8C, 0xEB);
 /// 光盘圆环渐变右端色（源图实测 (38,190,251)，青）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-const DISC_RING_CYAN: Color = Color::from_rgb8(0x22, 0xE0, 0xEE);
+const DISC_RING_CYAN: Color = Color::from_rgb8(0x22, 0xD3, 0xEE);
 /// 下载箭头绿（源图实测 (34,197,94)）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-const DISC_GREEN: Color = Color::from_rgb8(0x2E, 0xD5, 0x73);
-/// 盘心孔小环色（源图实测浅蓝白，取 (168,216,240)）。
+const DISC_GREEN: Color = Color::from_rgb8(0x22, 0xC5, 0x5E);
+/// 箭头头绿（设计稿 (22,163,74)，比杆深一档）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-const DISC_HOLE: Color = Color::from_rgb8(0xC3, 0xEE, 0xFF);
-/// 盘心孔小环线宽（24 网格单位；源图约 22px / 1600px ≈ 0.33 格，
-/// 40px 下约 0.55px——太细会发灰，取 0.5 格（40px 下 0.83px）保可见）。
+const DISC_GREEN_HEAD: Color = Color::from_rgb8(0x16, 0xA3, 0x4A);
+/// 底方块浅色细描边（设计稿 (190,220,245)）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-const DISC_HOLE_WIDTH: f32 = 0.62;
+const DISC_RIM: Color = Color::from_rgb8(0xBE, 0xDC, 0xF5);
+/// 圆环顶部缺口半宽（24 网格单位；设计稿圆心 ±84px，箭头杆
+/// 半宽 56px，缺口两侧各留 28px 底色）。
+#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
+const DISC_NOTCH_HALF: f32 = 84.0 * 24.0 / 1024.0;
 /// 终端 `>_` 白色（纯白 #FFFFFF）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 const DISC_TERM_WHITE: Color = Color::WHITE;
 /// 终端 `>` 线宽（24 网格单位；源图约 55px / 1600px ≈ 0.83 格，
 /// 40px 下约 1.4px，好认）。
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-const DISC_TERM_WIDTH: f32 = 1.0;
+const DISC_TERM_WIDTH: f32 = 40.0 * 24.0 / 1024.0;
 
 /// 光盘圆环（24 网格坐标，源图 1600px 实测换算）。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -802,18 +805,10 @@ pub struct DiscRing {
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub fn disc_logo_ring() -> DiscRing {
     DiscRing {
-        center: Point::new(12.0, 11.28),
-        outer_radius: 7.725,
-        inner_radius: 4.75,
+        center: Point::new(12.0, 500.0 * 24.0 / 1024.0),
+        outer_radius: 338.0 * 24.0 / 1024.0,
+        inner_radius: 212.0 * 24.0 / 1024.0,
     }
-}
-
-/// 盘心孔小环（24 网格坐标）：圆心与半径。
-/// 源图外接框 x 685~915、y 691~865（上半被箭头盖住，圆心 y 取
-/// 可见段中心约 778px）。
-#[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
-pub fn disc_logo_hole() -> (Point, f32) {
-    (Point::new(12.0, 11.67), 1.72)
 }
 
 /// 下载箭头（24 网格坐标，源图 1600px 实测换算）。
@@ -825,15 +820,16 @@ pub fn disc_logo_hole() -> (Point, f32) {
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub fn disc_logo_arrow() -> Segment {
     let p = Point::new;
+    let g = |v: f32| v * 24.0 / 1024.0;
     Segment::Polyline {
         points: vec![
-            p(11.0, 3.5),
-            p(13.0, 3.5),
-            p(13.0, 9.6),
-            p(14.44, 9.6),
-            p(12.0, 12.17),
-            p(9.56, 9.6),
-            p(11.0, 9.6),
+            p(g(456.0), g(196.0)),
+            p(g(568.0), g(196.0)),
+            p(g(568.0), g(416.0)),
+            p(g(640.0), g(416.0)),
+            p(g(512.0), g(552.0)),
+            p(g(384.0), g(416.0)),
+            p(g(456.0), g(416.0)),
         ],
         closed: true,
     }
@@ -859,12 +855,13 @@ pub struct DiscTerminal {
 #[allow(dead_code)] // 0.10.5：disc_logo 自 0.10.4 去品牌组后无使用点，保留几何与测试备复用
 pub fn disc_logo_terminal() -> DiscTerminal {
     let p = Point::new;
+    let g = |v: f32| v * 24.0 / 1024.0;
     DiscTerminal {
-        chevron_start: p(3.7, 18.35),
-        chevron_vertex: p(5.55, 20.15),
-        chevron_end: p(3.7, 21.95),
-        underscore_start: p(6.0, 21.6),
-        underscore_end: p(7.75, 21.6),
+        chevron_start: p(g(426.0), g(588.0)),
+        chevron_vertex: p(g(498.0), g(642.0)),
+        chevron_end: p(g(426.0), g(696.0)),
+        underscore_start: p(g(536.0), g(682.0)),
+        underscore_end: p(g(616.0), g(682.0)),
     }
 }
 
@@ -926,6 +923,21 @@ impl<Message> canvas::Program<Message> for DiscProgram {
                 border::Radius::from(DISC_BG_RADIUS_FRAC * size),
             );
             frame.fill(&bg, DISC_BG);
+            // 浅色细描边：内缩 48/1024 边长、线宽 10/1024（设计稿）。
+            let rim_inset = 48.0 / 1024.0 * size;
+            let rim = Path::rounded_rectangle(
+                Point::new(rim_inset, rim_inset),
+                Size::new(size - 2.0 * rim_inset, size - 2.0 * rim_inset),
+                border::Radius::from(196.0 / 1024.0 * size),
+            );
+            frame.stroke(
+                &rim,
+                Stroke {
+                    width: (10.0 / 1024.0 * size).max(0.5),
+                    style: canvas::stroke::Style::Solid(DISC_RIM),
+                    ..Stroke::default()
+                },
+            );
             let map = |pt: Point| IconProgram::map_point(pt, bounds);
             // 光盘圆环：48 段弧拼成，颜色按段中点的水平位置在
             // 蓝→青之间插值（左蓝右青，和源图渐变方向一致）；
@@ -971,20 +983,32 @@ impl<Message> canvas::Program<Message> for DiscProgram {
                     },
                 );
             }
-            // 盘心孔小环：先画，箭头下尖盖在它上面落进孔里。
-            let (hole_center, hole_radius) = disc_logo_hole();
-            frame.stroke(
-                &Path::circle(map(hole_center), hole_radius * scale),
-                Stroke {
-                    width: DISC_HOLE_WIDTH * scale,
-                    style: canvas::stroke::Style::Solid(DISC_HOLE),
-                    ..Stroke::default()
-                },
+            // 圆环顶部缺口：底色矩形盖掉环顶一段，箭头两侧露出
+            // 最外层底色（设计稿缺口 x 圆心 ±84、y 环顶上沿到
+            // 内圈下 26px）。
+            let notch = Path::rectangle(
+                map(Point::new(
+                    ring.center.x - DISC_NOTCH_HALF,
+                    ring.center.y - ring.outer_radius - 6.0 * 24.0 / 1024.0,
+                )),
+                Size::new(
+                    2.0 * DISC_NOTCH_HALF * scale,
+                    (ring.outer_radius - ring.inner_radius + 32.0 * 24.0 / 1024.0) * scale,
+                ),
             );
-            // 绿下载箭头：实心填充七边形，自圆环上沿落入盘心。
+            frame.fill(&notch, DISC_BG);
+            // 绿下载箭头：杆亮绿、头深一档，从缺口穿入落向盘心。
             let arrow = IconProgram::to_path(&disc_logo_arrow(), bounds);
             frame.fill(&arrow, DISC_GREEN);
-            // 白色终端 `>_`：左下角，`>` 两段折线 + `_` 短横，
+            let g = |v: f32| v * 24.0 / 1024.0;
+            let head = Path::new(|builder| {
+                builder.move_to(map(Point::new(g(384.0), g(416.0))));
+                builder.line_to(map(Point::new(g(640.0), g(416.0))));
+                builder.line_to(map(Point::new(g(512.0), g(552.0))));
+                builder.close();
+            });
+            frame.fill(&head, DISC_GREEN_HEAD);
+            // 白色终端 `>_`：圆环内中轴线下，`>` 两段折线 + `_` 短横，
             // 圆头描边，和源图同风格。
             let term = disc_logo_terminal();
             let chevron_path = Path::new(|builder| {
@@ -1379,41 +1403,33 @@ mod tests {
         assert_eq!(circle, filled);
     }
 
-    // ---- 光盘标志（0.8.17，V2 大光盘+箭头入盘心）----
+    // ---- 光盘标志（0.15.1 V3：环顶缺口 + 箭头穿入 + 终端入环）----
 
     #[test]
     fn disc_logo_ring_geometry_matches_source() {
-        // 圆环：圆心 (12, 11.28)、外半径 7.725、内半径 4.75
-        //（源图 1600px 实测 ×0.015 换算）；整环在 24 网格内，
-        // 环带厚约 2.975 格（粗环，40px 下约 5px）。
+        // 圆环：圆心 (512,500)、外半径 338、内半径 212（1024 设计稿
+        // ×24/1024 换算）；整环在 24 网格内，环带厚 126px 换算约
+        // 2.95 格。缺口半宽 84px 换算，比箭头杆半宽 56px 宽，
+        // 两侧各留 28px 底色。
         let ring = disc_logo_ring();
+        let g = |v: f32| v * 24.0 / 1024.0;
         assert!((ring.center.x - 12.0).abs() < 1e-5);
-        assert!((ring.center.y - 11.28).abs() < 1e-5);
-        assert!((ring.outer_radius - 7.725).abs() < 1e-5);
-        assert!((ring.inner_radius - 4.75).abs() < 1e-5);
+        assert!((ring.center.y - g(500.0)).abs() < 1e-5);
+        assert!((ring.outer_radius - g(338.0)).abs() < 1e-5);
+        assert!((ring.inner_radius - g(212.0)).abs() < 1e-5);
         assert!(ring.center.x - ring.outer_radius >= 0.0, "圆环左沿越界");
         assert!(ring.center.x + ring.outer_radius <= 24.0, "圆环右沿越界");
         assert!(ring.center.y - ring.outer_radius >= 0.0, "圆环上沿越界");
         assert!(ring.center.y + ring.outer_radius <= 24.0, "圆环下沿越界");
-        let band = ring.outer_radius - ring.inner_radius;
-        assert!((band - 2.975).abs() < 1e-5, "环带厚应为 2.975 格，实测 {band}");
-        // 盘心孔：小环在圆环内圈里面，圆心接近圆环圆心（只低 0.39 格）。
-        let (hole_center, hole_radius) = disc_logo_hole();
-        assert!(hole_radius < ring.inner_radius, "盘心孔应小于圆环内半径");
-        let dx = hole_center.x - ring.center.x;
-        let dy = hole_center.y - ring.center.y;
-        assert!((dx * dx + dy * dy).sqrt() < 0.5, "盘心孔圆心应贴近圆环圆心");
-        // 盘心孔线宽 40px 下约 1.03px（0.10.4 加粗保小尺寸清晰）：
-        // 明显可见，但仍比圆环带细。
-        let w40 = DISC_HOLE_WIDTH * 40.0 / GRID_SIZE;
-        assert!(w40 > 0.9 && w40 < 1.3, "40px 下盘心孔线宽应在 (0.9, 1.3)px，实测 {w40}");
-        assert!(DISC_HOLE_WIDTH < band, "盘心孔线应比圆环带细");
+        assert!((DISC_NOTCH_HALF - g(84.0)).abs() < 1e-5);
+        assert!(DISC_NOTCH_HALF > g(56.0), "缺口应比箭头杆宽");
     }
 
     #[test]
-    fn disc_logo_arrow_falls_into_disc_hole() {
-        // 绿箭头：闭合七边形（杆 + 头一体）；杆贴圆环上沿进入，
-        // 下尖落进盘心孔小环里面，头比杆宽。
+    fn disc_logo_arrow_through_notch_into_disc() {
+        // 绿箭头：闭合七边形；杆从缺口穿入（杆宽 112px 换算、杆心
+        // 与圆环同轴、杆顶在环顶上方），下尖落进圆环内圈里面，
+        // 头比杆宽。
         let points = match disc_logo_arrow() {
             Segment::Polyline { points, closed } => {
                 assert!(closed, "光盘箭头必须是闭合的");
@@ -1426,76 +1442,67 @@ mod tests {
             _ => panic!("光盘箭头只应是闭合折线"),
         };
         let ring = disc_logo_ring();
-        let (hole_center, hole_radius) = disc_logo_hole();
-        // 下尖：最低点 (12, 12.17)，在盘心孔小环里面（到孔圆心距离
-        // 小于孔半径），且在圆环圆心下方。
+        let g = |v: f32| v * 24.0 / 1024.0;
         let tip = points
             .iter()
             .max_by(|a, b| a.y.partial_cmp(&b.y).unwrap())
             .copied()
             .unwrap();
         assert!((tip.x - 12.0).abs() < 1e-5);
-        assert!((tip.y - 12.17).abs() < 1e-5);
-        let dx = tip.x - hole_center.x;
-        let dy = tip.y - hole_center.y;
+        assert!((tip.y - g(552.0)).abs() < 1e-5);
+        let dx = tip.x - ring.center.x;
+        let dy = tip.y - ring.center.y;
         assert!(
-            (dx * dx + dy * dy).sqrt() < hole_radius,
-            "箭头下尖应落进盘心孔：{tip:?}"
+            (dx * dx + dy * dy).sqrt() < ring.inner_radius,
+            "箭头下尖应落进圆环内圈：{tip:?}"
         );
-        assert!(tip.y > ring.center.y, "下尖应在圆环圆心下方");
-        // 杆：顶边 y 3.5，宽 2.0（x 11~13），杆心 x 与圆环圆心同轴；
-        // 杆顶贴圆环上沿（圆环上沿 y = 11.28 − 7.725 = 3.555）。
+        let top_y = g(196.0);
         let top: Vec<f32> = points
             .iter()
-            .filter(|p| (p.y - 3.5).abs() < 1e-5)
+            .filter(|p| (p.y - top_y).abs() < 1e-5)
             .map(|p| p.x)
             .collect();
         assert_eq!(top.len(), 2, "杆顶应有两个点");
         let shaft_min = top.iter().fold(f32::MAX, |a, &b| a.min(b));
         let shaft_max = top.iter().fold(f32::MIN, |a, &b| a.max(b));
-        assert!((shaft_min - 11.0).abs() < 1e-5);
-        assert!((shaft_max - 13.0).abs() < 1e-5);
+        assert!(((shaft_min + shaft_max) / 2.0 - ring.center.x).abs() < 1e-5, "箭头杆应与圆环同轴");
         assert!(
-            ((shaft_min + shaft_max) / 2.0 - ring.center.x).abs() < 1e-5,
-            "箭头杆应与圆环同轴"
+            (shaft_max - shaft_min) / 2.0 < DISC_NOTCH_HALF,
+            "杆半宽应小于缺口半宽，两侧露底色"
         );
-        let ring_top = ring.center.y - ring.outer_radius;
-        assert!(
-            (3.5 - ring_top).abs() < 0.1,
-            "杆顶应贴圆环上沿：杆顶 3.5，圆环上沿 {ring_top}"
-        );
-        // 头：底边 y 9.6 四个点，宽 4.88（x 9.56~14.44），比杆宽。
+        assert!(top_y < ring.center.y - ring.outer_radius + g(60.0), "杆顶应穿过缺口");
         let head_base: Vec<f32> = points
             .iter()
-            .filter(|p| (p.y - 9.6).abs() < 1e-5)
+            .filter(|p| (p.y - g(416.0)).abs() < 1e-5)
             .map(|p| p.x)
             .collect();
-        assert_eq!(head_base.len(), 4, "头底边 y 9.6 应有四个点（杆两侧 + 头两角）");
+        assert_eq!(head_base.len(), 4, "头底边应有四个点");
         let head_w = head_base.iter().fold(f32::MIN, |a, &b| a.max(b))
             - head_base.iter().fold(f32::MAX, |a, &b| a.min(b));
-        assert!((head_w - 4.88).abs() < 1e-5, "头宽 4.88，实测 {head_w}");
+        assert!((head_w - g(256.0)).abs() < 1e-5, "头宽 256px 换算，实测 {head_w}");
         assert!(head_w > shaft_max - shaft_min, "箭头头应比杆宽");
     }
 
     #[test]
     fn disc_logo_colors_are_fixed_not_theme() {
-        // 颜色写死不跟主题走（0.10.4 提亮）：底 (20,42,92)、
-        // 环左 (64,165,255) → 环右 (34,224,238)、箭头 (46,213,115)。
-        assert_eq!(DISC_BG, Color::from_rgb8(0x14, 0x2A, 0x5C));
-        assert_eq!(DISC_RING_BLUE, Color::from_rgb8(0x40, 0xA5, 0xFF));
-        assert_eq!(DISC_RING_CYAN, Color::from_rgb8(0x22, 0xE0, 0xEE));
-        assert_eq!(DISC_GREEN, Color::from_rgb8(0x2E, 0xD5, 0x73));
+        // 颜色写死不跟主题走（V3 设计稿）：底 (10,22,52)、描边
+        // (190,220,245)、环左 (37,140,235) → 环右 (34,211,238)、
+        // 箭头杆 (34,197,94)、头 (22,163,74)。
+        assert_eq!(DISC_BG, Color::from_rgb8(0x0A, 0x16, 0x34));
+        assert_eq!(DISC_RIM, Color::from_rgb8(0xBE, 0xDC, 0xF5));
+        assert_eq!(DISC_RING_BLUE, Color::from_rgb8(0x25, 0x8C, 0xEB));
+        assert_eq!(DISC_RING_CYAN, Color::from_rgb8(0x22, 0xD3, 0xEE));
+        assert_eq!(DISC_GREEN, Color::from_rgb8(0x22, 0xC5, 0x5E));
+        assert_eq!(DISC_GREEN_HEAD, Color::from_rgb8(0x16, 0xA3, 0x4A));
         assert_ne!(DISC_RING_BLUE, DISC_RING_CYAN, "渐变两端必须不同色");
-        // 底是深海军蓝：蓝通道最大、整体暗，且比环、箭头都暗。
         assert!(DISC_BG.b > DISC_BG.r && DISC_BG.b > DISC_BG.g, "底色应是蓝调");
         let brightness = |c: Color| c.r + c.g + c.b;
         assert!(
             brightness(DISC_BG) < brightness(DISC_RING_BLUE).min(brightness(DISC_GREEN)),
             "底色应比圆环、箭头都暗"
         );
-        // 箭头是绿色：绿通道最大。
         assert!(DISC_GREEN.g > DISC_GREEN.r && DISC_GREEN.g > DISC_GREEN.b, "箭头应是绿的");
-        // 渐变插值：t=0 左端蓝、t=1 右端青、中间在两者之间。
+        assert!(brightness(DISC_GREEN_HEAD) < brightness(DISC_GREEN), "箭头头应比杆深");
         assert_eq!(lerp_color(DISC_RING_BLUE, DISC_RING_CYAN, 0.0), DISC_RING_BLUE);
         assert_eq!(lerp_color(DISC_RING_BLUE, DISC_RING_CYAN, 1.0), DISC_RING_CYAN);
         let mid = lerp_color(DISC_RING_BLUE, DISC_RING_CYAN, 0.5);
@@ -1504,18 +1511,16 @@ mod tests {
 
     #[test]
     fn disc_logo_background_radius_matches_source_mask() {
-        // 底方块圆角与源图 alpha 实测一致：1600px 下半径约 315px。
-        assert!((DISC_BG_RADIUS_FRAC - 315.0 / 1600.0).abs() < 1e-6);
-        // 40px dock 下约 7.9px：大于 0，小于半边长（不是整圆）。
+        // 底方块圆角与设计稿一致：1024px 下半径 210px。
+        assert!((DISC_BG_RADIUS_FRAC - 210.0 / 1024.0).abs() < 1e-6);
         let r40 = DISC_BG_RADIUS_FRAC * 40.0;
-        assert!((r40 - 7.875).abs() < 0.01, "40px 下圆角应约 7.875px，实测 {r40}");
         assert!(r40 > 0.0 && r40 < 20.0, "圆角应在 (0, 20) 内：{r40}");
     }
 
     #[test]
-    fn disc_logo_terminal_sits_bottom_left_outside_ring() {
-        // 终端 `>_`：左下角白色 `>` + `_`，全部在圆环外圈之外，
-        // 不与圆环、箭头相交；`_` 在 `>` 顶点右侧、与 `>` 下臂同高附近。
+    fn disc_logo_terminal_inside_ring_on_axis() {
+        // 终端 `>_`：移进圆环内圈、与箭头同在中轴线下；各点中心
+        // 在内半径里面，`_` 在 `>` 顶点右侧、与下臂同基线附近。
         let term = disc_logo_terminal();
         let ring = disc_logo_ring();
         let pts = [
@@ -1529,21 +1534,23 @@ mod tests {
             assert!(in_grid(pt), "终端点越界：{pt:?}");
             let dx = pt.x - ring.center.x;
             let dy = pt.y - ring.center.y;
+            // 设计稿里 `>` 下臂端与 `_` 右端贴着内圈边缘（线宽一半
+            // 压进环带），点中心允许略超内半径 0.2 格。
             assert!(
-                (dx * dx + dy * dy).sqrt() > ring.outer_radius,
-                "终端点应在圆环外圈之外：{pt:?}"
+                (dx * dx + dy * dy).sqrt() < ring.inner_radius + 0.2,
+                "终端点应在圆环内圈里面（贴边可略超）：{pt:?}"
             );
+            assert!(pt.y > ring.center.y, "终端应在圆心下方（箭头之下）");
         }
-        // `>`：顶点是最右点，上下臂端 x 相等（对称）。
         assert!(term.chevron_vertex.x > term.chevron_start.x, "`>` 顶点应是最右点");
         assert!(term.chevron_vertex.x > term.chevron_end.x, "`>` 顶点应是最右点");
         assert!(
             (term.chevron_start.x - term.chevron_end.x).abs() < 1e-5,
             "`>` 上下臂端应对称"
         );
-        assert!(term.chevron_start.y < term.chevron_vertex.y, "`>` 上臂应向下走");
-        assert!(term.chevron_vertex.y < term.chevron_end.y, "`>` 下臂应继续向下走");
-        // `_`：水平短横，在 `>` 顶点右侧，y 与 `>` 下臂端接近（同基线）。
+        // `>` 与 `_` 整体横跨中轴线（组中心贴近 x=12）。
+        let group_center = (term.chevron_start.x + term.underscore_end.x) / 2.0;
+        assert!((group_center - 12.0).abs() < 0.6, "终端组应贴中轴线，实测 {group_center}");
         assert!(term.underscore_start.x > term.chevron_vertex.x, "`_` 应在 `>` 顶点右侧");
         assert!(
             (term.underscore_start.y - term.underscore_end.y).abs() < 1e-5,
@@ -1553,16 +1560,14 @@ mod tests {
             (term.underscore_start.y - term.chevron_end.y).abs() < 0.5,
             "`_` 应与 `>` 下臂同基线附近"
         );
-        assert!(term.underscore_end.x > term.underscore_start.x, "`_` 应有长度");
-        // 颜色纯白；线宽 40px 下约 1.42px，好认。
         assert_eq!(DISC_TERM_WHITE, Color::WHITE);
+        // 线宽 40px 下约 1.56px，加粗保小尺寸可辨。
         let w40 = DISC_TERM_WIDTH * 40.0 / GRID_SIZE;
-        assert!(w40 > 1.0 && w40 < 2.0, "40px 下终端线宽应在 (1, 2)px，实测 {w40}");
+        assert!(w40 > 1.2 && w40 < 2.2, "40px 下终端线宽应在 (1.2, 2.2)px，实测 {w40}");
     }
 
     #[test]
     fn disc_logo_element_constructs_at_sizes() {
-        // 16px 小图标 / 40px dock 构造都不 panic。
         let _ = super::disc_logo::<()>(16.0);
         let _ = super::disc_logo::<()>(40.0);
     }

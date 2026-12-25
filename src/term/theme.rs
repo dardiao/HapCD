@@ -333,33 +333,68 @@ pub fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
     }
 }
 
-/// 关键字高亮匹配（纯函数，终端格子后处理与设置页预览共用）：
-/// 对 `line` 的每个字符返回命中规则的颜色（None = 不上色）。
-/// 子串匹配、区分大小写；空关键词/未启用/颜色解析不了的规则跳过；
-/// 多条规则命中同一字符时后写的覆盖先写的（方便叠加修正）。
-pub fn keyword_matches(line: &str, rules: &[KeywordRule]) -> Vec<Option<[u8; 3]>> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out: Vec<Option<[u8; 3]>> = vec![None; chars.len()];
-    for rule in rules {
-        if !rule.enabled || rule.keyword.is_empty() {
-            continue;
-        }
-        let Some(color) = parse_hex_color(&rule.color) else {
-            continue;
-        };
-        let needle: Vec<char> = rule.keyword.chars().collect();
-        if needle.len() > chars.len() {
-            continue;
-        }
-        for start in 0..=(chars.len() - needle.len()) {
-            if chars[start..start + needle.len()] == needle[..] {
-                for slot in &mut out[start..start + needle.len()] {
-                    *slot = Some(color);
+/// 编译好的关键字规则（0.15.0）：正则只在规则变更时编译一次，
+/// 终端每帧渲染走 `keyword_matches_compiled`，不重复编译。
+pub struct CompiledKeywordRule {
+    pub regex: regex::Regex,
+    pub color: [u8; 3],
+}
+
+/// 把规则表编译成可匹配形态：未启用/空正则/正则不合法/颜色
+/// 解析不了的规则跳过（设置页对不合法正则与颜色单独标红）。
+pub fn compile_keyword_rules(rules: &[KeywordRule]) -> Vec<CompiledKeywordRule> {
+    rules
+        .iter()
+        .filter(|r| r.enabled && !r.keyword.trim().is_empty())
+        .filter_map(|r| {
+            Some(CompiledKeywordRule {
+                regex: regex::Regex::new(&r.keyword).ok()?,
+                color: parse_hex_color(&r.color)?,
+            })
+        })
+        .collect()
+}
+
+/// 正则是否合法（设置页标红用；空串视为未填、不算错）。
+pub fn keyword_regex_valid(pattern: &str) -> bool {
+    pattern.trim().is_empty() || regex::Regex::new(pattern).is_ok()
+}
+
+/// 关键字高亮匹配（终端格子后处理与设置页预览共用）：对 `line`
+/// 的每个字符返回命中规则的颜色（None = 不上色）。正则匹配、
+/// 区分大小写；规则按从上到下应用，同一字符先命中的规则赢，
+/// 后面的规则只补还没上色的部分。
+pub fn keyword_matches_compiled(
+    line: &str,
+    compiled: &[CompiledKeywordRule],
+) -> Vec<Option<[u8; 3]>> {
+    // 字符下标 -> 字节偏移，方便把正则的字节区间换算成字符区间。
+    let mut byte_of_char: Vec<usize> = line.char_indices().map(|(b, _)| b).collect();
+    byte_of_char.push(line.len());
+    let mut out: Vec<Option<[u8; 3]>> = vec![None; byte_of_char.len() - 1];
+    if compiled.is_empty() || line.is_empty() {
+        return out;
+    }
+    for rule in compiled {
+        for m in rule.regex.find_iter(line) {
+            if m.start() == m.end() {
+                continue; // 零宽命中不上色
+            }
+            let cs = byte_of_char.partition_point(|&b| b < m.start());
+            let ce = byte_of_char.partition_point(|&b| b < m.end());
+            for slot in &mut out[cs..ce] {
+                if slot.is_none() {
+                    *slot = Some(rule.color);
                 }
             }
         }
     }
     out
+}
+
+/// 一次性匹配（设置页预览用；终端渲染走编译缓存版）。
+pub fn keyword_matches(line: &str, rules: &[KeywordRule]) -> Vec<Option<[u8; 3]>> {
+    keyword_matches_compiled(line, &compile_keyword_rules(rules))
 }
 
 #[cfg(test)]
@@ -371,6 +406,8 @@ mod tests {
             keyword: keyword.to_string(),
             color: color.to_string(),
             enabled,
+            note: String::new(),
+            notify: false,
         }
     }
 
@@ -473,16 +510,46 @@ mod tests {
     }
 
     #[test]
-    fn keyword_matches_later_rule_wins_and_cjk() {
+    fn keyword_matches_first_rule_wins_and_cjk() {
         let rules = vec![rule("失败", "#FF0000", true), rule("败", "#0000FF", true)];
         let m = keyword_matches("下载失败了", &rules);
         assert_eq!(m[0], None);
         assert_eq!(m[2], Some([255, 0, 0]));
-        assert_eq!(m[3], Some([0, 0, 255]), "后写的规则覆盖先写的");
+        assert_eq!(m[3], Some([255, 0, 0]), "先命中的规则赢");
         assert_eq!(m[4], None);
         // 关键词比整行还长：不 panic、全无色。
         assert!(keyword_matches("ab", &[rule("abcdef", "#FF0000", true)])
             .iter()
             .all(|c| c.is_none()));
+    }
+
+    #[test]
+    fn keyword_matches_regex_and_invalid_pattern() {
+        let rules = vec![
+            rule(r"\b\d+\.\d+\.\d+\.\d+\b", "#1888a3", true),
+            rule("[unclosed", "#FF0000", true), // 不合法正则跳过不 panic
+            rule(r"\d+", "#5f74e8", true),
+        ];
+        assert!(!keyword_regex_valid("[unclosed"));
+        assert!(keyword_regex_valid(r"\d+"));
+        assert!(keyword_regex_valid(""));
+        let m = keyword_matches("ip 10.0.3.15 port 8080", &rules);
+        // IP 整段青（先命中赢，数字规则不覆盖），8080 蓝。
+        assert!(m[3..12].iter().all(|c| *c == Some([0x18, 0x88, 0xa3])));
+        assert!(m[18..22].iter().all(|c| *c == Some([0x5f, 0x74, 0xe8])));
+    }
+
+    #[test]
+    fn default_keyword_rules_all_compile() {
+        let defaults = crate::yt::default_keyword_rules();
+        assert_eq!(defaults.len(), 11);
+        assert_eq!(compile_keyword_rules(&defaults).len(), 11);
+        let m = keyword_matches(
+            "09:13:07 ERROR upstream 10.20.3.15:5432 refused",
+            &defaults,
+        );
+        assert!(m.iter().any(|c| *c == Some([0xe1, 0x46, 0x46])), "ERROR 红");
+        assert!(m.iter().any(|c| *c == Some([0x18, 0x88, 0xa3])), "IPv4 青");
+        assert!(m.iter().any(|c| *c == Some([0xaf, 0x70, 0x07])), "时间金");
     }
 }
