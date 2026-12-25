@@ -2532,7 +2532,7 @@ dependencies = [
 
 [[package]]
 name = "hapcd"
-version = "0.15.4"
+version = "0.16.1"
 dependencies = [
  "aes 0.8.4",
  "alacritty_terminal",
@@ -2552,6 +2552,7 @@ dependencies = [
  "iced",
  "indicatif",
  "jiff",
+ "libc",
  "log",
  "portable-pty",
  "regex",

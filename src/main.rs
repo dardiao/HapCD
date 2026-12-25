@@ -16,6 +16,7 @@
 //! 没有显式 -o 的任务，`start` 时会存进 <dest-dir>/<分类>/ 文件名。
 
 mod engine;
+mod fdlimit;
 mod gui;
 mod tasks;
 mod hf;
@@ -470,6 +471,7 @@ fn init_logging() {
 }
 
 fn main() -> Result<()> {
+    fdlimit::raise_nofile_limit();
     init_logging();
     // 数据目录改名：老 ~/.rdl、~/.haprdl 第一次运行时搬到 ~/.hapcd（设置、任务、Telegram 会话都在里面）
     yt::migrate_legacy_data_dir();

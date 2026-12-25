@@ -1451,6 +1451,12 @@ struct TermUi {
     // 0.15.0 关键字通知：编译缓存（规则指纹 -> 通知规则）+ 限频表
     keyword_notify_cache: (u64, Vec<(usize, regex::Regex, String)>),
     keyword_notify_last: HashMap<(u64, usize), std::time::Instant>,
+    // ---- 0.16.0 历史命令面板 ----
+    cmd_hist: Vec<term_panel::CmdEntry>,
+    cmd_hist_loaded: bool,
+    cmd_hist_open: bool,
+    cmd_hist_query: String,
+    cmd_hist_clear_confirm: bool,
 }
 
 /// 终端确认弹窗（多行粘贴 / 高危命令）。
@@ -1504,6 +1510,11 @@ impl Default for TermUi {
             recordings: HashMap::new(),
             keyword_notify_cache: (0, Vec::new()),
             keyword_notify_last: HashMap::new(),
+            cmd_hist: Vec::new(),
+            cmd_hist_loaded: false,
+            cmd_hist_open: false,
+            cmd_hist_query: String::new(),
+            cmd_hist_clear_confirm: false,
         }
     }
 }
@@ -1937,19 +1948,18 @@ fn session_tab_width_estimate(name: &str) -> f32 {
 fn session_tab_style(active: bool) -> impl Fn(&Theme) -> container::Style {
     move |theme: &Theme| {
         let ext = theme.extended_palette();
+        // 0.15.5：未选中标签静止时完全透明、无描边（与顶栏文件夹键
+        // 同口径，悬浮胶囊由内部按钮的 hover 底色给出）；选中标签
+        // 保留常驻胶囊作状态指示。
         container::Style {
             background: Some(iced::Background::Color(if active {
                 ext.background.strong.color
             } else {
-                ext.background.weak.color
+                iced::Color::TRANSPARENT
             })),
             border: iced::Border {
-                color: if active {
-                    ext.background.strong.color
-                } else {
-                    ext.background.weak.color
-                },
-                width: 1.0,
+                color: ext.background.strong.color,
+                width: if active { 1.0 } else { 0.0 },
                 radius: 8.0.into(),
             },
             ..Default::default()
@@ -2222,6 +2232,14 @@ enum Message {
     ComposeSnippetInsert(usize),
     ComposeSnippetDelete(usize),
     FilesToggle,
+    CmdHistToggle,
+    CmdHistQuery(String),
+    CmdHistInsert(usize),
+    CmdHistRun(usize),
+    CmdHistCopy(usize),
+    CmdHistDelete(usize),
+    CmdHistClear,
+    CmdHistClearConfirm,
     FilesDragStart,
     FilesDragMove(f32),
     FilesSelect(usize),
@@ -4097,6 +4115,7 @@ impl App {
             }
             // ---- 0.14.0 文件面板 ----
             Message::FilesToggle => {
+                self.term.cmd_hist_open = false;
                 let mut auth = self.store.auth.clone();
                 auth.files_panel_open = !auth.files_panel_open;
                 self.store.set_auth(auth);
@@ -4109,6 +4128,68 @@ impl App {
                 // 回终端（要操作面板再点面板即可）。
                 self.term.compose.focused = false;
                 self.term_set_focused(true);
+                Task::none()
+            }
+            Message::CmdHistToggle => {
+                self.term.cmd_hist_open = !self.term.cmd_hist_open;
+                if self.term.cmd_hist_open {
+                    self.cmd_hist_ensure_loaded();
+                    // 与文件面板互斥（同槽位同宽）。
+                    if self.store.auth.files_panel_open {
+                        let mut auth = self.store.auth.clone();
+                        auth.files_panel_open = false;
+                        self.store.set_auth(auth);
+                        self.settings_draft.files_panel_open = false;
+                    }
+                }
+                self.term.cmd_hist_clear_confirm = false;
+                self.term_apply_size();
+                self.term.compose.focused = false;
+                self.term_set_focused(true);
+                Task::none()
+            }
+            Message::CmdHistQuery(q) => {
+                self.term.cmd_hist_query = q;
+                Task::none()
+            }
+            Message::CmdHistInsert(i) => {
+                if let Some(e) = self.term.cmd_hist.get(i).cloned() {
+                    self.term_send_bytes(e.cmd.into_bytes());
+                    self.term_set_focused(true);
+                }
+                Task::none()
+            }
+            Message::CmdHistRun(i) => {
+                if let Some(e) = self.term.cmd_hist.get(i).cloned() {
+                    let mut bytes = e.cmd.clone().into_bytes();
+                    bytes.push(b'\r');
+                    self.term_send_bytes(bytes);
+                    self.term_record_history(&e.cmd);
+                    self.term_set_focused(true);
+                }
+                Task::none()
+            }
+            Message::CmdHistCopy(i) => {
+                if let Some(e) = self.term.cmd_hist.get(i) {
+                    return iced::clipboard::write(e.cmd.clone());
+                }
+                Task::none()
+            }
+            Message::CmdHistDelete(i) => {
+                if i < self.term.cmd_hist.len() {
+                    self.term.cmd_hist.remove(i);
+                    self.cmd_hist_save();
+                }
+                Task::none()
+            }
+            Message::CmdHistClear => {
+                self.term.cmd_hist_clear_confirm = true;
+                Task::none()
+            }
+            Message::CmdHistClearConfirm => {
+                self.term.cmd_hist.clear();
+                self.term.cmd_hist_clear_confirm = false;
+                self.cmd_hist_save();
                 Task::none()
             }
             Message::FilesDragStart => {
@@ -6047,7 +6128,7 @@ impl App {
                     )
                     .width(Fill)
                     .padding([8, 0])
-                    .style(button::text)
+                    .style(nav_style(false))
                     .on_press(Message::ShowSettings),
                     text("设置").size(12),
                     tooltip::Position::Right,
@@ -6060,7 +6141,7 @@ impl App {
                     )
                     .width(Fill)
                     .padding([8, 0])
-                    .style(button::text)
+                    .style(nav_style(false))
                     .on_press(Message::ToggleTheme),
                     text(theme_tip).size(12),
                     tooltip::Position::Right,
@@ -8193,7 +8274,7 @@ impl App {
             - self.effective_sidebar_width()
             - 8.0
             // 0.14.0 右侧文件面板（含拖动手柄与间距）。
-            - if self.store.auth.files_panel_open {
+            - if self.store.auth.files_panel_open || self.term.cmd_hist_open {
                 self.store.auth.files_panel_width.clamp(220.0, 520.0) + 22.0
             } else {
                 0.0
@@ -9272,6 +9353,65 @@ impl App {
                 let _ = std::fs::write(&path, own.join("\n"));
             }
         }
+        // 0.16.0 历史命令面板条目（时间+会话）；记录开关关时
+        // 不记（与 term-history 同口径，密码提示内容不落盘）。
+        if self.store.auth.term_record_typed_history {
+            self.cmd_hist_ensure_loaded();
+            let session = self
+                .term
+                .sessions
+                .active_id
+                .and_then(|id| self.term.sessions.get(id))
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            let entry = term_panel::CmdEntry {
+                cmd: line.to_string(),
+                ts: chrono::Local::now().timestamp(),
+                session,
+            };
+            if term_panel::cmd_history_push(&mut self.term.cmd_hist, entry) {
+                self.cmd_hist_save();
+            }
+        }
+    }
+
+    fn cmd_hist_path() -> PathBuf {
+        crate::yt::data_dir().join("command_history.json")
+    }
+
+    fn cmd_hist_ensure_loaded(&mut self) {
+        if self.term.cmd_hist_loaded {
+            return;
+        }
+        self.term.cmd_hist_loaded = true;
+        let path = Self::cmd_hist_path();
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<term_panel::CmdEntry>>(&text) {
+                self.term.cmd_hist = list;
+                return;
+            }
+        }
+        // 首次：用已有命令历史（shell 播种 + HapCD 记录）播种，
+        // 之后以 command_history.json 为准（删光不复活）。
+        self.term_ensure_history();
+        let seed: Vec<String> = self.term.history.clone();
+        for cmd in seed {
+            term_panel::cmd_history_push(
+                &mut self.term.cmd_hist,
+                term_panel::CmdEntry { cmd, ts: 0, session: String::new() },
+            );
+        }
+        self.cmd_hist_save();
+    }
+
+    fn cmd_hist_save(&self) {
+        let path = Self::cmd_hist_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string(&self.term.cmd_hist) {
+            let _ = std::fs::write(&path, text);
+        }
     }
 
     /// 当前键入行的历史建议（幽灵文本只显示剩余部分）。
@@ -9533,7 +9673,21 @@ impl App {
         match key {
             keyboard::Key::Named(Named::Enter) => {
                 let line = std::mem::take(&mut self.term.typed_line);
-                if self.store.auth.term_record_typed_history {
+                // echo-off 守卫：当前行像密码提示时绝不记录。
+                let pw_prompt = self
+                    .term
+                    .sessions
+                    .active()
+                    .map(|s| {
+                        s.term
+                            .all_lines()
+                            .iter()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .is_some_and(|l| term_panel::password_prompt_like(l))
+                    })
+                    .unwrap_or(false);
+                if self.store.auth.term_record_typed_history && !pw_prompt {
                     self.term_record_history(&line);
                 }
                 // 记录开关关时键入行不留内存（密码提示下键入的
@@ -11713,7 +11867,8 @@ impl App {
             button(icon(Icon::SidebarCollapse, 16.0))
                 .on_press(Message::ToggleSidebar)
                 .padding([4, 8])
-                .style(button::secondary),
+                // 0.15.5：与右端文件夹键同口径，静止纯图标、悬浮才胶囊
+                .style(nav_style(false)),
             text(sidebar_toggle_tooltip(self.sidebar_collapsed)).size(12),
             tooltip::Position::Bottom,
         )
@@ -11728,7 +11883,7 @@ impl App {
                 button(icon(Icon::Terminal, 14.0))
                     .on_press(Message::TermNewLocal)
                     .padding([4, 10])
-                    .style(button::secondary),
+                    .style(nav_style(false)),
                 text(format!("新建本地终端 {}T", cmd_key_label())).size(12),
                 tooltip::Position::Bottom,
             )
@@ -12003,10 +12158,27 @@ impl App {
         let canvas = stack![
             container(canvas).width(Fill).height(Fill),
             container(
-                button(icon(Icon::FileTransfer, 15.0))
-                    .padding(5)
-                    .style(ghost_style)
-                    .on_press(Message::FilesToggle),
+                column![
+                    tooltip(
+                        button(icon(Icon::FileTransfer, 15.0))
+                            .padding(5)
+                            .style(nav_style(self.store.auth.files_panel_open))
+                            .on_press(Message::FilesToggle),
+                        text("文件面板").size(12),
+                        tooltip::Position::Left,
+                    )
+                    .style(tooltip_style),
+                    tooltip(
+                        button(icon(Icon::History, 15.0))
+                            .padding(5)
+                            .style(nav_style(self.term.cmd_hist_open))
+                            .on_press(Message::CmdHistToggle),
+                        text("历史命令").size(12),
+                        tooltip::Position::Left,
+                    )
+                    .style(tooltip_style),
+                ]
+                .spacing(4),
             )
             .width(Fill)
             .align_x(iced::alignment::Horizontal::Right)
@@ -12041,6 +12213,15 @@ impl App {
             main_row = main_row.push(self.files_panel_handle());
             main_row = main_row.push(
                 container(self.files_panel_view())
+                    .width(Length::Fixed(
+                        self.store.auth.files_panel_width.clamp(220.0, 520.0),
+                    ))
+                    .height(Fill),
+            );
+        } else if self.term.cmd_hist_open {
+            main_row = main_row.push(self.files_panel_handle());
+            main_row = main_row.push(
+                container(self.cmd_hist_panel_view())
                     .width(Length::Fixed(
                         self.store.auth.files_panel_width.clamp(220.0, 520.0),
                     ))
@@ -12203,6 +12384,90 @@ impl App {
                 }),
         )
         .on_press(Message::FilesDragStart)
+        .into()
+    }
+
+    /// 历史命令面板（0.16.0，学 ShellRS/Navop）：搜索 + 新→旧
+    /// 列表；单击插入当前终端（不执行），▶/双击执行，复制/删除，
+    /// 清空需确认。与文件面板同槽互斥、同宽可拖。
+    fn cmd_hist_panel_view(&self) -> Element<'_, Message> {
+        let header = row![
+            text("历史命令").size(13),
+            space::horizontal(),
+            if self.term.cmd_hist_clear_confirm {
+                button(text("确认清空").size(11.5))
+                    .style(button::danger)
+                    .on_press(Message::CmdHistClearConfirm)
+            } else {
+                button(text("清空").size(11.5))
+                    .style(ghost_style)
+                    .on_press(Message::CmdHistClear)
+            },
+            button(icon(Icon::Close, 13.0))
+                .style(ghost_style)
+                .on_press(Message::CmdHistToggle),
+        ]
+        .spacing(4)
+        .align_y(iced::alignment::Vertical::Center);
+        let search = text_input("搜索历史命令…", &self.term.cmd_hist_query)
+            .on_input(Message::CmdHistQuery)
+            .size(INPUT_TEXT_SIZE)
+            .padding(INPUT_PADDING)
+            .width(Fill);
+        let indices = term_panel::cmd_history_filter(&self.term.cmd_hist, &self.term.cmd_hist_query);
+        let mut list = column![].spacing(1);
+        if indices.is_empty() {
+            list = list.push(
+                text(if self.term.cmd_hist.is_empty() {
+                    "还没有历史命令：在终端里执行过的命令会出现在这里。"
+                } else {
+                    "没有匹配的命令。"
+                })
+                .size(12),
+            );
+        }
+        for i in indices.into_iter().take(200) {
+            let e = &self.term.cmd_hist[i];
+            let meta = if e.ts > 0 {
+                let t = chrono::DateTime::from_timestamp(e.ts, 0)
+                    .map(|d| d.with_timezone(&chrono::Local).format("%m-%d %H:%M").to_string())
+                    .unwrap_or_default();
+                if e.session.is_empty() { t } else { format!("{t} · {}", e.session) }
+            } else {
+                e.session.clone()
+            };
+            let row_el = row![
+                button(
+                    column![
+                        text(e.cmd.clone()).size(12.5),
+                        text(meta).size(10.5),
+                    ]
+                    .spacing(1),
+                )
+                .style(menu_item_style)
+                .on_press(Message::CmdHistInsert(i))
+                .width(Fill),
+                button(icon(Icon::Play, 12.0))
+                    .style(ghost_style)
+                    .on_press(Message::CmdHistRun(i)),
+                button(text("复制").size(11))
+                    .style(ghost_style)
+                    .on_press(Message::CmdHistCopy(i)),
+                button(icon(Icon::Trash, 12.0))
+                    .style(ghost_style)
+                    .on_press(Message::CmdHistDelete(i)),
+            ]
+            .spacing(2)
+            .align_y(iced::alignment::Vertical::Center);
+            list = list.push(mouse_area(row_el).on_double_click(Message::CmdHistRun(i)));
+        }
+        container(
+            column![header, search, scrollable(list).height(Fill)]
+                .spacing(6)
+                .height(Fill),
+        )
+        .padding(8)
+        .height(Fill)
         .into()
     }
 
@@ -15793,6 +16058,41 @@ mod tests {
                 );
                 assert_eq!(hover.border.width, 0.0);
             }
+        }
+    }
+
+    #[test]
+    fn top_bar_icon_capsule_only_on_hover() {
+        // 0.15.5：顶栏纯图标键（侧栏开关/>_ 新建/rail 设置与主题）
+        // 走 nav_style(false)：静止透明、悬浮弱底胶囊，与右端文件
+        // 夹键一致；未选中会话标签容器静止透明无描边，选中保留胶囊。
+        for theme in [Theme::Light, Theme::Dark] {
+            let idle = nav_style(false)(&theme, button::Status::Active);
+            assert_eq!(
+                idle.background,
+                Some(iced::Background::Color(iced::Color::TRANSPARENT))
+            );
+            assert_eq!(idle.border.width, 0.0);
+            let hover = nav_style(false)(&theme, button::Status::Hovered);
+            assert_eq!(
+                hover.background,
+                Some(iced::Background::Color(
+                    theme.extended_palette().background.weak.color
+                ))
+            );
+            let tab_idle = session_tab_style(false)(&theme);
+            assert_eq!(
+                tab_idle.background,
+                Some(iced::Background::Color(iced::Color::TRANSPARENT))
+            );
+            assert_eq!(tab_idle.border.width, 0.0);
+            let tab_active = session_tab_style(true)(&theme);
+            assert_eq!(
+                tab_active.background,
+                Some(iced::Background::Color(
+                    theme.extended_palette().background.strong.color
+                ))
+            );
         }
     }
 

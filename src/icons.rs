@@ -134,6 +134,8 @@ pub enum Icon {
     Note,
     /// 大纲（0.11.0）：右侧面板轮廓 + 面板内标题行。
     Outline,
+    /// 历史命令（0.16.0）：时钟圆 + 指针 + 盘心点。
+    History,
 }
 
 impl Icon {
@@ -141,7 +143,7 @@ impl Icon {
     /// 只在测试里用：正常构建会报 dead_code，只给这个函数单独 allow，
     /// 不把整个模块 allow 回去。
     #[allow(dead_code)]
-    pub fn all() -> [Icon; 31] {
+    pub fn all() -> [Icon; 32] {
         [
             Icon::Download,
             Icon::Telegram,
@@ -174,6 +176,7 @@ impl Icon {
             Icon::Transfer,
             Icon::Note,
             Icon::Outline,
+            Icon::History,
         ]
     }
 }
@@ -501,6 +504,12 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
             Segment::Line(p(16.5, 8.5), p(18.5, 8.5)),
             Segment::Line(p(16.5, 12.0), p(18.5, 12.0)),
             Segment::Line(p(16.5, 15.5), p(18.5, 15.5)),
+        ],
+        Icon::History => vec![
+            Segment::Circle { center: p(12.0, 12.0), radius: 8.5 },
+            Segment::Line(p(12.0, 12.0), p(12.0, 7.5)),
+            Segment::Line(p(12.0, 12.0), p(15.5, 14.0)),
+            Segment::Dot { center: p(12.0, 12.0), radius: 1.0 },
         ],
     }
 }

@@ -97,14 +97,12 @@ jobs:
         shell: pwsh
         run: |
           $ver = "${{ github.ref_name }}" -replace '^v', ''
-          Write-Output "== package: zip stage, ver=$ver =="
           New-Item -ItemType Directory -Force -Path "HapCD-$ver" | Out-Null
           Copy-Item target/release/hapcd.exe "HapCD-$ver/hapcd.exe"
           Copy-Item -Recurse extension "HapCD-$ver/extension"
           Copy-Item assets/icon.png "HapCD-$ver/icon.png"
           Copy-Item assets/icon.ico "HapCD-$ver/icon.ico"
           Copy-Item README.md "HapCD-$ver/README.md"
-          Write-Output "== package: compress zip =="
           Compress-Archive -Path "HapCD-$ver" -DestinationPath "HapCD-$ver-windows-x86_64.zip" -Force
           # 安装包性质的 Inno Setup setup.exe（每用户安装免 UAC）
           New-Item -ItemType Directory -Force -Path stage | Out-Null
@@ -113,10 +111,7 @@ jobs:
           Copy-Item assets/icon.ico stage/icon.ico
           Copy-Item assets/icon.png stage/icon.png
           Copy-Item README.md stage/README.md
-          Write-Output "== package: stage installer inputs =="
-          Get-ChildItem -Recurse stage | Select-Object -ExpandProperty FullName
           Copy-Item packaging/windows/hapcd.iss .
-          Write-Output "== package: check_iss =="
           python packaging/windows/check_iss.py
           if ($LASTEXITCODE -ne 0) { throw "check_iss.py failed" }
           $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
@@ -127,8 +122,6 @@ jobs:
             $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe", "C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) { throw "ISCC.exe not found on runner" }
-          Write-Output "== package: ISCC at $iscc =="
-          & $iscc /? | Select-Object -First 3
           $isl = Join-Path (Split-Path $iscc) 'Languages\ChineseSimplified.isl'
           if (-not (Test-Path $isl)) {
             Write-Output "ChineseSimplified.isl missing, downloading official translation"
@@ -137,18 +130,10 @@ jobs:
               curl.exe -fL --ssl-revoke-best-effort -o $isl $u
               if ($LASTEXITCODE -eq 0 -and (Test-Path $isl)) { $ok = $true; break }
             }
-            if (-not $ok) { Write-Output "ChineseSimplified.isl unavailable, building English-only" }
+            if (-not $ok) { throw "ChineseSimplified.isl download failed" }
           }
-          $withChinese = Test-Path $isl
-          if ($withChinese) { Write-Output "== package: isl present ($((Get-Item $isl).Length) bytes), compiling with Chinese ==" }
-          if ($withChinese) { & $iscc "/DMyAppVersion=$ver" /DWithChinese hapcd.iss } else { & $iscc "/DMyAppVersion=$ver" hapcd.iss }
-          if ($LASTEXITCODE -ne 0 -and $withChinese) {
-            Write-Output "== package: ISCC with Chinese failed ($LASTEXITCODE), retrying English-only =="
-            & $iscc "/DMyAppVersion=$ver" hapcd.iss
-          }
+          & $iscc "/DMyAppVersion=$ver" hapcd.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
-          Write-Output "== package: setup.exe produced =="
-          Get-Item "HapCD-$ver-windows-x86_64-setup.exe" | Select-Object Name, Length
           if (-not (Test-Path "HapCD-$ver-windows-x86_64-setup.exe")) { throw "setup.exe not produced" }
 
       - name: Upload build artifact

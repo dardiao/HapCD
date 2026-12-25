@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "hapcd"
-version = "0.15.4"
+version = "0.16.1"
 edition = "2021"
 description = "HapCD：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
 license = "MIT"
@@ -72,6 +72,10 @@ argon2 = "0.6"
 chacha20poly1305 = "0.11"
 regex = "1"
 ssh-key = { version = "0.7.0-rc.12", features = ["ed25519", "p256", "p384", "rsa", "getrandom"] }
+
+[target.'cfg(unix)'.dependencies]
+# 抬 RLIMIT_NOFILE 软上限（0.16.1，src/fdlimit.rs）；已在 lock 里
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # Windows 终端收尾（0.8.15）：枚举本进程的 conhost 子进程并在

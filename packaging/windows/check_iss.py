@@ -17,7 +17,7 @@ for src, repo in stage_map.items():
     if src not in iss: errs.append(f"iss missing source {src}")
     if repo and not (root / repo).exists(): errs.append(f"repo file missing {repo}")
 ver = re.search(r'#define MyAppVersion "([\d.]+)"', iss)
-cargo = re.search(r'^version = "([\d.]+)"', (root/"Cargo.toml").read_text(encoding="utf-8"), re.M)
+cargo = re.search(r'^version = "([\d.]+)"', (root/"Cargo.toml").read_text(), re.M)
 if not ver or not cargo or ver.group(1) != cargo.group(1):
     errs.append(f"iss default version {ver and ver.group(1)} != Cargo {cargo and cargo.group(1)}")
 print("\n".join(errs) if errs else "iss check OK")

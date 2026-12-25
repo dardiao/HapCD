@@ -337,6 +337,61 @@ pub fn recording_file_name(session_name: &str, stamp: &str) -> String {
     format!("{safe}-{stamp}.cast")
 }
 
+
+// ---------------- 历史命令面板（0.16.0） ----------------
+
+/// 历史命令条目：命令 + 记录时间（unix 秒，0=播种无时间）+ 会话名。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CmdEntry {
+    pub cmd: String,
+    #[serde(default)]
+    pub ts: i64,
+    #[serde(default)]
+    pub session: String,
+}
+
+pub const CMD_HISTORY_MAX: usize = 500;
+
+/// 并入一条：去空、连续重复不入、超上限丢最旧。
+pub fn cmd_history_push(list: &mut Vec<CmdEntry>, entry: CmdEntry) -> bool {
+    let cmd = entry.cmd.trim().to_string();
+    if cmd.is_empty() {
+        return false;
+    }
+    if list.last().map(|e| e.cmd.as_str()) == Some(cmd.as_str()) {
+        return false;
+    }
+    list.push(CmdEntry { cmd, ..entry });
+    if list.len() > CMD_HISTORY_MAX {
+        let drop = list.len() - CMD_HISTORY_MAX;
+        list.drain(..drop);
+    }
+    true
+}
+
+/// 搜索过滤：返回命中下标（新→旧），大小写不敏感子串。
+pub fn cmd_history_filter(list: &[CmdEntry], query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    list.iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, e)| q.is_empty() || e.cmd.to_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 密码提示判定（echo-off 守卫）：当前行像在等输密码时，
+/// 键入内容绝不进历史。覆盖 sudo/ssh/通用 password/passphrase
+/// 与中文「密码」提示（行尾冒号或含 password 字样）。
+pub fn password_prompt_like(line: &str) -> bool {
+    let l = line.trim().to_lowercase();
+    if l.is_empty() {
+        return false;
+    }
+    (l.contains("password") || l.contains("passphrase") || l.contains("密码"))
+        && (l.ends_with(':') || l.ends_with('：') || l.contains("for "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +535,34 @@ mod tests {
             recording_file_name("root@host:22", "20261224-235500"),
             "root@host_22-20261224-235500.cast"
         );
+    }
+
+    #[test]
+    fn cmd_history_push_dedupe_cap_filter() {
+        let mut list = Vec::new();
+        assert!(cmd_history_push(&mut list, CmdEntry { cmd: "ls".into(), ts: 1, session: "本地".into() }));
+        assert!(!cmd_history_push(&mut list, CmdEntry { cmd: "ls".into(), ts: 2, session: String::new() }), "连续重复不入");
+        assert!(!cmd_history_push(&mut list, CmdEntry { cmd: "  ".into(), ts: 3, session: String::new() }));
+        assert!(cmd_history_push(&mut list, CmdEntry { cmd: "Git Status".into(), ts: 4, session: String::new() }));
+        assert_eq!(cmd_history_filter(&list, "git"), vec![1]);
+        assert_eq!(cmd_history_filter(&list, ""), vec![1, 0], "新到旧");
+        for i in 0..600 {
+            cmd_history_push(&mut list, CmdEntry { cmd: format!("cmd{i}"), ts: i, session: String::new() });
+        }
+        assert_eq!(list.len(), CMD_HISTORY_MAX);
+        let json = serde_json::to_string(&list).unwrap();
+        let back: Vec<CmdEntry> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, list, "落盘往返");
+    }
+
+    #[test]
+    fn password_prompt_guard() {
+        assert!(password_prompt_like("[sudo] password for gnotihz:"));
+        assert!(password_prompt_like("user@host's password:"));
+        assert!(password_prompt_like("Enter passphrase for key '/home/x/.ssh/id':"));
+        assert!(password_prompt_like("请输入密码："));
+        assert!(!password_prompt_like("gnotihz@Mac ~ %"));
+        assert!(!password_prompt_like("echo password"));
+        assert!(!password_prompt_like(""));
     }
 }

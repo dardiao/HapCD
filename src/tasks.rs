@@ -87,6 +87,21 @@ impl GuiTask {
     }
 }
 
+/// 还会不会自动重试（决定失败通知是否该弹：中间失败不弹，最终才弹）。
+pub(crate) fn will_auto_retry(auto_retries: usize, max_retries: usize, infinite: bool) -> bool {
+    infinite || auto_retries < max_retries
+}
+
+/// 恢复任务的 auto_retries：已失败且非无限重试 → 视为耗尽（防每次启动
+/// 自动重下+重复通知）；其余保留存盘值。手动重试清零不受影响。
+pub(crate) fn restored_auto_retries(status: &str, saved: usize, max_retries: usize, infinite: bool) -> usize {
+    if status == "失败" && !infinite {
+        saved.max(max_retries)
+    } else {
+        saved
+    }
+}
+
 /// GUI 任务持久化（~/.hapcd/gui_tasks.json）：只存重建任务要的字段，
 /// 速度/计时这些运行时状态不存；下着的下次打开变“排队”。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +124,8 @@ struct GuiTaskSave {
     deleted_at: Option<u64>,
     #[serde(default)]
     created_at: u64,
+    #[serde(default)]
+    auto_retries: usize,
 }
 
 pub(crate) fn gui_tasks_path() -> PathBuf {
@@ -300,6 +317,14 @@ impl TaskStore {
                     t.created_at = s.created_at;
                     t.error = s.error;
                     t.checksum = s.checksum;
+                    // 0.16.1：恢复的「失败」任务视为自动重试已耗尽，不再每次
+                    // 启动自动重下+弹失败通知（paste-a.zip 误报根因：failed_at
+                    // 不落盘为 None、auto_retries 重置 0，泵立刻重试）。
+                    // 无限重试开着的照旧；手动重试会清零。
+                    t.auto_retries = restored_auto_retries(&t.status, s.auto_retries, auth.max_retries, auth.infinite_retry);
+                    if t.status == "失败" {
+                        t.failed_at = Some(Instant::now());
+                    }
                     tasks.push(t);
                 }
             }
@@ -489,6 +514,7 @@ impl TaskStore {
                     deleted: t.deleted,
                     deleted_at: t.deleted_at,
                     created_at: t.created_at,
+                    auto_retries: t.auto_retries,
                 })
                 .collect()
         };
@@ -1019,7 +1045,10 @@ impl TaskStore {
                                 log.lock()
                                     .unwrap()
                                     .push(format!("失败：{}（{}）", task.url, e));
-                                if auth.desktop_notify {
+                                // 只在自动重试耗尽的最终失败才通知，中间重试失败不弹
+                                if auth.desktop_notify
+                                    && !will_auto_retry(task.auto_retries, auth.max_retries, auth.infinite_retry)
+                                {
                                     let name = out_path
                                         .file_name()
                                         .map(|s| s.to_string_lossy().to_string())
@@ -1491,7 +1520,7 @@ pub fn task_display_name(t: &GuiTask) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_filename;
+    use super::{restored_auto_retries, sanitize_filename, will_auto_retry};
 
     #[test]
     fn sanitize_normal_names_unchanged() {
@@ -1564,5 +1593,23 @@ mod tests {
         // 刚好 255 不动
         let exact = format!("{}.mp4", "d".repeat(251));
         assert_eq!(sanitize_filename(&exact), exact);
+    }
+    #[test]
+    fn failure_notify_only_when_retries_exhausted() {
+        // 中间自动重试失败不通知，最终失败才通知
+        assert!(will_auto_retry(0, 3, false));
+        assert!(will_auto_retry(2, 3, false));
+        assert!(!will_auto_retry(3, 3, false));
+        assert!(will_auto_retry(99, 3, true));
+    }
+
+    #[test]
+    fn restored_failed_task_retries_exhausted() {
+        // 老存档 auto_retries=0 的失败任务恢复后视为耗尽，不再每次启动重下
+        assert_eq!(restored_auto_retries("失败", 0, 3, false), 3);
+        assert_eq!(restored_auto_retries("失败", 5, 3, false), 5);
+        assert_eq!(restored_auto_retries("失败", 0, 3, true), 0);
+        assert_eq!(restored_auto_retries("已暂停", 1, 3, false), 1);
+        assert_eq!(restored_auto_retries("完成", 0, 3, false), 0);
     }
 }
