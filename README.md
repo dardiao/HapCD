@@ -35,9 +35,13 @@ cargo build --release
 - Mac：链接器或 `xcrun` 报错时装 Xcode 命令行工具（`xcode-select --install`）；YouTube 和流媒体合并需要 yt-dlp + ffmpeg。
 - Windows：原生 Rust + MSVC（不是 WSL2），`set RUSTFLAGS=-C target-feature=+crt-static`；exe 图标由 build.rs 嵌 `assets/icon.ico`。
 
-### macOS 应用包（CI）
+### 安装包（CI，推荐）
 
-推 `v*` tag，GitHub Actions 自动编 macOS Apple Silicon 的 `HapCD.app`（双击打开，不弹终端）和 Windows x64 包，挂到 GitHub Release 上。第一次打开如果系统提示无法验证开发者，右键点 HapCD.app → 打开，点一次就行；也可以把 HapCD.app 拖进“应用程序”文件夹。
+推 `v*` tag，GitHub Actions 自动编双平台安装包挂到 GitHub Release 上：
+
+- **macOS（Apple Silicon）**：下载 `HapCD-<版本>-macos-aarch64.dmg`，打开后把 `HapCD.app` 拖进「应用程序」文件夹。没有 Apple 开发者证书签名/公证，第一次打开如果系统提示无法验证开发者，右键点 HapCD.app → 打开，点一次就行。
+- **Windows（x64）**：下载 `HapCD-<版本>-windows-x86_64-setup.exe` 双击安装。每用户安装到 `%LOCALAPPDATA%\Programs\HapCD`，不用管理员权限，带开始菜单快捷方式（桌面快捷方式可选）和卸载程序；支持静默安装（`/VERYSILENT`）。没有代码签名证书，SmartScreen 可能提示未知发布者，点「更多信息 → 仍要运行」。
+- 两个平台也保留便携 zip（`...-macos-aarch64.zip` / `...-windows-x86_64.zip`），解压即用。数据都在 `~/.hapcd`，安装/卸载/覆盖升级都不动数据。
 
 ## 使用
 
@@ -171,6 +175,7 @@ GUI 启动 4 秒后自动查一次，之后每 6 小时查一次（设置 → �
 
 ## 版本历史（摘）
 
+- **0.15.2**：双平台发安装包性质的包（用户要求）：macOS 新增 `.dmg`（HapCD.app + Applications 快捷方式拖装，ad-hoc 全包签名），Windows 新增 Inno Setup `setup.exe`（每用户安装免 UAC、开始菜单/可选桌面快捷方式、卸载程序、运行中覆盖升级由 Restart Manager 关旧版、支持静默安装）；两平台便携 zip 保留，Release 资产由 4 个变 6 个（含 2 个源码包）。无开发者证书，Gatekeeper/SmartScreen 首次提示照 README 说明放行。
 - **0.15.1**：应用图标 V3 定稿（用户确认）：圆环顶部断开露出深海蓝底色，绿色下载箭头从缺口穿入，白色终端 `>_` 移进圆环内与箭头同轴，中心小孔环去掉，箭头与终端加粗保小尺寸可辨。icon.png（1600）/icon-256/icon.ico（7 尺寸）/HapCD.icns/扩展图标（128）全套重出，程序内 canvas 标志同步。注意图标缓存：macOS Dock 旧图标可能残留，把 HapCD.app 重新拷进「应用程序」或重启 Dock 刷新；Windows 任务栏同理重新固定。
 - **0.15.0**：关键字高亮设置重做（参照 ShellRS 形态，代码自写）。设置「关键字高亮」常规/预览/规则（N）三子页：常规总开关（全屏程序 vim/less/tmux 里不高亮）；预览用当前终端主题实时上色示例日志；规则表启用/正则表达式/备注/颜色（色块+hex）/通知/删除，↑↓ 调序，规则从上到下应用、先命中赢，不合法正则与颜色标红。默认播种 11 条规则（错误/成功/警告/IPv4/IPv6/MAC/unspec/带单位大小/日期时间/时间/数字），已有自定义规则保留、删光不复活；老子串规则本身是合法正则语义不变。勾选通知的规则在看不到该终端时命中弹系统通知（10 秒限频）。正则只在规则变更时编译一次。
 - **0.14.4**：下载列表清理（用户标注）。大小列只显示实际已下载容量（单值一行，不再与总大小比照），列加宽；下载侧栏底部“全局限速”框去除（限速设置仍在设置·下载）；新建下载按钮只保留侧栏顶部一处，空态等其他位置的同名按钮去除。含 0.14.3 全部内容。
