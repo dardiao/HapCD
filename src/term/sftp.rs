@@ -909,7 +909,7 @@ impl Worker {
 
     async fn stat(&mut self, path: &str) -> Result<RemoteStat, String> {
         self.ensure_sftp().await?;
-        let sftp = self.sftp.as_ref().expect("ensured");
+        let sftp = self.sftp.as_ref().ok_or_else(|| "SFTP 通道未打开，请重试".to_string())?;
         let meta = sftp
             .metadata(path.to_string())
             .await
@@ -927,7 +927,7 @@ impl Worker {
             ));
         }
         self.ensure_sftp().await?;
-        let sftp = self.sftp.as_ref().expect("ensured");
+        let sftp = self.sftp.as_ref().ok_or_else(|| "SFTP 通道未打开，请重试".to_string())?;
         let mut file = sftp.open(path.to_string()).await.map_err(|e| format!("打开远程文件失败：{e}"))?;
         let mut bytes = Vec::with_capacity(stat.size as usize);
         let mut buf = vec![0u8; CHUNK];
@@ -944,7 +944,7 @@ impl Worker {
 
     async fn write_file(&mut self, path: &str, bytes: &[u8]) -> Result<RemoteStat, String> {
         self.ensure_sftp().await?;
-        let sftp = self.sftp.as_ref().expect("ensured");
+        let sftp = self.sftp.as_ref().ok_or_else(|| "SFTP 通道未打开，请重试".to_string())?;
         let part = format!("{path}.hapcd-edit");
         {
             let mut file = sftp
@@ -960,7 +960,7 @@ impl Worker {
 
     async fn fs_op(&mut self, op: &FsOp) -> Result<(), String> {
         self.ensure_sftp().await?;
-        let sftp = self.sftp.as_ref().expect("ensured");
+        let sftp = self.sftp.as_ref().ok_or_else(|| "SFTP 通道未打开，请重试".to_string())?;
         match op {
             FsOp::Mkdir(path) => sftp
                 .create_dir(path.clone())
@@ -1002,7 +1002,7 @@ impl Worker {
 
     async fn list_dir_once(&mut self, path: &str) -> Result<Vec<RemoteEntry>, String> {
         self.ensure_sftp().await?;
-        let sftp = self.sftp.as_ref().expect("ensured");
+        let sftp = self.sftp.as_ref().ok_or_else(|| "SFTP 通道未打开，请重试".to_string())?;
         let read_dir = sftp
             .read_dir(path.to_string())
             .await
@@ -1367,7 +1367,7 @@ impl Worker {
         remote: &str,
         local_target: &Path,
     ) -> Result<Vec<Item>, String> {
-        let sftp = self.sftp.as_ref().expect("ensured");
+        let sftp = self.sftp.as_ref().ok_or_else(|| "SFTP 通道未打开，请重试".to_string())?;
         let metadata = sftp
             .symlink_metadata(remote.to_string())
             .await
@@ -1462,7 +1462,7 @@ impl Worker {
                 }
             }
         }
-        let sftp = self.sftp.as_ref().expect("ensured");
+        let sftp = self.sftp.as_ref().ok_or_else(|| "SFTP 通道未打开，请重试".to_string())?;
         let mut remote_file = sftp
             .open(item.source.clone())
             .await
@@ -1527,7 +1527,7 @@ impl Worker {
         started: Instant,
         last_emit: &mut Instant,
     ) -> Result<Outcome, String> {
-        let sftp = self.sftp.as_ref().expect("ensured");
+        let sftp = self.sftp.as_ref().ok_or_else(|| "SFTP 通道未打开，请重试".to_string())?;
         let target_exists = sftp.try_exists(item.target.clone()).await.unwrap_or(false);
         if target_exists && mode == Attempt::Normal {
             return Ok(Outcome::Conflict);

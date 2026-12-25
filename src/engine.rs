@@ -261,7 +261,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// 默认 User-Agent（GUI 设置里可以改）
-pub const DEFAULT_UA: &str = "HapCD/0.16.2";
+pub const DEFAULT_UA: &str = "HapCD/1.0.0";
 
 /// 向服务器要 Content-Disposition 里的文件名：先 HEAD，拿不到再 GET Range 0-0。
 /// 很多下载站的链接本身没文件名（比如 /1109824?module=download…），真名只在响应头里。
@@ -454,11 +454,50 @@ pub async fn download(
     ua: Option<&str>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<PathBuf> {
+    // 单写者（0.16.7）：同一输出文件同时只许一个下载在写。
+    // 重复任务双开时两边抢同一个 .part，一边截断/改名另一边就
+    // 「打开 .part 文件失败」；现在第二个立刻明说失败，不踩文件。
+    let _guard = ActiveOutput::claim(out)?;
+    // 输出目录不存在先建（分类目录/自定义目录被删时 .part 打不开）
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("建下载目录失败：{}", parent.display()))?;
+    }
     download_inner(
         url, out, threads, progress_cb, limiter, auth, ua, cancel,
         READ_TIMEOUT, CONNECT_TIMEOUT,
     )
     .await
+}
+
+/// 正在写的输出文件登记表（进程内）：claim 成功才许下，Drop 注销。
+static ACTIVE_OUTPUTS: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+    std::sync::Mutex::new(None);
+
+struct ActiveOutput(PathBuf);
+
+impl ActiveOutput {
+    fn claim(out: &Path) -> Result<Self> {
+        let key = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+        let mut g = ACTIVE_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+        let set = g.get_or_insert_with(Default::default);
+        if !set.insert(key.clone()) {
+            return Err(anyhow::anyhow!(
+                "同一文件正在下载中，不重复下载：{}",
+                out.display()
+            ));
+        }
+        Ok(ActiveOutput(key))
+    }
+}
+
+impl Drop for ActiveOutput {
+    fn drop(&mut self) {
+        let mut g = ACTIVE_OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = g.as_mut() {
+            set.remove(&self.0);
+        }
+    }
 }
 
 /// download 本体；超时参数化只为测试注入短超时，生产走上面的常量。

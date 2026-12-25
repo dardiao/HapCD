@@ -1413,21 +1413,16 @@ async fn handle_command(shared: &Arc<Mutex<Shared>>, req: Value) {
                     return;
                 }
             }
-            let token = {
-                let s = shared.lock().await;
-                // LoginToken 不能 Clone，这里先借出来用完再还回去的办法行不通：
-                // sign_in 要 &LoginToken，用完还留在 state 里也没用，直接 take 出来。
-                // （take 后如果失败，下次要重新发验证码，这跟 Telegram 的流程一致。）
-                s.login_token.is_some()
-            };
-            if !token {
-                emit_err("sign_in", "请先点“发送验证码”".to_string());
-                return;
-            }
-            // 把 token 取出来（用完即弃，失败了要重新发码）
+            // LoginToken 不能 Clone：一次加锁直接 take（用完即弃，失败了
+            // 要重新发码，这跟 Telegram 的流程一致）。旧写法先查 is_some
+            // 再二次加锁 take，两步之间 token 被清掉就会 unwrap panic。
             let login_token = {
                 let mut s = shared.lock().await;
-                s.login_token.take().unwrap()
+                s.login_token.take()
+            };
+            let Some(login_token) = login_token else {
+                emit_err("sign_in", "请先点“发送验证码”".to_string());
+                return;
             };
             match client.sign_in(&login_token, &code).await {
                 Ok(_) => {

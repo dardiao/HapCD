@@ -18,6 +18,8 @@
 mod engine;
 mod fdlimit;
 mod gui;
+// 单实例锁（0.16.9）：禁止多开，GUI/serve 先拿锁。
+mod instance;
 mod tasks;
 mod hf;
 // 图标模块（0.6.0）：gui.rs 的图标轨 / 终端页按钮都在用 icon()。
@@ -425,6 +427,7 @@ fn launch_gui_no_console() {
         }
         // 起子进程失败：退回当前进程开 GUI（会留黑框，但至少能用）。
     }
+    let _instance = instance::acquire_or_exit("gui");
     if let Err(e) = gui::run_gui() {
         eprintln!("打开图形界面失败：{:?}", e);
         std::process::exit(1);
@@ -482,6 +485,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(args.command, Some(Command::Gui)) {
+        let _instance = instance::acquire_or_exit("gui");
         gui::run_gui()?;
         return Ok(());
     }
@@ -615,7 +619,12 @@ async fn async_main(args: Args) -> Result<()> {
             // 到不了这里：main() 里已提前处理。
             unreachable!("GUI 在 main() 里已提前处理，不会进 runtime");
         }
-        Some(Command::Serve { port }) => serve::run_serve(port).await,
+        Some(Command::Serve { port }) => {
+            // serve 占 8472，和 GUI 内置嗅探服务同口：同样单实例，
+            // GUI 在跑时单独 serve 直接退出，不抢端口、不重复建任务。
+            let _instance = instance::acquire_or_exit("serve");
+            serve::run_serve(port).await
+        }
         Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser, cookies }) => {
             // 命令行给了 Cookie 就只按给的来（浏览器那档失败再回落直连）；
             // 没给就用 GUI 里设好存在 ~/.hapcd/settings.json 的解锁策略（默认自动：
@@ -660,8 +669,12 @@ async fn async_main(args: Args) -> Result<()> {
             }
         }
         None => {
-            // 到不了 None 分支：无参数时 main() 已提前打开 GUI。
-            let url = args.url.expect("无参数时已在 main() 里打开 GUI");
+            // 无参数时 main() 已提前打开 GUI；这里仍不 panic，
+            // 参数组合异常时给用法提示并以错误退出。
+            let Some(url) = args.url.clone() else {
+                eprintln!("用法：hapcd <URL>（不带参数打开图形界面，--help 看全部命令）");
+                std::process::exit(2);
+            };
             let mut out: PathBuf = match &args.output {
                 Some(p) => p.clone(),
                 None => PathBuf::from(filename_from_url(&url)),

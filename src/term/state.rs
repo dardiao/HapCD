@@ -337,7 +337,7 @@ impl TermState {
         self.parser.advance(&mut self.term, bytes);
         // Output keeps the cursor solid; blinking resumes from here.
         self.blink_epoch = Instant::now();
-        self.stamp_new_lines(old_history);
+        self.stamp_new_lines(old_history, bytes);
         self.version = self.version.wrapping_add(1);
     }
 
@@ -346,7 +346,7 @@ impl TermState {
     /// timestamps display option is on. A history shrink inside a
     /// feed (CSI 3J clear, RIS) renumbers every line, so the map
     /// restarts instead of pointing at the wrong lines.
-    fn stamp_new_lines(&mut self, old_history: usize) {
+    fn stamp_new_lines(&mut self, old_history: usize, bytes: &[u8]) {
         if !self.display_opts.timestamps {
             return;
         }
@@ -354,6 +354,28 @@ impl TermState {
         if history < old_history {
             self.line_timestamps.clear();
             self.stamped_through = -1;
+        } else if history == old_history
+            && history > 0
+            && history >= self.scrollback
+        {
+            // History is full: lines scrolled in during this feed
+            // pushed the oldest out and every absolute index
+            // shifted down. Without shifting the stamp keys the
+            // watermark (hi <= stamped_through) would block all
+            // future stamps and labels would point at wrong
+            // lines. Newline count approximates lines scrolled.
+            let dropped = bytes.iter().filter(|b| **b == b'\n').count() as i64;
+            if dropped > 0 {
+                self.line_timestamps = self
+                    .line_timestamps
+                    .drain()
+                    .filter_map(|(abs, ts)| {
+                        let abs = abs - dropped;
+                        (abs >= 0).then_some((abs, ts))
+                    })
+                    .collect();
+                self.stamped_through -= dropped;
+            }
         }
         // Prune lines dropped from the top of a full history.
         let retained = (history + self.rows as usize) as i64;
@@ -440,10 +462,15 @@ impl TermState {
             return;
         }
         let blink_was = self.display_opts.cursor_blink;
+        let timestamps_was = self.display_opts.timestamps;
         self.display_opts = opts;
         if !opts.timestamps {
             self.line_timestamps.clear();
             self.stamped_through = -1;
+        } else if !timestamps_was {
+            // Switching on: stamp existing lines now, don't wait
+            // for the next output feed (0.16.12).
+            self.stamp_visible_now();
         }
         if opts.cursor_blink && !blink_was {
             self.blink_epoch = Instant::now();
@@ -495,37 +522,78 @@ impl TermState {
         }
     }
 
-    /// Gutter label per visible row (`rows` entries), for the GUI to
-    /// draw left of the grid when line numbers and/or timestamps are
-    /// enabled (the GUI reserves the gutter width and shrinks cols
-    /// accordingly). Line number = absolute line index + 1 (1 =
-    /// oldest retained history line; stable while scrolling, grows
-    /// as new output arrives). Timestamp = first-appeared local
-    /// "HH:MM:SS" when known. Both on: `"<num> <time>"`; a row with
-    /// neither part (options off, or timestamp unknown and numbers
-    /// off) is `None`.
-    pub fn gutter_labels(&self) -> Vec<Option<String>> {
+    /// Gutter parts per visible row: (line number, timestamp),
+    /// each `None` when its option is off, the timestamp is
+    /// unknown, or the row has no content. Line number =
+    /// absolute line index + 1 (stable while scrolling);
+    /// timestamp = first-appeared local "HH:MM:SS". The GUI
+    /// draws one compact gutter (0.16.12): the old single
+    /// "num HH:MM:SS" label in one 92px column wrapped at the
+    /// space and the time fell below the fixed row height —
+    /// numbers showed, the timestamp column looked black.
+    pub fn gutter_parts(&self) -> Vec<(Option<String>, Option<String>)> {
         let history = self.term.grid().history_size() as i64;
         let offset = self.term.grid().display_offset() as i64;
+        // Only lines with content get a number/timestamp; empty
+        // viewport rows stay blank (0.16.12 restyle — numbering
+        // every blank row made a huge labelled black column).
+        let mut has_content = vec![false; self.rows as usize];
+        for indexed in self.term.renderable_content().display_iter {
+            let row = indexed.point.line.0 + offset as i32;
+            if row >= 0
+                && (row as usize) < has_content.len()
+                && indexed.cell.c != ' '
+                && indexed.cell.c != '\0'
+            {
+                has_content[row as usize] = true;
+            }
+        }
         (0..self.rows as i64)
             .map(|row| {
+                if !has_content[row as usize] {
+                    return (None, None);
+                }
                 let abs = history - offset + row;
-                let mut parts: Vec<String> = Vec::new();
-                if self.display_opts.line_numbers {
-                    parts.push((abs + 1).to_string());
-                }
-                if self.display_opts.timestamps {
-                    if let Some(ts) = self.line_timestamps.get(&abs) {
-                        parts.push(ts.clone());
-                    }
-                }
-                if parts.is_empty() {
-                    None
+                let num = self
+                    .display_opts
+                    .line_numbers
+                    .then(|| (abs + 1).to_string());
+                let ts = if self.display_opts.timestamps {
+                    self.line_timestamps.get(&abs).cloned()
                 } else {
-                    Some(parts.join(" "))
-                }
+                    None
+                };
+                (num, ts)
             })
             .collect()
+    }
+
+    /// Stamp every line up to the cursor with the current time
+    /// (only lines not stamped yet). Called when timestamps are
+    /// switched on and after a reflow resize cleared the map, so
+    /// existing output shows times immediately instead of waiting
+    /// for the next feed (0.16.12).
+    fn stamp_visible_now(&mut self) {
+        if !self.display_opts.timestamps
+            || self
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            return;
+        }
+        let history = self.term.grid().history_size() as i64;
+        let cursor_row = self.term.renderable_content().cursor.point.line.0;
+        if cursor_row < 0 {
+            return;
+        }
+        let hi = history + cursor_row as i64;
+        let now = chrono::Local::now().format("%H:%M:%S").to_string();
+        for abs in 0..=hi {
+            self.line_timestamps
+                .entry(abs)
+                .or_insert_with(|| now.clone());
+        }
+        self.stamped_through = self.stamped_through.max(hi);
     }
 
     /// DECSET 2026 synchronized-output timeout: if a program opened a
@@ -597,9 +665,16 @@ impl TermState {
             self.line_timestamps.clear();
             self.stamped_through = -1;
         }
+        let cleared_stamps = cols != self.cols;
         self.cols = cols;
         self.rows = rows;
         self.term.resize(TermSize::new(cols as usize, rows as usize));
+        if cleared_stamps {
+            // Restamp visible lines immediately (0.16.12): a
+            // resize (e.g. toggling the gutter itself) must not
+            // blank the timestamp column until new output.
+            self.stamp_visible_now();
+        }
         self.refresh_query();
         self.version = self.version.wrapping_add(1);
     }
@@ -1472,31 +1547,103 @@ mod tests {
     }
 
     #[test]
-    fn gutter_labels_numbers_and_timestamps() {
+    fn gutter_parts_numbers_and_timestamps() {
         let mut term = TermState::new(10, 3);
         term.feed(b"a\r\nb\r\nc\r\nd\r\n");
-        // Options off: all None, one per row.
-        assert_eq!(term.gutter_labels(), vec![None, None, None]);
+        // Options off: all blank, one per row.
+        assert_eq!(
+            term.gutter_parts(),
+            vec![(None, None), (None, None), (None, None)]
+        );
         term.set_display_opts(TermDisplayOpts {
             line_numbers: true,
             timestamps: true,
             ..TermDisplayOpts::default()
         });
-        term.feed(b"e\r\n");
-        let labels = term.gutter_labels();
-        assert_eq!(labels.len(), 3);
+        term.feed(b"e");
+        let parts = term.gutter_parts();
+        assert_eq!(parts.len(), 3);
         // Absolute numbers increase downwards; stamped rows carry HH:MM:SS.
-        let nums: Vec<i64> = labels
+        let nums: Vec<i64> = parts
             .iter()
-            .map(|l| l.as_ref().unwrap().split(' ').next().unwrap().parse().unwrap())
+            .map(|(n, _)| n.as_ref().unwrap().parse().unwrap())
             .collect();
         assert_eq!(nums, vec![nums[0], nums[0] + 1, nums[0] + 2]);
-        assert!(labels.iter().any(|l| l.as_ref().unwrap().len() > 9), "{labels:?}");
+        assert!(
+            parts.iter().any(|(_, t)| t.as_ref().is_some_and(|t| t.len() == 8)),
+            "{parts:?}"
+        );
         // Scrolled back: numbers shift down by the offset.
         term.scroll_lines(1);
-        let back = term.gutter_labels();
-        let back0: i64 = back[0].as_ref().unwrap().split(' ').next().unwrap().parse().unwrap();
+        let back = term.gutter_parts();
+        let back0: i64 = back[0].0.as_ref().unwrap().parse().unwrap();
         assert_eq!(back0, nums[0] - 1);
+    }
+
+    #[test]
+    fn timestamps_stamp_existing_lines_on_enable_and_resize() {
+        // 0.16.12: enabling timestamps must stamp lines already
+        // on screen immediately (no waiting for next output),
+        // gutter_parts splits number/time for the two-column
+        // render, and a reflow resize restamps instead of
+        // blanking the column.
+        let mut term = TermState::new(20, 4);
+        term.feed(b"one\r\ntwo\r\nthree\r\n");
+        term.set_display_opts(TermDisplayOpts {
+            line_numbers: true,
+            timestamps: true,
+            ..TermDisplayOpts::default()
+        });
+        let parts = term.gutter_parts();
+        assert_eq!(parts.len(), 4);
+        for (num, ts) in &parts[..3] {
+            assert!(num.is_some(), "{parts:?}");
+            let ts = ts.as_ref().expect("existing line stamped on enable");
+            assert_eq!(ts.len(), 8, "HH:MM:SS: {ts}");
+            assert_eq!(&ts[2..3], ":");
+            assert_eq!(&ts[5..6], ":");
+        }
+        // Resize (cols change clears stamps) restamps at once.
+        term.resize(30, 4);
+        let parts = term.gutter_parts();
+        assert!(
+            parts[..3].iter().all(|(_, ts)| ts.is_some()),
+            "resize must not blank timestamps: {parts:?}"
+        );
+        // Scrollback lines keep their stamps when scrolled back.
+        for i in 0..10 {
+            term.feed(format!("line{i}\r\n").as_bytes());
+        }
+        term.scroll_lines(5);
+        let parts = term.gutter_parts();
+        assert!(
+            parts.iter().any(|(_, ts)| ts.is_some()),
+            "scrollback timestamps: {parts:?}"
+        );
+        // Empty viewport rows get neither number nor timestamp.
+        let mut sparse = TermState::new(20, 6);
+        sparse.set_display_opts(TermDisplayOpts {
+            line_numbers: true,
+            timestamps: true,
+            ..TermDisplayOpts::default()
+        });
+        sparse.feed(b"only\r\n");
+        let parts = sparse.gutter_parts();
+        assert!(parts[0].0.is_some() && parts[0].1.is_some(), "{parts:?}");
+        assert!(
+            parts[2..].iter().all(|(n, t)| n.is_none() && t.is_none()),
+            "empty rows blank: {parts:?}"
+        );
+        // Timestamps off: time part gone, numbers remain.
+        term.set_display_opts(TermDisplayOpts {
+            line_numbers: true,
+            timestamps: false,
+            ..TermDisplayOpts::default()
+        });
+        assert!(term
+            .gutter_parts()
+            .iter()
+            .all(|(num, ts)| num.is_some() && ts.is_none()));
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub fn new_progress_bar() -> (ProgressBar, Arc<dyn Fn(u64, u64) + Send + Sync>) 
     let pb = ProgressBar::new(0);
     pb.set_style(
         ProgressStyle::with_template("[{bar:40.cyan/blue}] {percent}% {bytes}/{total_bytes} {msg}")
-            .unwrap()
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
             .progress_chars("##-"),
     );
     let start = Instant::now();
@@ -49,7 +49,7 @@ pub fn new_progress_bar() -> (ProgressBar, Arc<dyn Fn(u64, u64) + Send + Sync>) 
             pb_cb.set_length(total);
         }
         pb_cb.set_position(cur);
-        let mut g = last.lock().unwrap();
+        let mut g = last.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let dt = now.duration_since(g.0).as_secs_f64();
         let db = cur.saturating_sub(g.1) as f64;
@@ -87,7 +87,7 @@ pub fn new_stream_bar() -> (ProgressBar, Arc<dyn Fn(u64, u64) + Send + Sync>) {
     let pb = ProgressBar::new(0);
     pb.set_style(
         ProgressStyle::with_template("[{bar:40.cyan/blue}] {bytes} {msg}")
-            .unwrap()
+            .unwrap_or_else(|_| ProgressStyle::default_bar())
             .progress_chars("##-"),
     );
     let start = Instant::now();
@@ -95,7 +95,7 @@ pub fn new_stream_bar() -> (ProgressBar, Arc<dyn Fn(u64, u64) + Send + Sync>) {
     let pb_cb = pb.clone();
     let cb: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |cur, _total| {
         pb_cb.set_position(cur);
-        let mut g = last.lock().unwrap();
+        let mut g = last.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let dt = now.duration_since(g.0).as_secs_f64();
         let db = cur.saturating_sub(g.1) as f64;

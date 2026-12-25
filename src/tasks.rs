@@ -48,6 +48,7 @@ pub struct GuiTask {
     pub yt_out: Option<PathBuf>, // 视频页面的保存目标（文件夹或文件）
     pub skip_probe: bool, // 直接下载：跳过 Content-Disposition 真名探测
     pub checksum: String, // 期望的 SHA-256（空 = 不校验）
+    pub title: Option<String>, // 页面/视频真标题（嗅探/候选带来，清洗后）；显示名优先用它
     pub auto_retries: usize, // 还剩几次自动重试
     pub failed_at: Option<Instant>, // 这次失败的时间（自动重试要隔 10 秒再试）
 }
@@ -81,6 +82,7 @@ impl GuiTask {
             yt_out: None,
             skip_probe: false,
             checksum: String::new(),
+            title: None,
             auto_retries: 0,
             failed_at: None,
         }
@@ -126,6 +128,8 @@ struct GuiTaskSave {
     created_at: u64,
     #[serde(default)]
     auto_retries: usize,
+    #[serde(default)]
+    title: Option<String>,
 }
 
 pub(crate) fn gui_tasks_path() -> PathBuf {
@@ -142,8 +146,31 @@ struct ServeTaskJson {
     status: String,
     downloaded: u64,
     total: u64,
-    #[allow(dead_code)]
+    #[serde(default)]
     error: String,
+    #[serde(default)]
+    yt_page: bool,
+}
+
+/// 嗅探候选（serve /candidates）：只列表，用户点下载才建任务。
+#[derive(Debug, Deserialize, Clone)]
+pub struct SniffCandidateJson {
+    pub url: String,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+}
+
+/// 假完成判定：状态「完成」但已下/总量都是 0（0.16.2 油管自动任务
+/// 瞬间「完成 0% 0 B」），或输出文件存在但 0 字节。真下完的
+/// （downloaded>0）哪怕文件后来被用户挪走也不翻案。
+pub(crate) fn is_fake_complete(status: &str, downloaded: u64, total: u64, out: &str) -> bool {
+    if status != "完成" {
+        return false;
+    }
+    if downloaded == 0 && total == 0 {
+        return true;
+    }
+    matches!(std::fs::metadata(out), Ok(m) if m.is_file() && m.len() == 0)
 }
 
 
@@ -177,6 +204,8 @@ pub struct TaskStore {
     pub auth: yt::AppSettings,
     pub shared_limiter: Option<Arc<RateLimiter>>,
     pub shared_limiter_key: String,
+    pub candidates: Arc<Mutex<Vec<SniffCandidateJson>>>,
+    pub dismissed_sniff: Arc<Mutex<std::collections::HashSet<usize>>>,
     pub serve_ok: Arc<Mutex<bool>>,
     pub serve_local: Arc<Mutex<bool>>,
     pub serve_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -185,15 +214,32 @@ pub struct TaskStore {
     pub settings_dirty: bool,
 }
 
+/// 是否轮询真实嗅探服务（127.0.0.1:8472）。测试构建恒关：
+/// 真机上 HapCD 正跑着时 serve 里的任务会漏进测试 App（0.16.5）。
+fn sniff_poll_enabled() -> bool {
+    !cfg!(test) && std::env::var_os("HAPCD_NO_SNIFF_POLL").is_none()
+}
+
 impl TaskStore {
     /// 启动：读设置、恢复上次的任务、起嗅探轮询线程、嗅探自启。
     pub fn new() -> Self {
         let tasks: Arc<Mutex<Vec<GuiTask>>> = Arc::new(Mutex::new(Vec::new()));
         let serve_ok = Arc::new(Mutex::new(false));
+        let candidates: Arc<Mutex<Vec<SniffCandidateJson>>> = Arc::new(Mutex::new(Vec::new()));
+        let dismissed_sniff: Arc<Mutex<std::collections::HashSet<usize>>> =
+            Arc::new(Mutex::new(std::collections::HashSet::new()));
 
+        // 0.16.5：测试构建绝不轮询真实 8472——用户 Mac 上 HapCD
+        // 正跑着时，serve 里的嗅探任务会被合并进测试的 App，
+        // paste 测试凭空多 2 条任务（VM 没 serve 所以一直绿）。
+        // HAPCD_NO_SNIFF_POLL=1 给生产留同样的逃生口。
+        let sniff_poll_enabled = sniff_poll_enabled();
         // 后台轮询嗅探服务：把扩展抓到的任务合并进列表
+        if sniff_poll_enabled {
         let tasks_poll = tasks.clone();
         let ok_poll = serve_ok.clone();
+        let candidates_poll = candidates.clone();
+        let dismissed_poll = dismissed_sniff.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -214,11 +260,30 @@ impl TaskStore {
                         .await?;
                     resp.json::<Vec<ServeTaskJson>>().await
                 });
+                // 候选列表一并轮询（设置·浏览器扩展里展示，点下载才建任务）
+                let cand: Result<Vec<SniffCandidateJson>, _> = rt.block_on(async {
+                    let resp = client
+                        .get("http://127.0.0.1:8472/candidates")
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await?;
+                    resp.json::<Vec<SniffCandidateJson>>().await
+                });
+                if let Ok(list) = cand {
+                    *candidates_poll.lock().unwrap() = list;
+                }
                 match res {
                     Ok(list) => {
                         *ok_poll.lock().unwrap() = true;
                         let mut tasks = tasks_poll.lock().unwrap();
                         for s in list {
+                            // 0.16.7 跨路去重：同一视频已通过候选点击建了
+                            // GUI 任务时，serve 那条不再合并出第二行
+                            // （反之 create_gui_task 也按 canonical 挡）。
+                            let skey = crate::serve::canonical_key(&s.url);
+                            if tasks.iter().any(|t| !t.sniffed && !t.deleted && crate::serve::canonical_key(&t.url) == skey) {
+                                continue;
+                            }
                             if let Some(t) = tasks.iter_mut().find(|t| t.sniffed && t.id == s.id as usize) {
                                 let was_done = t.status == "完成";
                                 // 速度：两次轮询之间多下了多少字节
@@ -237,30 +302,58 @@ impl TaskStore {
                                     t.speed_bps = 0.0;
                                     t.speed = String::new();
                                 }
-                                if !was_done && s.status == "完成" {
+                                // 老 serve 的假完成（完成但 0B）不认，标失败可重试
+                                let fake = is_fake_complete(&s.status, s.downloaded, s.total, &s.output);
+                                if !was_done && s.status == "完成" && !fake {
                                     t.finished_at = Some(now_unix());
                                 }
-                                t.status = s.status.clone();
-                                t.downloaded = s.downloaded;
-                                t.total = s.total;
-                                // 嗅探任务删不掉（serve 还在下）：之前软删的也恢复回来，
-                                // 跟原来“点了删除、两秒后又冒出来”一个意思
-                                t.deleted = false;
-                                t.deleted_at = None;
-                            } else {
+                                t.status = if fake { "失败".to_string() } else { s.status.clone() };
+                                if fake {
+                                    t.error = "下载未产生文件（0 B），可重试。".to_string();
+                                    t.finished_at = None;
+                                } else if !s.error.is_empty() {
+                                    t.error = s.error.clone();
+                                }
+                                // 进度只增不减：失败保留最后进度，不被
+                                // 后续轮询的 0 刷掉（完成时回写真实大小除外）
+                                if s.status == "完成" && !fake {
+                                    t.downloaded = s.downloaded;
+                                    t.total = s.total;
+                                } else {
+                                    t.downloaded = t.downloaded.max(s.downloaded);
+                                    if s.total > 0 {
+                                        t.total = s.total;
+                                    }
+                                }
+                                if let Some(title) = crate::serve::clean_page_title(s.title.as_deref()) {
+                                    t.title = Some(title);
+                                }
+                                t.out = s.output.clone();
+                                t.yt_page = s.yt_page || crate::serve::is_video_page(&s.url);
+                                // 0.16.3：删掉的嗅探任务不复活（原来轮询把
+                                // deleted 清掉，点了删除两秒后又冒出来）
+                            } else if !dismissed_poll.lock().unwrap().contains(&(s.id as usize)) {
+                                let fake = is_fake_complete(&s.status, s.downloaded, s.total, &s.output);
+                                let yt = s.yt_page || crate::serve::is_video_page(&s.url);
                                 let mut t = GuiTask::new(
                                     s.id as usize,
                                     s.url,
                                     s.output,
-                                    false,
+                                    yt,
                                     8,
                                     String::new(),
                                 );
                                 t.sniffed = true;
-                                t.status = s.status.clone();
+                                t.title = crate::serve::clean_page_title(s.title.as_deref());
+                                t.status = if fake { "失败".to_string() } else { s.status.clone() };
+                                if fake {
+                                    t.error = "下载未产生文件（0 B），可重试。".to_string();
+                                } else {
+                                    t.error = s.error.clone();
+                                }
                                 t.downloaded = s.downloaded;
                                 t.total = s.total;
-                                t.finished_at = if s.status == "完成" { Some(now_unix()) } else { None };
+                                t.finished_at = if s.status == "完成" && !fake { Some(now_unix()) } else { None };
                                 tasks.push(t);
                             }
                         }
@@ -272,7 +365,7 @@ impl TaskStore {
                 std::thread::sleep(Duration::from_secs(2));
             }
         });
-
+        }
 
         let mut auth = yt::load_settings();
         // 从 .app 包里启动时，工作目录是 /（写不进去），保存到又没填过的话默认放 ~/Downloads，
@@ -308,14 +401,25 @@ impl TaskStore {
                         }
                     };
                     let mut t = GuiTask::new(s.id, s.url, s.out, s.yt_page, s.threads, s.limit);
+                    // 0.16.3：存量假完成（完成 0B）恢复时标失败可重试，不再装完成
+                    let status = if is_fake_complete(&status, s.downloaded, s.total, &t.out) {
+                        t.error = "下载未产生文件（0 B），可重试。".to_string();
+                        t.finished_at = None;
+                        "失败".to_string()
+                    } else {
+                        status
+                    };
                     t.status = status;
                     t.downloaded = s.downloaded;
                     t.total = s.total;
-                    t.finished_at = s.finished_at;
+                    if t.status != "失败" || s.status == "失败" {
+                        t.finished_at = s.finished_at;
+                        t.error = s.error;
+                    }
+                    t.title = crate::serve::clean_page_title(s.title.as_deref());
                     t.deleted = s.deleted;
                     t.deleted_at = s.deleted_at;
                     t.created_at = s.created_at;
-                    t.error = s.error;
                     t.checksum = s.checksum;
                     // 0.16.1：恢复的「失败」任务视为自动重试已耗尽，不再每次
                     // 启动自动重下+弹失败通知（paste-a.zip 误报根因：failed_at
@@ -338,6 +442,8 @@ impl TaskStore {
                 "就绪：点“创建任务”开始下载。".to_string()
             ])),
             next_id,
+            candidates,
+            dismissed_sniff,
             serve_ok,
             serve_local: Arc::new(Mutex::new(false)),
             serve_shutdown: None,
@@ -348,7 +454,7 @@ impl TaskStore {
             settings_dirty: false,
         };
         // 上次关的时候开着“打开就启动嗅探”，这次打开就直接跑起来，不用再点
-        if store.auth.serve_autostart {
+        if sniff_poll_enabled && store.auth.serve_autostart {
             store.start_serve();
         }
         store
@@ -515,6 +621,7 @@ impl TaskStore {
                     deleted_at: t.deleted_at,
                     created_at: t.created_at,
                     auto_retries: t.auto_retries,
+                    title: t.title.clone(),
                 })
                 .collect()
         };
@@ -528,13 +635,18 @@ impl TaskStore {
 
     pub fn create_gui_task(&mut self, url: String, rename: String, threads: usize, limit: String, dir: String, yt_page: bool, checksum: String, direct: bool) {
         let url = url.trim().to_string();
+        // 已知视频页面一律走 yt-dlp（除非用户明确选了直接下载）
+        let yt_page = yt_page || (!direct && crate::serve::is_video_page(&url));
         if url.is_empty() {
             self.log("链接是空的。".to_string());
             return;
         }
         {
             let tasks = self.tasks.lock().unwrap();
-            if tasks.iter().any(|t| t.url == url) {
+            // 按 canonical 视频 ID 去重（含嗅探合并进来的任务）：
+            // watch?v=X&t=3 与 youtu.be/X 是同一个视频，不重复下
+            let key = crate::serve::canonical_key(&url);
+            if tasks.iter().any(|t| !t.deleted && crate::serve::canonical_key(&t.url) == key) {
                 self.log(format!("已在列表里，不重复添加：{}", url));
                 return;
             }
@@ -894,6 +1006,20 @@ impl TaskStore {
                 }
                 match res {
                     Ok(p) => {
+                        // 完成判定：文件真实存在且 >0 才算完成，0B/不存在标失败
+                        if let Err(e) = crate::serve::verify_output(&p) {
+                            let mut t = tasks.lock().unwrap();
+                            if let Some(task) = t.iter_mut().find(|t| t.id == id) {
+                                task.status = "失败".to_string();
+                                task.error = e.clone();
+                                task.failed_at = Some(Instant::now());
+                                task.speed_bps = 0.0;
+                                task.speed = String::new();
+                            }
+                            drop(t);
+                            log.lock().unwrap().push(format!("失败：{}（{}）", url, e));
+                            return;
+                        }
                         // 下完补了后缀（比如 1109824 → 1109824.exe）：列表里显示的名字跟着改
                         if p != out_path {
                             set_out(&tasks, id, &p.to_string_lossy());
@@ -1133,16 +1259,13 @@ impl TaskStore {
     }
 
     /// 删任务：先停掉（部分文件留着，下次加回来还能断点续传），再打删除标记进回收站，
-    /// 不是直接删记录。嗅探来的任务删不掉（serve 还在下，两秒后轮询又把它恢复回来）。
+    /// 不是直接删记录。嗅探来的任务一样能删（0.16.3：轮询不再复活已删任务）。
     pub fn delete_task(&mut self, id: usize) {
         {
             let mut t = self.tasks.lock().unwrap();
             let Some(task) = t.iter_mut().find(|t| t.id == id) else {
                 return;
             };
-            if task.sniffed {
-                return;
-            }
             task.cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             task.deleted = true;
@@ -1181,6 +1304,10 @@ impl TaskStore {
             if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                 task.cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
+                if task.sniffed {
+                    // 彻底删掉的嗅探任务记入已忽略集，轮询不再加回来
+                    self.dismissed_sniff.lock().unwrap().insert(id);
+                }
             }
             t.retain(|t| t.id != id);
         }
@@ -1511,16 +1638,37 @@ fn set_out(tasks: &Arc<Mutex<Vec<GuiTask>>>, id: usize, out: &str) {
 
 
 pub fn task_display_name(t: &GuiTask) -> String {
-    std::path::Path::new(&t.out)
+    // 真标题优先（清洗掉「(1) 」未读数与「 - YouTube」后缀）；
+    // 老任务 out 文件名就是「(1) YouTube」占位的也不再原样显示，
+    // 标题还没解析出来时明说解析中，不装成真名。
+    if let Some(title) = crate::serve::clean_page_title(t.title.as_deref()) {
+        return title;
+    }
+    let base = std::path::Path::new(&t.out)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| filename_from_url(&t.url))
+        .unwrap_or_else(|| filename_from_url(&t.url));
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(&base);
+    if crate::serve::clean_page_title(Some(stem)).is_none() && t.yt_page {
+        return "视频（标题解析中）".to_string();
+    }
+    base
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{restored_auto_retries, sanitize_filename, will_auto_retry};
+    use super::{
+        is_fake_complete, restored_auto_retries, sanitize_filename, sniff_poll_enabled,
+        will_auto_retry,
+    };
+
+    #[test]
+    fn sniff_poll_never_touches_real_serve_in_tests() {
+        // 0.16.5 回归：真机 HapCD 跑着时 8472 的嗅探任务漏进
+        // 测试 App，paste 测试多 2 条。测试构建恒不轮询。
+        assert!(!sniff_poll_enabled());
+    }
 
     #[test]
     fn sanitize_normal_names_unchanged() {
@@ -1601,6 +1749,14 @@ mod tests {
         assert!(will_auto_retry(2, 3, false));
         assert!(!will_auto_retry(3, 3, false));
         assert!(will_auto_retry(99, 3, true));
+    }
+
+    #[test]
+    fn fake_complete_zero_byte_not_done() {
+        assert!(is_fake_complete("完成", 0, 0, "/nonexistent/x.mp4"));
+        assert!(!is_fake_complete("完成", 1024, 1024, "/nonexistent/x.mp4"));
+        assert!(!is_fake_complete("下载中", 0, 0, "/nonexistent/x.mp4"));
+        assert!(!is_fake_complete("失败", 0, 0, "/nonexistent/x.mp4"));
     }
 
     #[test]

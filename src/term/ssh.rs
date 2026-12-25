@@ -24,9 +24,11 @@
 //!   pauses reading (the channel window then throttles the server)
 //!   instead of growing memory without bound.
 //! - Keepalive: russh sends keepalives every 15s, drops after 3
-//!   unanswered. TCP connect timeout 15s, handshake+auth bounded by
-//!   the prompt-aware overall flow (prompts wait for the user; the
-//!   Close control cancels at any point).
+//!   unanswered. 0.16.4 连接不再静默挂死：每阶段往终端写提示行
+//!   （解析/TCP/握手/认证方式），TCP 10s、握手 15s、每次认证
+//!   尝试 20s 硬超时（等用户回答提问的时间不计）；无显式凭据时
+//!   走 Auto：ssh-agent → ~/.ssh 默认密钥 → 密码弹窗，学 OpenSSH。
+//!   Close 控制任何阶段可取消。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -49,9 +51,49 @@ use zeroize::Zeroizing;
 
 use super::session::{send_event, SessionControl, SessionHandle, TermEvent};
 
+/// 连接阶段提示回调：往终端写一行（TermEvent::Notice）。
+type NoticeFn = Arc<dyn Fn(String) + Send + Sync>;
+
+const TCP_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
+/// 0.16.11 打开 shell（通道+PTY+shell 请求）全程硬超时。
+const SHELL_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 给一次网络认证尝试套硬超时；超时给中文阶段错误。
+async fn auth_step<T>(
+    stage: &str,
+    fut: impl std::future::Future<Output = Result<T, russh::Error>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(AUTH_TIMEOUT, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(format!("{stage}失败：{e}")),
+        Err(_) => Err(format!(
+            "{stage}超时（{} 秒无响应），连接已中止",
+            AUTH_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// ~/.ssh 下存在的默认私钥（学 OpenSSH 顺序）。
+fn default_key_paths() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Vec::new();
+    };
+    let dir = PathBuf::from(home).join(".ssh");
+    ["id_ed25519", "id_ecdsa", "id_rsa"]
+        .iter()
+        .map(|name| dir.join(name))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
 /// How to log in to the host. Debug is manual: secrets never print.
 #[derive(Clone)]
 pub enum SshAuth {
+    /// 0.16.4 无显式凭据：ssh-agent → ~/.ssh 默认密钥
+    /// （id_ed25519/id_ecdsa/id_rsa）→ 密码弹窗，学 OpenSSH。
+    Auto,
     /// Password login; held in memory only, for this session.
     Password(String),
     /// One private key file, plus its passphrase when encrypted.
@@ -70,6 +112,7 @@ pub enum SshAuth {
 impl std::fmt::Debug for SshAuth {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            SshAuth::Auto => f.write_str("Auto"),
             SshAuth::Password(_) => f.write_str("Password(<redacted>)"),
             SshAuth::Key { path, passphrase } => f
                 .debug_struct("Key")
@@ -401,15 +444,35 @@ pub fn connect(cfg: SshConnect) -> SshSession {
                 return;
             }
         };
-        runtime.block_on(run(
-            cfg,
-            broker,
-            event_tx,
-            pending_activity,
-            input_rx,
-            control_rx,
-            connection,
-        ));
+        // Panic 兜底（0.16.12）：会话线程任何 panic 都必须变成
+        // GUI 可见的「连接失败」，绝不能静默死掉留下无限挂的
+        // 「正在连接/等待提示符」。先克隆兜底要用的三件套。
+        let panic_event_tx = event_tx.clone();
+        let panic_pending = pending_activity.clone();
+        let panic_connection = connection.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(run(
+                cfg,
+                broker,
+                event_tx,
+                pending_activity,
+                input_rx,
+                control_rx,
+                connection,
+            ));
+        }));
+        if outcome.is_err() {
+            if let Ok(mut slot) = panic_connection.lock() {
+                *slot = None;
+            }
+            let _ = send_event(
+                &panic_event_tx,
+                &panic_pending,
+                TermEvent::Error(
+                    "SSH 会话内部错误，连接已中止，请重试".to_string(),
+                ),
+            );
+        }
     });
 
     session
@@ -429,10 +492,15 @@ async fn run(
     // moved into Zeroizing inside authenticate() and wiped there;
     // cfg (kept for host/user/port) never retains it for the session.
     let mut cfg = cfg;
-    let auth = std::mem::replace(
-        &mut cfg.auth,
-        SshAuth::Password(String::new()),
-    );
+    let auth = std::mem::replace(&mut cfg.auth, SshAuth::Auto);
+    // 0.16.4 阶段提示行直达终端画面（Notice 不触发已连接判定）。
+    let notice: NoticeFn = {
+        let event_tx = event_tx.clone();
+        let pending = pending_activity.clone();
+        Arc::new(move |line: String| {
+            let _ = send_event(&event_tx, &pending, TermEvent::Notice(line));
+        })
+    };
     // Bridge GUI std channels into tokio (bounded input: a paste flood
     // backpressures here instead of growing without bound).
     let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
@@ -473,7 +541,7 @@ async fn run(
     // never queued up and executed in a batch on connect. A resize
     // arriving before the shell exists folds into the PTY size.
     let mut pending_resize: Option<(u32, u32)> = None;
-    let connect_fut = connect_and_auth(&cfg, auth, broker.clone());
+    let connect_fut = connect_and_auth(&cfg, auth, broker.clone(), notice.clone());
     tokio::pin!(connect_fut);
     let connected = loop {
         tokio::select! {
@@ -503,11 +571,13 @@ async fn run(
     let (handle, fingerprint, banner) = match connected {
         Ok(triple) => triple,
         Err(message) => {
+            notice(format!("连接失败：{message}"));
             done.store(true, Ordering::Relaxed);
             let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(message));
             return;
         }
     };
+    notice("认证成功，打开 shell…".to_string());
     let shared = Arc::new(AsyncMutex::new(handle));
 
     // Open the shell channel: each stage (open / PTY / shell) waits
@@ -525,6 +595,8 @@ async fn run(
         &mut pending_resize,
         &mut early_output,
         &mut early_exit,
+        &notice,
+        SHELL_OPEN_TIMEOUT,
     )
     .await;
     let channel = match open_result {
@@ -536,6 +608,7 @@ async fn run(
             return;
         }
         OpenOutcome::Error(message) => {
+            notice(format!("连接失败：{message}"));
             done.store(true, Ordering::Relaxed);
             let _ = send_event(&event_tx, &pending_activity, TermEvent::Error(message));
             hang_up_shared(&shared).await;
@@ -552,6 +625,8 @@ async fn run(
             endpoint: format!("{}@{}:{}", cfg.user, cfg.host, cfg.port),
         });
     }
+    // shell 已打开：先翻「已连接」，不等提示符输出（0.16.11）。
+    let _ = send_event(&event_tx, &pending_activity, TermEvent::Connected);
     if let Some(banner) = banner {
         let text = format!("{}\r\n", banner.trim_end_matches(['\r', '\n']));
         let _ = send_event(
@@ -667,6 +742,14 @@ async fn run(
             break;
         }
         let gui_behind = pending_activity.load(Ordering::Relaxed) > 128;
+        // select! 每轮都会构造所有分支的 future（guard 只决定
+        // 是否 poll，不决定是否构造），所以这里绝不能对
+        // eof_deadline 直接 unwrap：None 时第一轮就 panic，
+        // pump 线程死掉、shell 输出永远送不到 GUI（0.16.11
+        // 真机事故）。None 时给一个远期时刻，guard 挡住不触发。
+        let eof_at = eof_deadline.unwrap_or_else(|| {
+            tokio::time::Instant::now() + Duration::from_secs(3600)
+        });
         tokio::select! {
             biased;
             ctrl = control_rx.recv() => match ctrl {
@@ -723,7 +806,7 @@ async fn run(
                 }
             },
             _ = tokio::time::sleep(Duration::from_millis(20)), if gui_behind => {}
-            _ = tokio::time::sleep_until(eof_deadline.unwrap()),
+            _ = tokio::time::sleep_until(eof_at),
                 if eof_deadline.is_some() => break 'pump,
             else => break 'pump,
         }
@@ -757,30 +840,62 @@ enum OpenOutcome {
     Error(String),
 }
 
-/// Open session channel + PTY + shell, waiting for Success/Failure
-/// at each stage (15s per stage), responsive to Close throughout.
-/// Pre-shell input is discarded; resizes fold into the PTY size or
-/// are applied right after the shell opens; early output/exit are
-/// handed back to the caller.
+/// Open session channel + PTY + shell (0.16.11 rewrite).
+///
+/// Hard overall deadline (`timeout`, 15s in production) covering
+/// every await — including *sending* the PTY/shell requests, which
+/// previously had no timeout at all (a wedged session task could
+/// block the send forever, past the per-stage wait deadlines).
+/// Each sub-stage writes a notice line so a hang names its stage.
+/// PTY still waits for Success/Failure (a refused PTY must not
+/// silently degrade to a non-tty shell); the shell request is
+/// sent with want_reply=false and not awaited — the prompt data
+/// is the evidence, and a refusal surfaces as ChannelMsg::Failure
+/// in the pump. Waiting for the shell Success was the last place
+/// a server could leave us hanging with a blank terminal.
+/// Responsive to Close throughout; pre-shell input discarded;
+/// resizes fold into the PTY size or apply right after open;
+/// early output/exit handed back to the caller.
 #[allow(clippy::too_many_arguments)]
-async fn open_shell(
-    shared: &Arc<AsyncMutex<SshHandle>>,
+async fn open_shell<H: client::Handler>(
+    shared: &Arc<AsyncMutex<Handle<H>>>,
     initial_size: (u32, u32),
     control_rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionControl>,
     input_rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
     pending_resize: &mut Option<(u32, u32)>,
     early_output: &mut Vec<Vec<u8>>,
     early_exit: &mut Option<i32>,
+    notice: &NoticeFn,
+    timeout: Duration,
 ) -> OpenOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let secs = timeout.as_secs();
+    macro_rules! remaining {
+        () => {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        };
+    }
     // Stage 1: channel open (lock held only for this).
+    notice("打开会话通道…".to_string());
     let channel = {
-        let guard = shared.lock().await;
+        let guard = match tokio::time::timeout(remaining!(), shared.lock()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                return OpenOutcome::Error(format!(
+                    "打开 SSH 会话通道超时（{secs} 秒无响应），请重试"
+                ));
+            }
+        };
         let open_fut = guard.channel_open_session();
         tokio::pin!(open_fut);
-        let deadline = tokio::time::sleep(Duration::from_secs(15));
-        tokio::pin!(deadline);
         loop {
             tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => {
+                    return OpenOutcome::Error(format!(
+                        "打开 SSH 会话通道超时（{secs} 秒无响应），请重试"
+                    ));
+                }
                 result = &mut open_fut => match result {
                     Ok(channel) => break channel,
                     Err(e) => {
@@ -802,11 +917,6 @@ async fn open_shell(
                         return OpenOutcome::Closed;
                     }
                 },
-                _ = &mut deadline => {
-                    return OpenOutcome::Error(
-                        "打开 SSH 会话通道超时（15 秒）".to_string(),
-                    );
-                },
             }
         }
     };
@@ -817,85 +927,120 @@ async fn open_shell(
         (Pty::TTY_OP_ISPEED, 38400),
         (Pty::TTY_OP_OSPEED, 38400),
     ];
-    // Stage 2: PTY, then Stage 3: shell — same wait shape.
-    for (stage, request) in [
-        ("创建终端", 0u8),
-        ("启动 shell", 1u8),
-    ] {
-        let send_result = if request == 0 {
-            channel
-                .request_pty(true, "xterm-256color", cols, rows, 0, 0, &modes)
-                .await
-        } else {
-            channel.request_shell(true).await
-        };
-        if let Err(e) = send_result {
-            return OpenOutcome::Error(format!("服务器拒绝{stage}：{e}"));
+    // Stage 2: PTY request — send and Success/Failure wait, both
+    // inside the overall deadline.
+    notice(format!("请求 PTY（{cols}×{rows}）…"));
+    match tokio::time::timeout(
+        remaining!(),
+        channel.request_pty(true, "xterm-256color", cols, rows, 0, 0, &modes),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return OpenOutcome::Error(format!("服务器拒绝创建终端：{e}"));
         }
-        let deadline = tokio::time::sleep(Duration::from_secs(15));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                msg = channel.wait() => match msg {
-                    Some(ChannelMsg::Success) => break,
-                    Some(ChannelMsg::Failure) => {
-                        return OpenOutcome::Error(format!(
-                            "服务器拒绝{stage}"
-                        ));
-                    }
-                    Some(ChannelMsg::Data { data }) => {
-                        early_output.push(data.to_vec());
-                    }
-                    Some(ChannelMsg::ExtendedData { data, .. }) => {
-                        early_output.push(data.to_vec());
-                    }
-                    Some(ChannelMsg::ExitStatus { exit_status }) => {
-                        *early_exit = Some(exit_status as i32);
-                    }
-                    Some(ChannelMsg::Close) | None => {
-                        return OpenOutcome::Error(format!(
-                            "SSH 通道在{stage}前已关闭"
-                        ));
-                    }
-                    Some(_) => {}
-                },
-                ctrl = control_rx.recv() => match ctrl {
-                    Some(SessionControl::Close) | None => {
-                        return OpenOutcome::Closed;
-                    }
-                    Some(SessionControl::Resize { cols, rows }) => {
-                        *pending_resize = Some((cols.max(1), rows.max(1)));
-                    }
-                },
-                input = input_rx.recv() => {
-                    if input.is_none() {
-                        return OpenOutcome::Closed;
-                    }
-                },
-                _ = &mut deadline => {
-                    return OpenOutcome::Error(format!(
-                        "服务器{stage}超时（15 秒）"
-                    ));
-                },
-            }
+        Err(_) => {
+            return OpenOutcome::Error(format!(
+                "发送 PTY 请求超时（{secs} 秒无响应），请重试"
+            ));
         }
     }
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => {
+                return OpenOutcome::Error(format!(
+                    "服务器创建终端超时（{secs} 秒无响应），请重试"
+                ));
+            }
+            msg = channel.wait() => match msg {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::Failure) => {
+                    return OpenOutcome::Error(
+                        "服务器拒绝创建终端（PTY）".to_string(),
+                    );
+                }
+                Some(ChannelMsg::Data { data }) => {
+                    early_output.push(data.to_vec());
+                }
+                Some(ChannelMsg::ExtendedData { data, .. }) => {
+                    early_output.push(data.to_vec());
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => {
+                    *early_exit = Some(exit_status as i32);
+                }
+                Some(ChannelMsg::Close) | None => {
+                    return OpenOutcome::Error(
+                        "SSH 通道在创建终端前已关闭".to_string(),
+                    );
+                }
+                Some(_) => {}
+            },
+            ctrl = control_rx.recv() => match ctrl {
+                Some(SessionControl::Close) | None => {
+                    return OpenOutcome::Closed;
+                }
+                Some(SessionControl::Resize { cols, rows }) => {
+                    *pending_resize = Some((cols.max(1), rows.max(1)));
+                }
+            },
+            input = input_rx.recv() => {
+                if input.is_none() {
+                    return OpenOutcome::Closed;
+                }
+            },
+        }
+    }
+    // Stage 3: shell request, want_reply=false — do not wait for
+    // Success; prompt data (or a Failure in the pump) is the reply.
+    notice("请求 shell…".to_string());
+    match tokio::time::timeout(remaining!(), channel.request_shell(false)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return OpenOutcome::Error(format!("服务器拒绝启动 shell：{e}"));
+        }
+        Err(_) => {
+            return OpenOutcome::Error(format!(
+                "发送 shell 请求超时（{secs} 秒无响应），请重试"
+            ));
+        }
+    }
+    notice("shell 已打开，等待提示符…".to_string());
     // Resize that arrived while opening: apply now if it differs.
     if let Some((cols2, rows2)) = pending_resize.take() {
         if (cols2, rows2) != (cols, rows) {
-            let _ = channel.window_change(cols2, rows2, 0, 0).await;
+            let _ = tokio::time::timeout(
+                remaining!(),
+                channel.window_change(cols2, rows2, 0, 0),
+            )
+            .await;
         }
     }
     OpenOutcome::Channel(channel)
 }
 
-/// TCP connect (15s timeout) + SSH handshake + authentication.
+/// TCP connect (10s) + SSH handshake (15s) + authentication
+/// (每次尝试 20s；等用户答提问不计）。每阶段写提示行。
 /// Returns the handle and the accepted host-key fingerprint, or a
 /// Chinese error message for the GUI.
 async fn connect_and_auth(
     cfg: &SshConnect,
     auth: SshAuth,
     broker: Arc<PromptBroker>,
+    notice: NoticeFn,
+) -> Result<(SshHandle, String, Option<String>), String> {
+    connect_and_auth_timed(cfg, auth, broker, notice, TCP_TIMEOUT, HANDSHAKE_TIMEOUT)
+        .await
+}
+
+async fn connect_and_auth_timed(
+    cfg: &SshConnect,
+    auth: SshAuth,
+    broker: Arc<PromptBroker>,
+    notice: NoticeFn,
+    tcp_timeout: Duration,
+    handshake_timeout: Duration,
 ) -> Result<(SshHandle, String, Option<String>), String> {
     let data_dir = crate::yt::data_dir();
     std::fs::create_dir_all(&data_dir).map_err(|e| {
@@ -919,15 +1064,24 @@ async fn connect_and_auth(
         nodelay: true,
         ..ClientConfig::default()
     });
+    notice(format!(
+        "正在连接 {}@{}:{}（解析并建立 TCP 连接，{} 秒超时）…",
+        cfg.user,
+        cfg.host,
+        cfg.port,
+        tcp_timeout.as_secs()
+    ));
     let socket = tokio::time::timeout(
-        Duration::from_secs(15),
+        tcp_timeout,
         tokio::net::TcpStream::connect((cfg.host.as_str(), cfg.port)),
     )
     .await
     .map_err(|_| {
         format!(
-            "无法连接到 {}:{}，请检查主机地址、端口和网络",
-            cfg.host, cfg.port
+            "TCP 连接 {}:{} 超时（{} 秒），请检查主机地址、端口和网络",
+            cfg.host,
+            cfg.port,
+            tcp_timeout.as_secs()
         )
     })?
     .map_err(|e| {
@@ -936,19 +1090,32 @@ async fn connect_and_auth(
             cfg.host, cfg.port
         )
     })?;
-    let mut handle = client::connect_stream(config, socket, handler)
-        .await
-        .map_err(|e| {
-            if let Some(reason) =
-                refusal.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                reason
-            } else {
-                format!("SSH 握手失败：服务器可能不是 SSH 服务，或网络不稳定（{e}）")
-            }
-        })?;
-
-    authenticate(&mut handle, cfg, auth, &broker).await?;
+    notice(format!(
+        "TCP 已连接，SSH 握手（{} 秒超时）…",
+        handshake_timeout.as_secs()
+    ));
+    let mut handle = tokio::time::timeout(
+        handshake_timeout,
+        client::connect_stream(config, socket, handler),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "SSH 握手超时（{} 秒无响应），服务器可能不是 SSH 服务或被防火墙拦截",
+            handshake_timeout.as_secs()
+        )
+    })?
+    .map_err(|e| {
+        if let Some(reason) =
+            refusal.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            reason
+        } else {
+            format!("SSH 握手失败：服务器可能不是 SSH 服务，或网络不稳定（{e}）")
+        }
+    })?;
+    notice(format!("握手完成，认证 {}@{}…", cfg.user, cfg.host));
+    authenticate(&mut handle, cfg, auth, &broker, &notice).await?;
     let fingerprint = fingerprint
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -963,21 +1130,31 @@ async fn authenticate(
     cfg: &SshConnect,
     auth: SshAuth,
     broker: &Arc<PromptBroker>,
+    notice: &NoticeFn,
 ) -> Result<(), String> {
     match auth {
+        SshAuth::Auto => authenticate_auto(handle, cfg, broker, notice).await,
+        // 空密码等同无凭据：走 Auto（agent/默认密钥/弹窗），
+        // 不再拿空密码去试然后静默等（0.16.4 挂死根因之一）。
+        SshAuth::Password(password) if password.is_empty() => {
+            authenticate_auto(handle, cfg, broker, notice).await
+        }
         SshAuth::Password(password) => {
+            notice("尝试密码认证…".to_string());
             let mut password = Zeroizing::new(password);
             for attempt in 0..2 {
-                let result = handle
-                    .authenticate_password(cfg.user.clone(), password.as_str())
-                    .await
-                    .map_err(|e| format!("登录失败：{e}"))?;
+                let result = auth_step(
+                    "密码认证",
+                    handle.authenticate_password(cfg.user.clone(), password.as_str()),
+                )
+                .await?;
                 if result.success() {
                     return Ok(());
                 }
                 if attempt == 0 {
                     // Rejected once: ask the user (maybe a typo), then
                     // keyboard-interactive gets its chance below.
+                    notice("密码被拒绝，等待输入密码…".to_string());
                     match broker
                         .ask(|request_id| SshPrompt::Password { request_id })
                         .await
@@ -1043,13 +1220,15 @@ async fn authenticate(
             } else {
                 None
             };
-            let result = handle
-                .authenticate_publickey(
+            notice(format!("尝试私钥认证 {}…", path.display()));
+            let result = auth_step(
+                "私钥认证",
+                handle.authenticate_publickey(
                     cfg.user.clone(),
                     PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-                )
-                .await
-                .map_err(|e| format!("私钥认证失败：{e}"))?;
+                ),
+            )
+            .await?;
             if result.success() {
                 Ok(())
             } else {
@@ -1073,13 +1252,15 @@ async fn authenticate(
             } else {
                 None
             };
-            let result = handle
-                .authenticate_publickey(
+            notice("尝试钥匙串私钥认证…".to_string());
+            let result = auth_step(
+                "私钥认证",
+                handle.authenticate_publickey(
                     cfg.user.clone(),
                     PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
-                )
-                .await
-                .map_err(|e| format!("私钥认证失败：{e}"))?;
+                ),
+            )
+            .await?;
             if result.success() {
                 Ok(())
             } else {
@@ -1089,6 +1270,141 @@ async fn authenticate(
     }
 }
 
+/// 0.16.4 Auto 认证（无显式凭据，学 OpenSSH）：ssh-agent →
+/// ~/.ssh 默认密钥 → 密码弹窗。每步写阶段行，绝不静默等待；
+/// 加密的默认密钥跳过并注明（不弹口令，避免连环弹窗）。
+async fn authenticate_auto(
+    handle: &mut SshHandle,
+    cfg: &SshConnect,
+    broker: &Arc<PromptBroker>,
+    notice: &NoticeFn,
+) -> Result<(), String> {
+    // 1) ssh-agent（Unix socket；Windows 无 agent 时跳过）。
+    #[cfg(unix)]
+    {
+        use russh::keys::agent::{client::AgentClient, AgentIdentity};
+        match tokio::time::timeout(Duration::from_secs(5), AgentClient::connect_env())
+            .await
+        {
+            Ok(Ok(mut agent)) => {
+                let identities = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    agent.request_identities(),
+                )
+                .await;
+                match identities {
+                    Ok(Ok(list)) if !list.is_empty() => {
+                        for identity in list {
+                            let AgentIdentity::PublicKey { key, comment } = identity
+                            else {
+                                continue;
+                            };
+                            let label = if comment.is_empty() {
+                                "ssh-agent 密钥".to_string()
+                            } else {
+                                format!("ssh-agent 密钥 {comment}")
+                            };
+                            notice(format!("尝试{label}…"));
+                            let hash_alg = if key.algorithm().is_rsa() {
+                                Some(HashAlg::Sha256)
+                            } else {
+                                None
+                            };
+                            let attempt = tokio::time::timeout(
+                                AUTH_TIMEOUT,
+                                handle.authenticate_publickey_with(
+                                    cfg.user.clone(),
+                                    key,
+                                    hash_alg,
+                                    &mut agent,
+                                ),
+                            )
+                            .await;
+                            match attempt {
+                                Ok(Ok(result)) if result.success() => return Ok(()),
+                                Ok(Ok(_)) => notice(format!("{label}被拒绝")),
+                                Ok(Err(e)) => {
+                                    notice(format!("{label}签名失败（{e}）"))
+                                }
+                                Err(_) => {
+                                    return Err(format!(
+                                        "ssh-agent 认证超时（{} 秒无响应），连接已中止",
+                                        AUTH_TIMEOUT.as_secs()
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                    _ => notice("ssh-agent 无可用密钥".to_string()),
+                }
+            }
+            _ => notice("未检测到 ssh-agent".to_string()),
+        }
+    }
+    #[cfg(not(unix))]
+    notice("此平台跳过 ssh-agent".to_string());
+    // 2) ~/.ssh 默认密钥。
+    for path in default_key_paths() {
+        let key = match russh::keys::load_secret_key(&path, None) {
+            Ok(key) => key,
+            Err(_) => {
+                notice(format!(
+                    "跳过 {}（加密或无法读取）",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        notice(format!("尝试默认密钥 {}…", path.display()));
+        let hash_alg = if key.algorithm().is_rsa() {
+            Some(HashAlg::Sha256)
+        } else {
+            None
+        };
+        let result = auth_step(
+            "私钥认证",
+            handle.authenticate_publickey(
+                cfg.user.clone(),
+                PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+            ),
+        )
+        .await?;
+        if result.success() {
+            return Ok(());
+        }
+        notice(format!("默认密钥 {} 被拒绝", path.display()));
+    }
+    // 3) 密码弹窗（立刻弹，不静默等）。
+    notice("等待输入密码…".to_string());
+    let password = match broker
+        .ask(|request_id| SshPrompt::Password { request_id })
+        .await
+    {
+        Some(ConnectionPromptReply::Answers(mut answers)) if !answers.is_empty() => {
+            std::mem::take(&mut answers[0].0)
+        }
+        _ => {
+            return Err(
+                "未提供密码，且 ssh-agent/默认密钥均未通过认证".to_string()
+            )
+        }
+    };
+    let password = Zeroizing::new(password);
+    notice("尝试密码认证…".to_string());
+    let result = auth_step(
+        "密码认证",
+        handle.authenticate_password(cfg.user.clone(), password.as_str()),
+    )
+    .await?;
+    if result.success() {
+        return Ok(());
+    }
+    if keyboard_interactive(handle, cfg, &password).await? {
+        return Ok(());
+    }
+    Err("密码错误，请检查密码后重试".to_string())
+}
+
 /// Keyboard-interactive: answer every prompt with the password
 /// (the common single-password-prompt shape). True on success.
 async fn keyboard_interactive(
@@ -1096,20 +1412,22 @@ async fn keyboard_interactive(
     cfg: &SshConnect,
     password: &str,
 ) -> Result<bool, String> {
-    let mut response = handle
-        .authenticate_keyboard_interactive_start(cfg.user.clone(), None::<String>)
-        .await
-        .map_err(|e| format!("登录失败：{e}"))?;
+    let mut response = auth_step(
+        "键盘交互认证",
+        handle.authenticate_keyboard_interactive_start(cfg.user.clone(), None::<String>),
+    )
+    .await?;
     for _ in 0..8 {
         match response {
             KeyboardInteractiveAuthResponse::Success => return Ok(true),
             KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
                 let answers = prompts.iter().map(|_| password.to_string()).collect();
-                response = handle
-                    .authenticate_keyboard_interactive_respond(answers)
-                    .await
-                    .map_err(|e| format!("登录失败：{e}"))?;
+                response = auth_step(
+                    "键盘交互认证",
+                    handle.authenticate_keyboard_interactive_respond(answers),
+                )
+                .await?;
             }
         }
     }
@@ -1177,10 +1495,22 @@ mod tests {
         assert!(session.connection.lock().unwrap().is_none());
         let (handle, remainder) = session.split();
         assert!(remainder.connection.lock().unwrap().is_none());
-        let event = handle
-            .events
-            .recv_timeout(Duration::from_secs(20))
-            .expect("an event arrives within the timeout");
+        // 0.16.4 先有阶段 Notice 行，最后才是 Error。
+        let mut notices = Vec::new();
+        let event = loop {
+            let ev = handle
+                .events
+                .recv_timeout(Duration::from_secs(20))
+                .expect("an event arrives within the timeout");
+            match ev {
+                TermEvent::Notice(line) => notices.push(line),
+                other => break other,
+            }
+        };
+        assert!(
+            notices.iter().any(|l| l.contains("正在连接")),
+            "stage notices missing: {notices:?}"
+        );
         assert!(
             matches!(event, TermEvent::Error(_)),
             "expected TermEvent::Error, got {event:?}"
@@ -1197,11 +1527,16 @@ mod tests {
             cols: 80,
             rows: 24,
         });
-        let event = session
-            .handle
-            .events
-            .recv_timeout(Duration::from_secs(20))
-            .expect("an event arrives within the timeout");
+        let event = loop {
+            let ev = session
+                .handle
+                .events
+                .recv_timeout(Duration::from_secs(20))
+                .expect("an event arrives within the timeout");
+            if !matches!(ev, TermEvent::Notice(_)) {
+                break ev;
+            }
+        };
         match event {
             TermEvent::Error(message) => {
                 assert!(
@@ -1221,6 +1556,76 @@ mod tests {
         assert_eq!(chunks.len(), 3);
         assert_eq!(chunks[0].len(), 4096);
         assert_eq!(chunks[2].len(), 17);
+    }
+
+    #[tokio::test]
+    async fn silent_server_handshake_times_out_with_stage_notices() {
+        // 假服务器：接受 TCP 后一言不发，握手必须超时报错，
+        // 不能无限挂在「正在连接…」（0.16.4）。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let (prompt_tx, _prompt_rx) = mpsc::sync_channel::<SshPrompt>(8);
+        let broker = Arc::new(PromptBroker::new(prompt_tx));
+        let lines = Arc::new(StdMutex::new(Vec::new()));
+        let lines2 = lines.clone();
+        let notice: NoticeFn = Arc::new(move |line| {
+            lines2.lock().unwrap().push(line);
+        });
+        let cfg = SshConnect {
+            host: "127.0.0.1".to_string(),
+            port,
+            user: "test".to_string(),
+            auth: SshAuth::Auto,
+            cols: 80,
+            rows: 24,
+        };
+        let err = connect_and_auth_timed(
+            &cfg,
+            SshAuth::Auto,
+            broker,
+            notice,
+            Duration::from_secs(2),
+            Duration::from_millis(300),
+        )
+        .await
+        .err()
+        .expect("silent server must time out");
+        assert!(err.contains("握手超时"), "unexpected error: {err}");
+        let lines = lines.lock().unwrap();
+        assert!(lines.iter().any(|l| l.contains("正在连接")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("TCP 已连接")), "{lines:?}");
+    }
+
+    #[test]
+    fn default_key_paths_only_existing_in_order() {
+        // HOME 指向临时目录：只列存在的默认密钥，顺序固定。
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-ssh-keys-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(tmp.join(".ssh")).unwrap();
+        std::fs::write(tmp.join(".ssh/id_rsa"), "x").unwrap();
+        std::fs::write(tmp.join(".ssh/id_ed25519"), "x").unwrap();
+        let old = std::env::var_os("HOME");
+        std::env::set_var("HOME", &tmp);
+        let paths = default_key_paths();
+        match old {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, ["id_ed25519", "id_rsa"]);
     }
 
     #[tokio::test]
@@ -1266,5 +1671,312 @@ mod tests {
             .ask(|request_id| SshPrompt::Password { request_id })
             .await
             .is_none());
+    }
+
+    // 0.16.11 本地 russh 服务端：密码认证 + PTY + shell 全序列。
+    struct TestServer {
+        stall_pty: bool,
+    }
+    impl russh::server::Handler for TestServer {
+        type Error = russh::Error;
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+        async fn pty_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _term: &str,
+            _col: u32,
+            _row: u32,
+            _pix_w: u32,
+            _pix_h: u32,
+            _modes: &[(Pty, u32)],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if !self.stall_pty {
+                let _ = session.channel_success(channel);
+            }
+            Ok(())
+        }
+        async fn shell_request(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            let _ = session.channel_success(channel);
+            let _ = session.data(channel, b"prompt$ ".to_vec());
+            Ok(())
+        }
+        async fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            // Echo back so the full-session test can round-trip.
+            let _ = session.data(channel, data.to_vec());
+            Ok(())
+        }
+    }
+    struct TestClient;
+    impl client::Handler for TestClient {
+        type Error = russh::Error;
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    async fn spawn_test_server(stall_pty: bool) -> u16 {
+        use ssh_key::rand_core::UnwrapErr;
+        let mut rng = UnwrapErr(ssh_key::getrandom::SysRng);
+        let host_key =
+            ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
+                .unwrap();
+        let mut config = russh::server::Config::default();
+        config.keys.push(host_key);
+        config.auth_rejection_time = Duration::from_millis(10);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let _ = russh::server::run_stream(
+                Arc::new(config),
+                socket,
+                TestServer { stall_pty },
+            )
+            .await;
+        });
+        port
+    }
+
+    async fn test_handle(stall_pty: bool) -> Arc<AsyncMutex<Handle<TestClient>>> {
+        let port = spawn_test_server(stall_pty).await;
+        let mut handle = client::connect(
+            Arc::new(ClientConfig::default()),
+            ("127.0.0.1", port),
+            TestClient,
+        )
+        .await
+        .unwrap();
+        assert!(handle
+            .authenticate_password("test", "test")
+            .await
+            .unwrap()
+            .success());
+        Arc::new(AsyncMutex::new(handle))
+    }
+
+    #[tokio::test]
+    async fn open_shell_reaches_prompt_with_stage_notices() {
+        let shared = test_handle(false).await;
+        let (_ctl_tx, mut control_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SessionControl>();
+        let (_in_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let lines = Arc::new(StdMutex::new(Vec::new()));
+        let lines2 = lines.clone();
+        let notice: NoticeFn = Arc::new(move |line| {
+            lines2.lock().unwrap().push(line);
+        });
+        let mut pending = None;
+        let mut early = Vec::new();
+        let mut early_exit = None;
+        let outcome = open_shell(
+            &shared,
+            (80, 24),
+            &mut control_rx,
+            &mut input_rx,
+            &mut pending,
+            &mut early,
+            &mut early_exit,
+            &notice,
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut channel = match outcome {
+            OpenOutcome::Channel(c) => c,
+            OpenOutcome::Closed => panic!("closed"),
+            OpenOutcome::Error(e) => panic!("error: {e}"),
+        };
+        let lines = lines.lock().unwrap();
+        for stage in ["打开会话通道", "请求 PTY", "请求 shell", "shell 已打开"] {
+            assert!(lines.iter().any(|l| l.contains(stage)), "{stage}: {lines:?}");
+        }
+        drop(lines);
+        let mut got: Vec<u8> = early.concat();
+        while got.len() < 8 {
+            match tokio::time::timeout(Duration::from_secs(5), channel.wait())
+                .await
+                .expect("prompt within timeout")
+            {
+                Some(ChannelMsg::Data { data }) => got.extend_from_slice(&data),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert_eq!(got, b"prompt$ ");
+    }
+
+    #[tokio::test]
+    async fn open_shell_pty_stall_times_out() {
+        // 服务端收 PTY 请求但永不回 Success：open_shell 必须在
+        // 总超时内报错并点名阶段，不能无限挂（0.16.11）。
+        let shared = test_handle(true).await;
+        let (_ctl_tx, mut control_rx) =
+            tokio::sync::mpsc::unbounded_channel::<SessionControl>();
+        let (_in_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let notice: NoticeFn = Arc::new(|_| {});
+        let mut pending = None;
+        let mut early = Vec::new();
+        let mut early_exit = None;
+        let started = tokio::time::Instant::now();
+        let outcome = open_shell(
+            &shared,
+            (80, 24),
+            &mut control_rx,
+            &mut input_rx,
+            &mut pending,
+            &mut early,
+            &mut early_exit,
+            &notice,
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(3));
+        match outcome {
+            OpenOutcome::Error(e) => {
+                assert!(e.contains("创建终端超时"), "{e}");
+            }
+            _ => panic!("expected timeout error"),
+        }
+    }
+
+    #[test]
+    fn full_session_connect_shell_prompt_echo_roundtrip() {
+        // 0.16.12 回归：0.16.11 pump 第一轮 select! 构造
+        // sleep_until(eof_deadline.unwrap()) 时 eof_deadline
+        // 还是 None，pump 线程 panic，shell 已打开却永远
+        // 等不到提示符。open_shell 单测测不到 pump，必须
+        // 走 connect() 全会话：连接→认证→shell→提示符→
+        // 输入 echo 回环。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-ssh-e2e-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let old_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &tmp);
+
+        // 本地 russh 服务端跑在自己的 runtime 线程里。
+        let (port_tx, port_rx) = mpsc::channel::<u16>();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let port = spawn_test_server(false).await;
+                let _ = port_tx.send(port);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+        });
+        let port = port_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("test server starts");
+
+        let session = connect(SshConnect {
+            host: "127.0.0.1".to_string(),
+            port,
+            user: "test".to_string(),
+            auth: SshAuth::Password("test".to_string()),
+            cols: 80,
+            rows: 24,
+        });
+        let (handle, remainder) = session.split();
+
+        // 回答未知主机密钥提问（信任并保存到临时 HOME）。
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut connected = false;
+        let mut output: Vec<u8> = Vec::new();
+        let mut sent_echo = false;
+        while std::time::Instant::now() < deadline {
+            while let Ok(prompt) = remainder.prompts.try_recv() {
+                match prompt {
+                    SshPrompt::UnknownHost { request_id, .. }
+                    | SshPrompt::HostKeyChanged { request_id, .. } => {
+                        remainder
+                            .answer(request_id, ConnectionPromptReply::TrustAndSave);
+                    }
+                    other => panic!("unexpected prompt: {other:?}"),
+                }
+            }
+            match handle
+                .events
+                .recv_timeout(Duration::from_millis(100))
+            {
+                Ok(TermEvent::Connected) => connected = true,
+                Ok(TermEvent::Output(bytes)) => {
+                    output.extend_from_slice(&bytes);
+                    if !sent_echo
+                        && output
+                            .windows(8)
+                            .any(|w| w == b"prompt$ ")
+                    {
+                        handle.input.send(b"echo hi\n".to_vec()).unwrap();
+                        sent_echo = true;
+                    }
+                    if sent_echo
+                        && output
+                            .windows(8)
+                            .filter(|w| *w == b"echo hi\n")
+                            .count()
+                            >= 1
+                    {
+                        break;
+                    }
+                }
+                Ok(TermEvent::Error(e)) => panic!("session error: {e}"),
+                Ok(TermEvent::Exited(code)) => {
+                    panic!("session exited early: {code:?}, output={output:?}")
+                }
+                Ok(TermEvent::Notice(_)) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("event channel closed, output={output:?}")
+                }
+            }
+        }
+        let _ = handle.control.send(SessionControl::Close);
+        match old_home {
+            Some(home) => std::env::set_var("HOME", home),
+            None => std::env::remove_var("HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(connected, "Connected event must arrive");
+        assert!(
+            output.windows(8).any(|w| w == b"prompt$ "),
+            "prompt must arrive through the pump: {output:?}"
+        );
+        assert!(
+            output.windows(8).any(|w| w == b"echo hi\n"),
+            "echo roundtrip must arrive through the pump: {output:?}"
+        );
     }
 }

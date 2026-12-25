@@ -28,6 +28,13 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Verify tag matches Cargo version
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+          echo "tag=$VER cargo=$CARGO_VER"
+          test "$VER" = "$CARGO_VER"
+
       - name: Build release binary
         run: cargo build --release
 
@@ -54,7 +61,7 @@ jobs:
           mkdir -p "HapCD-$VER"
           cp -R "HapCD.app" "HapCD-$VER/HapCD.app"
           cp -R extension "HapCD-$VER/extension"
-          cp README.md "HapCD-$VER/README.md"
+          cp README.md CHANGELOG.md "HapCD-$VER/"
           cp run-serve.command "HapCD-$VER/run-serve.command"
           ditto -c -k --sequesterRsrc --keepParent "HapCD-$VER" "HapCD-$VER-macos-aarch64.zip"
           # 安装包性质的 .dmg：HapCD.app + Applications 快捷方式，拖进去即装。
@@ -87,6 +94,14 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Verify tag matches Cargo version
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}" -replace '^v', ''
+          $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          Write-Output "tag=$ver cargo=$cargoVer"
+          if ($ver -ne $cargoVer) { throw "tag $ver != Cargo.toml $cargoVer" }
+
       - name: Build release binary
         env:
           # 静态链接 VC++ 运行库：目标机器无需安装 VCRUNTIME140.dll
@@ -103,7 +118,7 @@ jobs:
           Copy-Item -Recurse extension "HapCD-$ver/extension"
           Copy-Item assets/icon.png "HapCD-$ver/icon.png"
           Copy-Item assets/icon.ico "HapCD-$ver/icon.ico"
-          Copy-Item README.md "HapCD-$ver/README.md"
+          Copy-Item README.md, CHANGELOG.md "HapCD-$ver/"
           Write-Output "== package: compress zip =="
           Compress-Archive -Path "HapCD-$ver" -DestinationPath "HapCD-$ver-windows-x86_64.zip" -Force
           # 安装包性质的 Inno Setup setup.exe（每用户安装免 UAC）
@@ -112,7 +127,7 @@ jobs:
           Copy-Item -Recurse extension stage/extension
           Copy-Item assets/icon.ico stage/icon.ico
           Copy-Item assets/icon.png stage/icon.png
-          Copy-Item README.md stage/README.md
+          Copy-Item README.md, CHANGELOG.md stage/
           Write-Output "== package: stage installer inputs =="
           Get-ChildItem -Recurse stage | Select-Object -ExpandProperty FullName
           Copy-Item packaging/windows/hapcd.iss .
@@ -179,9 +194,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cat > release-notes.md <<'EOF'
+          HapCD ${{ github.ref_name }} —— 下载、浏览器嗅探、Telegram、终端、SSH/SFTP、笔记与加密钥匙串一体化的 Rust 桌面工具。
+
+          当前状态：macOS（Apple Silicon）与 Windows（x64）正式发布；嗅探只在明确点击时下载，不自动下载；SSH 连接全程阶段提示与超时；单实例运行；数据全部在 ~/.hapcd，覆盖升级不动数据。
+
+          选哪个包：
+          - macOS：HapCD-*-macos-aarch64.dmg（拖进「应用程序」；无开发者证书，首次右键→打开）
+          - Windows：HapCD-*-windows-x86_64-setup.exe（每用户安装免管理员；SmartScreen 提示时选仍要运行）
+          - 便携版：两个平台的 zip，解压即用，内含浏览器扩展
+
+          视频解析与流媒体合并需要系统装有 yt-dlp 与 ffmpeg。用法见仓库 README，历史记录见 CHANGELOG.md。
+          EOF
           gh release create "${{ github.ref_name }}" \
             --title "HapCD ${{ github.ref_name }}" \
-            --generate-notes \
+            --notes-file release-notes.md \
             dist/HapCD-*-macos-aarch64.dmg \
             dist/HapCD-*-macos-aarch64.zip \
             dist/HapCD-*-windows-x86_64-setup.exe \

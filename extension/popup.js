@@ -43,6 +43,7 @@ async function refresh() {
         url: tab.url,
         title: tab.title || null,
         kind: "yt",
+        source: "popup",
       });
       ytBtn.textContent = r.ok ? `已发送 #${r.id}` : `失败：${r.error || "未知"}`;
     };
@@ -77,6 +78,7 @@ async function refresh() {
         action: "send",
         url: it.url,
         title: tab.title || null,
+        source: "popup",
       });
       btn.textContent = r.ok ? `已发送 #${r.id}` : `失败：${r.error || "未知"}`;
     };
@@ -93,7 +95,7 @@ document.getElementById("all").onclick = async () => {
   const data = await chrome.storage.local.get(`tab_${tab.id}`);
   const items = data[`tab_${tab.id}`] || [];
   for (const it of items) {
-    await chrome.runtime.sendMessage({ action: "send", url: it.url, title: tab.title || null });
+    await chrome.runtime.sendMessage({ action: "send", url: it.url, title: tab.title || null, source: "popup" });
   }
   refresh();
 };

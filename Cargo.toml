@@ -3,9 +3,9 @@ members = ["."]
 
 [package]
 name = "hapcd"
-version = "0.16.2"
+version = "1.0.0"
 edition = "2021"
-description = "HapCD：限速 + 任务队列 + 分类归档 + HLS/DASH 流媒体 + HuggingFace 大模型 + 图形界面 + 视频嗅探"
+description = "HapCD：下载、浏览器嗅探、Telegram、终端、SSH/SFTP、笔记与钥匙串一体化的 Rust 桌面工具"
 license = "MIT"
 
 [[bin]]
@@ -101,3 +101,4 @@ winres = "0.1"
 opt-level = 3
 lto = true
 codegen-units = 1
+strip = true

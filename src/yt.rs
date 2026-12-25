@@ -242,11 +242,11 @@ pub struct AppSettings {
     pub sidebar_width: f32,
     // ---- 0.10.0 设置页重做新增（全 serde default，老文件直接兼容） ----
     /// 界面语言："system"（跟随系统）/ "zh"（简体中文）。先存值，
-    /// 界面文案暂不翻译（设置页卡片里已注明）。
+    /// 旧版界面语言选择（1.0.0 起设置入口已去除，仅保留字段兼容旧 settings.json）。
     #[serde(default = "default_language")]
     pub language: String,
     /// 界面字号 px（默认 14）。目前只缩放设置页自身的文字，
-    /// 全界面缩放还没接（设置页卡片里已注明）。
+    /// 设置页字号（只缩放设置页，不影响主界面与终端）。
     #[serde(default = "default_ui_font_size")]
     pub ui_font_size: f32,
     /// 浅色外观时终端用的主题 id（见 term::theme::TERM_THEMES）。
@@ -261,10 +261,10 @@ pub struct AppSettings {
     /// 终端字号 px（默认 13，与 0.10.0 前写死的 FONT_SIZE 一致）。
     #[serde(default = "default_term_font_size")]
     pub term_font_size: f32,
-    /// 浅色终端背景图路径（入口先行，画布暂不绘制，设置页已注明未生效）。
+    /// 旧版浅色终端背景图路径（入口已去除，仅保留字段兼容旧 settings.json）。
     #[serde(default)]
     pub term_bg_light: String,
-    /// 深色终端背景图路径（同上，未生效）。
+    /// 旧版深色终端背景图路径（同上）。
     #[serde(default)]
     pub term_bg_dark: String,
     /// 关键字高亮总开关（「关键字高亮 · 常规」；关 = 规则保留但
@@ -847,6 +847,14 @@ fn ytdlp_download_args(
     args.push(format_sel.to_string());
     args.push("--merge-output-format".to_string());
     args.push("mp4".to_string());
+    // 机器可读进度（0.16.7）：原生下载档以前不报进度，任务行
+    // 全程 0% 空条；--newline 让每条进度独占一行便于逐行解析
+    args.push("--newline".to_string());
+    args.push("--progress-template".to_string());
+    args.push(
+        "hapcd-progress:%(progress.downloaded_bytes)s/%(progress.total_bytes)s/%(progress.total_bytes_estimate)s"
+            .to_string(),
+    );
     args.push("-o".to_string());
     args.push(out_file.to_string_lossy().to_string());
     ytdlp_page_args(args, page_url)
@@ -1129,9 +1137,10 @@ async fn fetch_yt_json(
 
 /// progress：有就把下载进度回写给调用方（GUI 的任务行就靠它刷进度条）；
 /// 不填就用空回调，命令行照常用 indicatif 的进度条。
-/// 注意：只有 m3u8 / 直链这两档有进度，yt-dlp 原生下载合并那档没有。
+/// 三档都有进度：m3u8 / 直链走引擎回调，原生合并档解析 yt-dlp 进度模板行（0.16.7）。
 /// 等 yt-dlp 子进程结束，期间每 200ms 查一次取消标志；点了暂停/取消就杀掉子进程。
 /// （tokio::select! 拿不到 child 的可变借用，所以用 try_wait 轮询。）
+#[cfg(test)]
 async fn wait_child(
     child: &mut tokio::process::Child,
     cancel: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -1148,6 +1157,43 @@ async fn wait_child(
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         }
+    }
+}
+
+/// 解析 yt-dlp 进度模板行 `hapcd-progress:<已下>/<总量>/<估算总量>`
+/// （字段可能是 NA）。返回（已下，总量）；总量优先真值、其次估算。
+pub fn parse_ytdlp_progress(line: &str) -> Option<(u64, u64)> {
+    let rest = line.trim().strip_prefix("hapcd-progress:")?;
+    let mut it = rest.split('/');
+    let downloaded: u64 = it.next()?.trim().parse().ok()?;
+    let total: u64 = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    let estimate: u64 = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+    Some((downloaded, if total > 0 { total } else { estimate }))
+}
+
+/// 分离轨两段下载（视频轨下完再下音频轨）的进度聚合：第二段
+/// downloaded 从 0 重来时，把第一段总量垫进基数，任务行进度
+/// 单调前进不回跳。返回（聚合已下，聚合总量）。
+#[derive(Default)]
+pub struct YtProgressAgg {
+    base: u64,
+    base_total: u64,
+    last_downloaded: u64,
+    last_total: u64,
+}
+
+impl YtProgressAgg {
+    pub fn feed(&mut self, downloaded: u64, total: u64) -> (u64, u64) {
+        if downloaded < self.last_downloaded && self.last_total > 0 {
+            // 新一段开始：上一段按其总量计入基数
+            self.base += self.last_total;
+            self.base_total += self.last_total;
+        }
+        self.last_downloaded = downloaded;
+        if total > 0 {
+            self.last_total = total;
+        }
+        (self.base + downloaded, self.base_total + self.last_total)
     }
 }
 
@@ -1185,6 +1231,10 @@ pub async fn download_yt(
         Some(p) if !p.is_dir() => p.clone(),
         _ => out_dir.join(format!("{}.mp4", title)),
     };
+    // 输出目录不存在先建，免得 yt-dlp/engine 写 .part 时才失败
+    if let Some(parent) = out_file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
 
     // 1. m3u8 主播放列表 → 自己的 stream 引擎（按上限挑清晰度）
     // YouTube 的 HLS 是音视频分离的：视频 m3u8 只有画面，音频是另一个 m3u8；
@@ -1292,20 +1342,77 @@ pub async fn download_yt(
     let dl_args = ytdlp_download_args(client, &cookies, &format_sel, &out_file, page_url);
     let mut child = tokio::process::Command::new(ytdlp_bin())
         .args(&dl_args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .context("调 yt-dlp 下载失败")?;
-    let status = wait_child(&mut child, &cancel).await?;
+    // 逐行读 stdout 的进度模板行回写任务行；stderr 收尾巴做错误信息。
+    // 读行放后台任务，主循环轮询子进程+取消（同 wait_child 口径）。
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    if let Some(out) = child.stdout.take() {
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let err_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    if let Some(err) = child.stderr.take() {
+        let buf = err_buf.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                g.push_str(&line);
+                g.push('\n');
+                if g.len() > 4096 {
+                    let cut = g.len() - 4096;
+                    g.drain(..cut);
+                }
+            }
+        });
+    }
+    let mut agg = YtProgressAgg::default();
+    let status = loop {
+        while let Ok(line) = rx.try_recv() {
+            if let (Some((cur, total)), Some(cb)) = (parse_ytdlp_progress(&line), gui_cb.as_ref()) {
+                let (cur, total) = agg.feed(cur, total);
+                cb(cur, total);
+            }
+        }
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if crate::engine::is_cancelled(&cancel) {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(crate::engine::stopped_err());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
+    };
     if status.success() {
         Ok(out_file)
     } else {
-        Err(anyhow!("yt-dlp 下载失败"))
+        let tail = err_buf.lock().unwrap_or_else(|e| e.into_inner()).trim().to_string();
+        if tail.is_empty() {
+            Err(anyhow!("yt-dlp 下载失败"))
+        } else {
+            Err(anyhow!("yt-dlp 下载失败：{}", tail.lines().last().unwrap_or("")))
+        }
     }
 }
 
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_attempts, error_needs_retry, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, KeywordRule, YtFormat};
+    use super::{cookie_attempts, error_needs_retry, parse_ytdlp_progress, YtProgressAgg, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, KeywordRule, YtFormat};
 
     #[test]
     fn old_settings_json_without_0100_fields_still_loads() {
@@ -1438,6 +1545,28 @@ mod tests {
         let o = dl.iter().position(|a| a == "-o").unwrap();
         assert_eq!(dl[o + 1], "/tmp/out.mp4");
         assert!(o < sep);
+    }
+
+    #[test]
+    fn ytdlp_progress_template_parses() {
+        assert_eq!(
+            parse_ytdlp_progress("hapcd-progress:1048576/41943040/NA"),
+            Some((1048576, 41943040))
+        );
+        // 总量未知用估算；都未知总量 0（不覆盖已知总量由回调侧守卫）
+        assert_eq!(parse_ytdlp_progress("hapcd-progress:500/NA/2000"), Some((500, 2000)));
+        assert_eq!(parse_ytdlp_progress("hapcd-progress:500/NA/NA"), Some((500, 0)));
+        assert_eq!(parse_ytdlp_progress("[download]  42.0% of 40MiB"), None);
+        assert_eq!(parse_ytdlp_progress("hapcd-progress:NA/100/100"), None);
+    }
+
+    #[test]
+    fn yt_progress_agg_two_tracks_monotonic() {
+        let mut agg = YtProgressAgg::default();
+        assert_eq!(agg.feed(10, 100), (10, 100)); // 视频轨
+        assert_eq!(agg.feed(100, 100), (100, 100));
+        assert_eq!(agg.feed(5, 20), (105, 120)); // 音频轨从 0 重来
+        assert_eq!(agg.feed(20, 20), (120, 120));
     }
 
     #[test]

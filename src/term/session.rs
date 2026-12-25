@@ -30,6 +30,12 @@ pub enum TermEvent {
     Exited(Option<i32>),
     /// Fatal session error (spawn failed, connection failed, ...). Display as-is in Chinese UI.
     Error(String),
+    /// 0.16.4 连接阶段提示行（SSH 解析/TCP/握手/认证）：只写进
+    /// 终端画面，不算会话输出（不能触发「已连接」判定/日志/通知）。
+    Notice(String),
+    /// 0.16.11 SSH shell 通道已打开（不等第一批输出）：GUI 据此
+    /// 把状态翻「已连接」；不带画面内容。
+    Connected,
 }
 
 /// Control messages from the GUI to a session.

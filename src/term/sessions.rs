@@ -51,7 +51,7 @@ impl SessionStatus {
     /// calls this while draining `handle.events` on Tick.
     pub fn from_event(event: &TermEvent) -> Option<Self> {
         match event {
-            TermEvent::Output(_) => None,
+            TermEvent::Output(_) | TermEvent::Notice(_) | TermEvent::Connected => None,
             TermEvent::Exited(code) => Some(SessionStatus::Exited(*code)),
             TermEvent::Error(msg) => Some(SessionStatus::Error(msg.clone())),
         }

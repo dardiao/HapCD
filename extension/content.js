@@ -50,7 +50,7 @@ function ensureBtn() {
   btn = document.createElement("button");
   btn.id = BTN_ID;
   btn.type = "button";
-  btn.textContent = "HapCD 下载";
+  btn.textContent = "使用 HapCD 下载";
   btn.title = "用 HapCD 下载这个视频";
   btn.style.cssText = [
     "position: fixed",
@@ -85,6 +85,7 @@ function ensureBtn() {
         url: t.url,
         title: document.title || null,
         kind: t.kind,
+        source: "page_button",
       });
       btn.textContent = r && r.ok ? "已发送 #" + r.id : "发送失败";
     } catch (e) {

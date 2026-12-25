@@ -813,6 +813,8 @@ mod tests {
             TermEvent::Output(bytes) => assert!(!bytes.is_empty()),
             TermEvent::Error(msg) => panic!("session error: {msg}"),
             TermEvent::Exited(code) => panic!("shell exited immediately: {code:?}"),
+            TermEvent::Notice(line) => panic!("unexpected notice: {line}"),
+            TermEvent::Connected => panic!("unexpected connected"),
         }
         // Ask the shell to exit, then expect Exited(0). 用 exit 0 而不是
         // 光秃秃的 exit：zsh 里不带参数的 exit 按上一条命令的状态退出，
