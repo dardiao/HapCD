@@ -114,7 +114,7 @@ impl LocalSession {
     /// close call to remember.
     #[cfg(test)]
     pub fn spawn(cols: u32, rows: u32) -> std::io::Result<SessionHandle> {
-        Self::spawn_with(cols, rows, None)
+        spawn_retry(|| Self::spawn_with(cols, rows, None))
     }
 
     /// Spawn a chosen shell/command (0.12.0 本地终端设置：默认终端 /
@@ -741,6 +741,51 @@ fn split_command(c: &str) -> Vec<String> {
     out
 }
 
+/// Test-only: serialize tests that spawn real PTY shells. Each live
+/// session holds ~3 fds (master + cloned reader + writer) and the
+/// macOS default soft fd limit is 256, while cargo runs the whole
+/// suite in parallel — several PTY tests at once plus file/socket
+/// tests can exhaust fds and fail a spawn with EMFILE
+/// ("dup of fd N failed", seen on the user's Mac 2026-12-25).
+/// Real-spawn tests take this guard for their whole body.
+#[cfg(test)]
+pub(crate) fn pty_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Test-only spawn retry: even serialized, unrelated parallel tests
+/// (files, sockets) can momentarily hold enough fds to EMFILE a PTY
+/// spawn under a 256 soft limit. Retry briefly with backoff; any
+/// non-EMFILE error returns immediately. Production spawn paths do
+/// not retry — a real EMFILE there must surface to the user.
+#[cfg(test)]
+pub(crate) fn spawn_retry(
+    mut attempt: impl FnMut() -> std::io::Result<SessionHandle>,
+) -> std::io::Result<SessionHandle> {
+    let mut last = None;
+    for i in 0..20 {
+        match attempt() {
+            Ok(handle) => return Ok(handle),
+            Err(e) if is_emfile(&e) => {
+                last = Some(e);
+                std::thread::sleep(Duration::from_millis(100 + i * 50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("retry loop ran"))
+}
+
+#[cfg(test)]
+fn is_emfile(e: &std::io::Error) -> bool {
+    if e.raw_os_error() == Some(24) {
+        return true;
+    }
+    let msg = e.to_string();
+    msg.contains("Too many open files") || msg.contains("dup of fd")
+}
+
 fn io_error(message: String) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Other, message)
 }
@@ -757,6 +802,7 @@ mod tests {
         if !std::path::Path::new(shell_program()).exists() {
             return;
         }
+        let _pty_guard = pty_test_guard();
         let handle = LocalSession::spawn(80, 24).expect("spawn shell");
         // The interactive shell prints a prompt; wait briefly for output.
         let first = handle
@@ -784,5 +830,22 @@ mod tests {
             }
         }
         assert_eq!(exited, Some(Some(0)));
+    }
+
+    #[test]
+    fn emfile_detection_covers_wrapped_spawn_errors() {
+        // The exact Mac failure shape (portable-pty dup error wrapped
+        // by spawn_with) plus the plain OS error; unrelated errors
+        // must not retry.
+        assert!(is_emfile(&io_error(
+            "无法启动 shell（/bin/zsh）：dup of fd 247 failed".to_string()
+        )));
+        assert!(is_emfile(&std::io::Error::from_raw_os_error(24)));
+        assert!(is_emfile(&io_error(
+            "无法创建伪终端：Too many open files (os error 24)".to_string()
+        )));
+        assert!(!is_emfile(&io_error(
+            "无法启动 shell（/bin/zsh）：No such file or directory".to_string()
+        )));
     }
 }

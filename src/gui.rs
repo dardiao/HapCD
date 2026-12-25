@@ -2001,6 +2001,29 @@ fn ghost_style(theme: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// 终端右键菜单项样式（0.15.3，学 ShellRS）：胶囊底只在鼠标
+/// 悬浮（或按下）时出现，未悬浮项完全透明、无描边——不能用
+/// ghost_style（常驻弱底色+边框，每项都像胶囊）。菜单容器
+/// 自带 4px 内边距，胶囊天然内缩。浅/深主题都取背景强色，
+/// 深色下即深灰胶囊。
+fn menu_item_style(theme: &Theme, status: button::Status) -> button::Style {
+    let p = theme.palette();
+    let ext = theme.extended_palette();
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => ext.background.strong.color,
+        _ => iced::Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(iced::Background::Color(bg)),
+        text_color: p.text,
+        border: iced::Border {
+            radius: 6.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// 分段条：按线程数画段格，已完成段数按总进度近似（引擎不报逐段进度）。
 fn segment_strip(t: &GuiTask, pct: f32) -> Element<'static, Message> {
     let segs = t.threads.clamp(1, 32);
@@ -11814,13 +11837,23 @@ impl App {
                     )
                     .padding([4, 12])
                     .width(Length::Fixed(216.0))
-                    .style(ghost_style)
+                    .style(menu_item_style)
                     .on_press(Message::TermContextAction(action))
                 };
                 let sep = || {
-                    container(text("").size(2))
-                        .width(Length::Fixed(216.0))
-                        .height(Length::Fixed(1.0))
+                    container(
+                        container(text("").size(2))
+                            .width(Fill)
+                            .height(Length::Fixed(1.0))
+                            .style(|theme: &Theme| container::Style {
+                                background: Some(iced::Background::Color(
+                                    theme.extended_palette().background.strong.color,
+                                )),
+                                ..Default::default()
+                            }),
+                    )
+                    .width(Length::Fixed(216.0))
+                    .padding([2, 8])
                 };
                 let mut menu = column![
                     item("复制".into(), format!("{cmd}C"), "copy"),
@@ -15737,6 +15770,30 @@ mod tests {
         assert_eq!(strip_ansi("\u{1b}[31mERROR\u{1b}[0m plain\r\n"), "ERROR plain\n");
         assert_eq!(strip_ansi("\u{1b}]0;title\u{7}after"), "after");
         assert_eq!(strip_ansi("no escapes"), "no escapes");
+    }
+
+    #[test]
+    fn menu_item_capsule_only_on_hover() {
+        // 0.15.3：右键菜单胶囊只在悬浮/按下出现，未悬浮透明无描边，
+        // 浅/深主题同口径。
+        for theme in [Theme::Light, Theme::Dark] {
+            let idle = menu_item_style(&theme, button::Status::Active);
+            assert_eq!(
+                idle.background,
+                Some(iced::Background::Color(iced::Color::TRANSPARENT))
+            );
+            assert_eq!(idle.border.width, 0.0);
+            for status in [button::Status::Hovered, button::Status::Pressed] {
+                let hover = menu_item_style(&theme, status);
+                assert_eq!(
+                    hover.background,
+                    Some(iced::Background::Color(
+                        theme.extended_palette().background.strong.color
+                    ))
+                );
+                assert_eq!(hover.border.width, 0.0);
+            }
+        }
     }
 
     #[test]

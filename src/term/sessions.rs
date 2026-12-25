@@ -177,7 +177,13 @@ impl TermSessions {
     /// nothing is registered then.
     #[cfg(test)]
     pub fn spawn_local(&mut self, cols: u32, rows: u32) -> std::io::Result<u64> {
-        self.spawn_local_with(cols, rows, None, None)
+        // Test-only EMFILE retry (see local::spawn_retry): parallel
+        // tests under macOS's 256 soft fd limit can transiently
+        // exhaust fds; production spawn_local_with does not retry.
+        let handle = crate::term::local::spawn_retry(|| {
+            LocalSession::spawn_with(cols, rows, None)
+        })?;
+        Ok(self.register_local(handle, cols, rows, None))
     }
 
     /// Spawn local with chosen shell command + tab name (0.12.0).
@@ -189,6 +195,19 @@ impl TermSessions {
         name: Option<String>,
     ) -> std::io::Result<u64> {
         let handle = LocalSession::spawn_with(cols, rows, command)?;
+        Ok(self.register_local(handle, cols, rows, name))
+    }
+
+    /// Register an already-spawned local session as a new tab
+    /// (naming, numbering, activation shared by the real spawn path
+    /// and dummy-handle tests).
+    fn register_local(
+        &mut self,
+        handle: SessionHandle,
+        cols: u32,
+        rows: u32,
+        name: Option<String>,
+    ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let name = name.unwrap_or_else(|| format!("本地终端 {}", self.next_local));
@@ -203,7 +222,7 @@ impl TermSessions {
             last_sent_size: Some((cols, rows)),
         });
         self.active_id = Some(id);
-        Ok(id)
+        id
     }
 
     /// Register an already-connected SSH session as a new tab.
@@ -343,6 +362,14 @@ mod tests {
         SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0)))
     }
 
+    /// Register a local tab backed by a dummy handle: naming /
+    /// numbering / switch / close logic without spawning a real
+    /// shell (no PTY fds — see local::pty_test_guard for why real
+    /// spawns in parallel tests are fd-fragile on macOS).
+    fn add_dummy_local(mgr: &mut TermSessions) -> u64 {
+        mgr.register_local(dummy_handle(), 80, 24, None)
+    }
+
     #[test]
     fn feed_output_forwards_terminal_replies_to_session_input() {
         // Dummy handle whose input receiver we keep: whatever
@@ -436,13 +463,12 @@ mod tests {
 
     #[test]
     fn spawn_three_locals_are_named_1_2_3_and_last_is_active() {
-        if !shell_available() {
-            return;
-        }
+        // Pure tab logic: dummy handles, no real shells (fd-safe
+        // under parallel tests; real spawn is covered elsewhere).
         let mut mgr = TermSessions::new();
-        let id1 = mgr.spawn_local(80, 24).expect("spawn 1");
-        let id2 = mgr.spawn_local(80, 24).expect("spawn 2");
-        let id3 = mgr.spawn_local(80, 24).expect("spawn 3");
+        let id1 = add_dummy_local(&mut mgr);
+        let id2 = add_dummy_local(&mut mgr);
+        let id3 = add_dummy_local(&mut mgr);
         assert_eq!(mgr.len(), 3);
         assert_ne!(id1, id2);
         assert_ne!(id2, id3);
@@ -464,13 +490,12 @@ mod tests {
 
     #[test]
     fn switch_and_close_middle_leaves_others_untouched() {
-        if !shell_available() {
-            return;
-        }
+        // Pure tab logic: dummy handles, no real shells (fd-safe
+        // under parallel tests; real spawn is covered elsewhere).
         let mut mgr = TermSessions::new();
-        let id1 = mgr.spawn_local(80, 24).expect("spawn 1");
-        let id2 = mgr.spawn_local(80, 24).expect("spawn 2");
-        let id3 = mgr.spawn_local(80, 24).expect("spawn 3");
+        let id1 = add_dummy_local(&mut mgr);
+        let id2 = add_dummy_local(&mut mgr);
+        let id3 = add_dummy_local(&mut mgr);
 
         assert!(mgr.switch(id2));
         assert_eq!(mgr.active().unwrap().id, id2);
@@ -506,7 +531,7 @@ mod tests {
         assert!(!mgr.close(id1));
 
         // Numbering is never reused: the next local tab is 4, not 1.
-        let id4 = mgr.spawn_local(80, 24).expect("spawn 4");
+        let id4 = add_dummy_local(&mut mgr);
         assert_eq!(mgr.get(id4).unwrap().name, "本地终端 4");
         assert_eq!(mgr.active_id, Some(id4));
         assert!(mgr.close(id4));
@@ -560,6 +585,7 @@ mod tests {
         if !shell_available() {
             return;
         }
+        let _pty_guard = crate::term::local::pty_test_guard();
         let mut mgr = TermSessions::new();
         let id = mgr.spawn_local(80, 24).expect("spawn");
         // Take the events receiver out of the manager so it survives
@@ -590,6 +616,7 @@ mod tests {
         if !shell_available() {
             return;
         }
+        let _pty_guard = crate::term::local::pty_test_guard();
         let mut mgr = TermSessions::new();
         let id = mgr.spawn_local(80, 24).expect("spawn");
         // Take the events receiver out of the manager so it survives
@@ -671,6 +698,7 @@ mod tests {
         if !shell_available() {
             return;
         }
+        let _pty_guard = crate::term::local::pty_test_guard();
         let mut mgr = TermSessions::new();
         let id1 = mgr.spawn_local(80, 24).expect("spawn 1");
         let id2 = mgr.spawn_local(80, 24).expect("spawn 2");
@@ -776,6 +804,7 @@ mod tests {
         // prompt, and synchronicity itself (close completed,
         // conhost gone, reader finished before return) is guarded
         // by the close_all / dropping_manager tests above.
+        let _pty_guard = crate::term::local::pty_test_guard();
         let mut mgr = TermSessions::new();
         let id1 = mgr.spawn_local(80, 24).expect("spawn 1");
         let id2 = mgr.spawn_local(80, 24).expect("spawn 2");

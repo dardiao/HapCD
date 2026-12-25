@@ -1,7 +1,7 @@
 ; HapCD Windows 安装包（Inno Setup 6，每用户安装免 UAC）
 ; 构建：ISCC /DMyAppVersion=<版本> hapcd.iss（CI 在 stage 目录旁运行）
 #ifndef MyAppVersion
-  #define MyAppVersion "0.15.2"
+  #define MyAppVersion "0.15.4"
 #endif
 #define MyAppName "HapCD"
 #define MyAppExeName "hapcd.exe"
@@ -29,7 +29,12 @@ RestartApplications=no
 ChangesAssociations=no
 
 [Languages]
+; Chinese only when CI found/downloaded a compatible isl and passes
+; /DWithChinese; otherwise English-only instead of failing the build
+; (the unofficial isl lags new Inno message IDs and can break ISCC).
+#ifdef WithChinese
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+#endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
