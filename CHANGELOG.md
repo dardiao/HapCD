@@ -1,5 +1,9 @@
 # HapCD 更新日志
 
+## 1.0.1
+
+- 补齐 MIT 许可：仓库根目录新增 LICENSE（Copyright (c) 2026 Hap Series Inc.），README 许可一节写明自有代码 MIT、第三方依赖与内嵌字体（OFL 1.1）保留各自许可；发布包（zip/setup/dmg）内附 LICENSE。本体代码为全新自写（Navop/ShellRS 仅设计参考），无 GPL 代码。若 1.0.0 尚未推送，可直接盖本版只打 v1.0.1 标签。
+
 v1.0.0 之前的版本记录（原 README「版本历史」整段移入此处；README 只说明当前最新版状态）。
 
 ## 1.0.0 之前

@@ -1,14 +1,14 @@
 # HapCD
 
-**当前最新版：v1.0.0**
+**当前最新版：v1.0.1**
 
 HapCD 是一个用 Rust 写的桌面工具，把日常下载和终端工作收进同一个程序：多线程下载、视频页面解析、浏览器嗅探、Telegram 下载、本地/SSH 终端、SFTP 文件传输、笔记和加密钥匙串。图形界面与命令行共用同一套引擎和数据目录。
 
-v1.0.0 是 HapCD 的第一个正式版：下载与终端两条主线已经完整闭环——任务能建、能停、能续、能验；嗅探只在明确点击时下载；SSH 从连接、认证到 shell 打开全程有阶段提示和超时；程序单实例运行，不会多开互相抢数据。历史版本记录见 [CHANGELOG.md](CHANGELOG.md)，本说明只讲当前版本的状态与用法。
+v1.0.1 是 HapCD 的正式版（1.0.0 为首个正式版，本版补齐 MIT 许可文件）：下载与终端两条主线已经完整闭环——任务能建、能停、能续、能验；嗅探只在明确点击时下载；SSH 从连接、认证到 shell 打开全程有阶段提示和超时；程序单实例运行，不会多开互相抢数据。历史版本记录见 [CHANGELOG.md](CHANGELOG.md)，本说明只讲当前版本的状态与用法。
 
 ## 当前状态
 
-| 方面 | v1.0.0 的状态 |
+| 方面 | v1.0.1 的状态 |
 |---|---|
 | 平台 | macOS（Apple Silicon）、Windows（x64）正式发布；Linux 可从源码构建 |
 | 发布包 | macOS `.dmg` + 便携 zip；Windows Inno Setup `setup.exe` + 便携 zip；另附 GitHub 自动生成的 2 个源码包，共 6 个资产 |
@@ -53,10 +53,10 @@ v1.0.0 是 HapCD 的第一个正式版：下载与终端两条主线已经完整
 
 ## 安装
 
-到 GitHub Release 下载 v1.0.0：
+到 GitHub Release 下载 v1.0.1：
 
-- **macOS（Apple Silicon）**：`HapCD-1.0.0-macos-aarch64.dmg`，打开后把 `HapCD.app` 拖进「应用程序」。没有 Apple 开发者证书签名/公证，首次打开若提示无法验证开发者，右键点 HapCD.app → 打开，确认一次即可。
-- **Windows（x64）**：`HapCD-1.0.0-windows-x86_64-setup.exe` 双击安装。每用户安装到 `%LOCALAPPDATA%\Programs\HapCD`，不需要管理员权限，带开始菜单快捷方式和卸载程序，支持静默安装（`/VERYSILENT`）。没有代码签名证书，SmartScreen 提示时点「更多信息 → 仍要运行」。
+- **macOS（Apple Silicon）**：`HapCD-1.0.1-macos-aarch64.dmg`，打开后把 `HapCD.app` 拖进「应用程序」。没有 Apple 开发者证书签名/公证，首次打开若提示无法验证开发者，右键点 HapCD.app → 打开，确认一次即可。
+- **Windows（x64）**：`HapCD-1.0.1-windows-x86_64-setup.exe` 双击安装。每用户安装到 `%LOCALAPPDATA%\Programs\HapCD`，不需要管理员权限，带开始菜单快捷方式和卸载程序，支持静默安装（`/VERYSILENT`）。没有代码签名证书，SmartScreen 提示时点「更多信息 → 仍要运行」。
 - **便携版**：两个平台都有 zip（`...-macos-aarch64.zip` / `...-windows-x86_64.zip`），解压即用，内含浏览器扩展文件夹。
 
 视频解析与流媒体合并需要系统装有 `yt-dlp` 与 `ffmpeg`（在 PATH 里即可）。
@@ -115,11 +115,15 @@ git clone https://github.com/dardiao/HapCD.git
 cd HapCD
 cargo test
 cargo build --release
-./target/release/hapcd --version   # hapcd 1.0.0
+./target/release/hapcd --version   # hapcd 1.0.1
 ```
 
 需要较新的 stable Rust。macOS 构建用系统终端（arm64），链接报错时装 Xcode 命令行工具（`xcode-select --install`）；Windows 用原生 MSVC 工具链，CI 以静态链接 VC++ 运行库方式打包，目标机器无需另装运行库。
 
 ## 许可与边界
 
-HapCD 本体为 MIT 许可。终端与 SSH/SFTP 的设计参考过 Navop、ShellRS 等同类软件的行为与信息架构，代码为全新自写，未复制其源码；SSH/SFTP 协议层建在上游开源库 russh / russh-sftp 之上。下载内容请遵守目标站点的服务条款与当地法律。
+HapCD 本体（自有代码，含浏览器扩展与图标）为 [MIT 许可](LICENSE)，Copyright (c) 2026 Hap Series Inc.。终端与 SSH/SFTP 的设计参考过 Navop、ShellRS 等同类软件的行为与信息架构，代码为全新自写，未复制或改编其源码。
+
+第三方组件保留各自许可，不在本体的 MIT 授权范围内：Rust 依赖均为宽松许可（MIT / Apache-2.0 / BSD / Zlib / ISC / Unicode 等，双许可的取宽松项），SSH/SFTP 协议层建在上游 russh / russh-sftp 之上；内嵌字体 Symbols Nerd Font Mono 与 Noto Sans SC（子集）为 SIL Open Font License 1.1，许可文本见 `assets/fonts/LICENSE-NerdFonts.txt`，随包分发时保留。视频解析调用系统安装的 yt-dlp / ffmpeg（不随包分发），其许可归各自项目。
+
+下载内容请遵守目标站点的服务条款与当地法律。

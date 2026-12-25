@@ -16466,6 +16466,15 @@ mod tests {
             !readme.contains("## 版本历史"),
             "README 不直接放更新日志，历史记录在 CHANGELOG.md"
         );
+        // 1.0.1 起本体 MIT：LICENSE 必须在仓库根且与 Cargo.toml
+        // license = "MIT" 对齐，README 许可一节链接它。
+        let license = include_str!("../LICENSE");
+        assert!(license.starts_with("MIT License"), "LICENSE 应为 MIT 全文");
+        assert!(
+            license.contains("Copyright (c) 2026 Hap Series Inc."),
+            "LICENSE 版权持有人应为 Hap Series Inc."
+        );
+        assert!(readme.contains("[MIT 许可](LICENSE)"), "README 应链接 LICENSE");
     }
 
     #[test]
