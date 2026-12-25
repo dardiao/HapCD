@@ -1,7 +1,7 @@
 ; HapCD Windows 安装包（Inno Setup 6，每用户安装免 UAC）
 ; 构建：ISCC /DMyAppVersion=<版本> hapcd.iss（CI 在 stage 目录旁运行）
 #ifndef MyAppVersion
-  #define MyAppVersion "0.16.1"
+  #define MyAppVersion "0.16.2"
 #endif
 #define MyAppName "HapCD"
 #define MyAppExeName "hapcd.exe"
