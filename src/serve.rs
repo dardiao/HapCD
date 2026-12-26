@@ -174,6 +174,18 @@ pub fn canonical_key(url: &str) -> String {
     no_frag.to_string()
 }
 
+/// 1.0.18：视频页链接规范化。扩展/粘贴带来的 watch 链接常带
+/// t/list/si 等参数，甚至是 manifest.googlevideo 清单直链（签名
+/// 会过期，itag/614 之类拉清单 404）——一律收敛成干净 watch 链接
+/// 再交给 yt-dlp 重新解析，绝不拿过期清单当任务链接。
+pub fn normalize_video_url(url: &str) -> String {
+    let key = canonical_key(url);
+    if let Some(id) = key.strip_prefix("yt:") {
+        return format!("https://www.youtube.com/watch?v={id}");
+    }
+    url.trim().to_string()
+}
+
 /// 完成判定：输出文件真实存在且大小 > 0 才算完成；0B / 不存在 = 失败。
 /// 返回文件大小（完成时回写 downloaded/total，免得列表显示「完成 0% 0 B」）。
 pub fn verify_output(path: &std::path::Path) -> Result<u64, String> {
@@ -273,7 +285,7 @@ async fn handle_sniff(
     if !origin_allowed(origin) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let url = req.url.trim().to_string();
+    let url = normalize_video_url(req.url.trim());
     if url.len() > 8192 || req.title.as_deref().is_some_and(|s| s.len() > 1024) {
         return Ok((cors, Json(sniff_resp(0, "拒绝：链接或标题过长".to_string(), false))));
     }
@@ -522,7 +534,7 @@ pub async fn run_serve_shutdown(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_key, clean_page_title, cors_headers, is_explicit_download, is_video_page, origin_allowed, sniff_resp, upsert_candidate, verify_output, SniffCandidate, SniffReq};
+    use super::{canonical_key, normalize_video_url, clean_page_title, cors_headers, is_explicit_download, is_video_page, origin_allowed, sniff_resp, upsert_candidate, verify_output, SniffCandidate, SniffReq};
 
     #[test]
     fn video_pages_route_to_ytdlp_not_http() {
@@ -565,6 +577,15 @@ mod tests {
             canonical_key("HTTPS://Example.COM/File.zip#frag"),
             "https://example.com/File.zip"
         );
+    }
+
+    #[test]
+    fn normalize_video_url_strips_params_to_clean_watch() {
+        assert_eq!(normalize_video_url("https://www.youtube.com/watch?v=bjiqKV4GzAQ&t=42&list=PLx"),
+                   "https://www.youtube.com/watch?v=bjiqKV4GzAQ");
+        assert_eq!(normalize_video_url("https://youtu.be/bjiqKV4GzAQ?si=abc"),
+                   "https://www.youtube.com/watch?v=bjiqKV4GzAQ");
+        assert_eq!(normalize_video_url("https://example.com/a.mp4"), "https://example.com/a.mp4");
     }
 
     #[test]

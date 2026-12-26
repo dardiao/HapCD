@@ -70,9 +70,10 @@ async fn fetch_text(client: &Client, url: &str) -> Result<String> {
         .get(url)
         .send()
         .await
-        .with_context(|| format!("拉播放列表失败：{}", url))?;
+        .context("拉播放列表失败（网络不通或清单已过期）")?;
     if !resp.status().is_success() {
-        return Err(anyhow!("拉播放列表失败，HTTP {}：{}", resp.status(), url));
+        // 1.0.18：不把带签名的清单长链接打进状态栏/日志
+        return Err(anyhow!("拉播放列表失败，HTTP {}（清单已过期或被拒）", resp.status()));
     }
     Ok(resp.text().await?)
 }

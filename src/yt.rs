@@ -938,6 +938,12 @@ fn pick_m3u8_video_audio(formats: &[YtFormat], quality: u32) -> (Option<(u32, St
         if !proto.contains("m3u8") && !url.contains(".m3u8") {
             continue;
         }
+        // 1.0.18：YouTube HLS 清单（manifest.googlevideo，itag/614 等）
+        // 签名短命、拉清单常 404，且分片是 fMP4——不走 m3u8 档，
+        // 直接落到直链/yt-dlp 原生档重新解析
+        if url.contains("manifest.googlevideo.com") || url.contains("googlevideo.com/api/manifest") {
+            continue;
+        }
         let v = f.vcodec.as_deref().unwrap_or("unknown");
         let a = f.acodec.as_deref().unwrap_or("unknown");
         if v == "none" && a != "none" {
@@ -1318,9 +1324,11 @@ pub async fn download_yt(
                 }
                 return Ok(out_file);
             }
-            // YouTube 的 HLS 是 fMP4 分片（#EXT-X-MAP），流媒体引擎下不了：
-            // 不报错退出，改走下面的直链 / yt-dlp 原生下载
-            Err(e) if e.to_string().contains("fMP4") => {
+            // 1.0.18：m3u8 档任何失败（fMP4 分片、清单过期 404 等）
+            // 都不报错退出，改走下面的直链 / yt-dlp 原生下载；
+            // 只有用户暂停/取消才真停
+            Err(e) if !crate::engine::is_cancelled(&cancel) => {
+                println!("m3u8 档失败（{}），改走直链 / yt-dlp 原生下载", e);
                 println!("这个 HLS 是 fMP4 分片，流媒体引擎下不了，改走 yt-dlp 原生下载");
                 // stream 引擎可能留了临时目录（.<文件名>-hapcd-tmp-<随机>），清理掉
                 if let Some(stem) = out_file.file_stem().and_then(|s| s.to_str()) {
@@ -1804,6 +1812,17 @@ mod tests {
         // 一边没给按另一边算
         assert_eq!(short_side(&fmt("a", Some(720), "avc1", "mp4a", None)), 720);
         assert_eq!(short_side(&fmt_wh("a", None, None, "avc1", "mp4a", "1")), 0);
+    }
+
+    #[test]
+    fn googlevideo_hls_manifest_never_picked() {
+        // 1.0.18 回归：itag/614 清单 404，YouTube HLS 不进 m3u8 档
+        let fs = vec![
+            fmt("https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/614/x.m3u8", Some(1080), "avc1", "none", None),
+            fmt("https://cdn.example.com/v.m3u8", Some(720), "avc1", "mp4a", None),
+        ];
+        let (v, _) = pick_m3u8_video_audio(&fs, 1080);
+        assert_eq!(v.map(|(_, u, _)| u), Some("https://cdn.example.com/v.m3u8".to_string()));
     }
 
     #[test]

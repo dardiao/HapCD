@@ -636,7 +636,7 @@ impl TaskStore {
     }
 
     pub fn create_gui_task(&mut self, url: String, rename: String, threads: usize, limit: String, dir: String, yt_page: bool, checksum: String, direct: bool) {
-        let url = url.trim().to_string();
+        let url = crate::serve::normalize_video_url(url.trim());
         // 已知视频页面一律走 yt-dlp（除非用户明确选了直接下载）
         let yt_page = yt_page || (!direct && crate::serve::is_video_page(&url));
         if url.is_empty() {
@@ -709,7 +709,9 @@ impl TaskStore {
         let max = self.auth.max_concurrent.max(1);
         let active = {
             let tasks = self.tasks.lock().unwrap();
-            tasks.iter().filter(|t| t.status == "下载中").count()
+            // 1.0.18：嗅探任务由 serve 在下、已删任务不占位，
+            // 计数把它们算进去会让 GUI 排队任务永远等不到空位
+            tasks.iter().filter(|t| !t.sniffed && !t.deleted && t.status == "下载中").count()
         };
         if active >= max {
             return;
@@ -728,14 +730,14 @@ impl TaskStore {
         let max = self.auth.max_concurrent.max(1);
         let ids: Vec<usize> = {
             let tasks = self.tasks.lock().unwrap();
-            let active = tasks.iter().filter(|t| t.status == "下载中").count();
+            let active = tasks.iter().filter(|t| !t.sniffed && !t.deleted && t.status == "下载中").count();
             if active >= max {
                 return;
             }
             let n = max - active;
             tasks
                 .iter()
-                .filter(|t| !t.deleted && t.status == "排队")
+                .filter(|t| !t.deleted && !t.sniffed && t.status == "排队")
                 .take(n)
                 .map(|t| t.id)
                 .collect()
