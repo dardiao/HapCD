@@ -81,21 +81,27 @@ pub enum GlyphFont {
     Main,
     Icon,
     Cjk,
-    Symbol,
 }
 
 pub fn glyph_font(ch: char) -> GlyphFont {
     let cp = ch as u32;
     match cp {
-        // Private Use Areas (BMP + supplementary): Nerd Font icons.
-        0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD => GlyphFont::Icon,
+        // ASCII + Latin-1/Latin Extended: the configured terminal
+        // font always covers these.
+        0x00..=0x24F => GlyphFont::Main,
         // CJK unified + extensions, kana, hangul, fullwidth forms.
         0x2E80..=0x9FFF | 0xA000..=0xAFFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
         | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0x20000..=0x2FA1F => GlyphFont::Cjk,
-        // Arrows, math, dingbats, misc symbols, emoji presentation
-        // ranges that monospace fonts often lack.
-        0x2190..=0x2BFF | 0x1F000..=0x1FAFF => GlyphFont::Symbol,
-        _ => GlyphFont::Main,
+        // Everything else (1.0.3 general missing-glyph fallback):
+        // all PUA planes, symbols, dingbats, emoji ranges, and any
+        // other script the monospace main font lacks. The embedded
+        // icon font is tried first; cosmic-text script fallback
+        // still finds a platform font for glyphs it does not carry
+        // (verified by the shaping regression test), so this can
+        // only turn .notdef boxes into real glyphs. ls/eza icons
+        // tofu'd on Mac while printf of BMP PUA worked, i.e. the
+        // failing codepoints were outside the old range list.
+        _ => GlyphFont::Icon,
     }
 }
 
@@ -116,14 +122,6 @@ pub fn font_for(ch: char, family: &str, bold: bool, italic: bool) -> Font {
             { Font::with_name("Microsoft YaHei") }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             { Font::with_name("Noto Sans CJK SC") }
-        }
-        GlyphFont::Symbol => {
-            #[cfg(target_os = "macos")]
-            { Font::with_name("Apple Symbols") }
-            #[cfg(target_os = "windows")]
-            { Font::with_name("Segoe UI Symbol") }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            { Font::with_name("Noto Sans Symbols 2") }
         }
     };
     // 1.0.2 tofu regression: fallback fonts must stay Regular/Normal.
@@ -768,7 +766,7 @@ impl<'a> TermCanvas<'a> {
             // wrap or drift; the frame cache absorbs the cost.
             for col in 0..cols {
                 let cell = &cells[row * cols + col];
-                if cell.ch == ' ' || cell.spacer {
+                if ((cell.ch == ' ' || cell.ch.is_control()) && cell.zerowidth_len == 0) || cell.spacer {
                     continue;
                 }
                 let (fg, _) = eff(cell);
@@ -788,6 +786,23 @@ impl<'a> TermCanvas<'a> {
                     font: font_for(cell.ch, self.font_family, cell.bold, cell.italic),
                     ..Default::default()
                 });
+                // Zero-width attachments (1.0.3): draw over the cell
+                // with the same per-glyph font routing; skip joiners
+                // and variation selectors (no glyph of their own).
+                for zw in &cell.zerowidth[..cell.zerowidth_len] {
+                    if zw.is_control() || matches!(zw, '\u{200d}' | '\u{fe0e}' | '\u{fe0f}') {
+                        continue;
+                    }
+                    frame.fill_text(Text {
+                        content: zw.to_string(),
+                        position: Point::new(col as f32 * cw - cw * 0.25, y),
+                        max_width: cell_w + cw * 0.5,
+                        color: fg,
+                        size: Pixels(font_size),
+                        font: font_for(*zw, self.font_family, cell.bold, cell.italic),
+                        ..Default::default()
+                    });
+                }
             }
             // Underline / strikethrough spans.
             for (flag, y_off) in [(0u8, ch - 2.0), (1u8, ch * 0.55)] {
@@ -837,7 +852,7 @@ impl<'a> TermCanvas<'a> {
                     CursorShape::Block => {
                         frame.fill_rectangle(Point::new(x, y), Size::new(w, ch), cursor_color);
                         if let Some(cell) = cells.get(idx) {
-                            if cell.ch != ' ' && !cell.spacer {
+                            if cell.ch != ' ' && !cell.ch.is_control() && !cell.spacer {
                                 frame.fill_text(Text {
                                     content: cell.ch.to_string(),
                                     position: Point::new(x, y),
@@ -1615,7 +1630,7 @@ mod tests {
         assert_eq!(glyph_font('\u{f0001}'), GlyphFont::Icon);
         assert_eq!(glyph_font('中'), GlyphFont::Cjk);
         assert_eq!(glyph_font('あ'), GlyphFont::Cjk);
-        assert_eq!(glyph_font('→'), GlyphFont::Symbol);
+        assert_eq!(glyph_font('→'), GlyphFont::Icon);
         assert_eq!(glyph_font('a'), GlyphFont::Main);
         assert_eq!(glyph_font('é'), GlyphFont::Main);
         // PUA boundaries (BMP + supplementary planes).
@@ -1623,6 +1638,49 @@ mod tests {
         assert_eq!(glyph_font('\u{f8ff}'), GlyphFont::Icon);
         assert_eq!(glyph_font('\u{ffffd}'), GlyphFont::Icon);
         assert_eq!(glyph_font('\u{10fffd}'), GlyphFont::Icon);
+        // General fallback: symbols/emoji/other scripts -> icon font
+        // first (cosmic fallback covers glyphs it lacks).
+        assert_eq!(glyph_font('\u{26a1}'), GlyphFont::Icon);
+        assert_eq!(glyph_font('\u{1f4c1}'), GlyphFont::Icon);
+        assert_eq!(glyph_font('\u{2500}'), GlyphFont::Icon);
+    }
+
+    #[test]
+    fn embedded_icon_font_shapes_pua_and_symbols() {
+        // Shaping-level regression (1.0.3): load the embedded font
+        // the way iced does (fontdb Binary source) and shape BMP +
+        // supplementary PUA and a symbol with the icon family;
+        // every glyph must resolve to the embedded face, id != 0.
+        use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping};
+        let bytes: &[u8] =
+            include_bytes!("../../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
+        let mut fs = FontSystem::new_with_fonts([cosmic_text::fontdb::Source::Binary(
+            std::sync::Arc::new(bytes),
+        )]);
+        let embedded = fs
+            .db()
+            .faces()
+            .find(|f| f.families.iter().any(|(n, _)| n == ICON_FONT_NAME))
+            .map(|f| f.id)
+            .expect("embedded icon font face must register under ICON_FONT_NAME");
+        let mut buf = Buffer::new(&mut fs, Metrics::new(14.0, 20.0));
+        buf.set_text(
+            &mut fs,
+            "\u{f07b}\u{f15b}\u{e7a8}\u{f024b}\u{f0001}\u{26a1}",
+            &Attrs::new().family(Family::Name(ICON_FONT_NAME)),
+            Shaping::Advanced,
+            None,
+        );
+        buf.shape_until_scroll(&mut fs, false);
+        let glyphs: Vec<_> = buf
+            .layout_runs()
+            .flat_map(|r| r.glyphs.iter().map(|g| (g.glyph_id, g.font_id)).collect::<Vec<_>>())
+            .collect();
+        assert_eq!(glyphs.len(), 6, "one glyph per icon char: {glyphs:?}");
+        for (gid, fid) in glyphs {
+            assert_ne!(gid, 0, ".notdef glyph shaped");
+            assert_eq!(fid, embedded, "glyph must come from embedded font");
+        }
     }
 
     #[test]

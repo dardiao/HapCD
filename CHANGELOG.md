@@ -1,6 +1,14 @@
 # HapCD 更新日志
 
 
+## 1.0.4
+
+- 修复终端 `ls` 列对齐出现方框：方框不是图标字形，而是 BSD ls 列填充的制表符——alacritty 把 `\t` 存进起跳单元格，渲染器照画成 .notdef 豆腐（`ls | xxd` 无图标字节、printf PUA 图标正常即此因）。visible_cells 把控制字符一律置空、零宽附件过滤控制字符、渲染器再兜底跳过；去掉 1.0.3 合并分类后留下的死变体 GlyphFont::Symbol（消除 warning）。
+
+## 1.0.3
+
+- 终端图标通用 fallback：非 CJK 非 ASCII 字符一律先走内嵌图标字体（缺字形时 cosmic-text 自动 fallback 到系统字体），不再按码位区间分类；零宽附件字符也绘制。修复 ls 图标仍为方框（printf BMP PUA 正常、ls 图标码位在旧分类外）。
+
 ## 1.0.2
 
 - 修复终端 Nerd Font 图标豆腐块回归（Mac `ls` 图标显示为方框）：内嵌图标字体改用唯一家族名「HapCD Symbols Nerd Font Mono」，避免与用户系统已装的同名字体子集冲突被误匹配；PUA/CJK/符号 fallback 字体固定 Regular，不再因粗体/斜体匹配失败回退到无图标字形字体。

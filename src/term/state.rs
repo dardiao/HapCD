@@ -210,6 +210,11 @@ pub struct RenderCell {
     /// (same-text highlight, when enabled; selected cells themselves
     /// are not marked).
     pub same_text: bool,
+    /// Zero-width chars attached to this cell (combining marks, and
+    /// any glyph alacritty classified width-0). Renderer draws them
+    /// over the cell so width-0 icons never vanish / tofu (1.0.3).
+    pub zerowidth: [char; 4],
+    pub zerowidth_len: usize,
 }
 
 /// Cursor position + shape, in visible-grid coordinates (0-based).
@@ -918,7 +923,15 @@ impl TermState {
                 .map(|range| range.contains(indexed.point))
                 .unwrap_or(false);
             cells.push(RenderCell {
-                ch: if flags.contains(Flags::HIDDEN) { ' ' } else { cell.c },
+                // alacritty stores '\t' in the cell it tabs from
+                // (put_tab); drawing it renders .notdef tofu boxes in
+                // ls column padding (Mac 2026-12-26). Control chars
+                // are never printable glyphs: blank them.
+                ch: if flags.contains(Flags::HIDDEN) || cell.c.is_control() {
+                    ' '
+                } else {
+                    cell.c
+                },
                 fg: rgb_to_iced(fg),
                 bg: rgb_to_iced(bg),
                 bold,
@@ -929,6 +942,18 @@ impl TermState {
                 wide: flags.contains(Flags::WIDE_CHAR),
                 spacer: flags.contains(Flags::WIDE_CHAR_SPACER),
                 same_text: false,
+                zerowidth: {
+                    let mut zw = ['\0'; 4];
+                    if let Some(z) = cell.zerowidth() {
+                        for (i, c) in z.iter().filter(|c| !c.is_control()).take(4).enumerate() {
+                            zw[i] = *c;
+                        }
+                    }
+                    zw
+                },
+                zerowidth_len: cell
+                    .zerowidth()
+                    .map_or(0, |z| z.iter().filter(|c| !c.is_control()).count().min(4)),
             });
         }
         // The display iterator yields exactly cols*rows cells; pad defensively
@@ -946,6 +971,8 @@ impl TermState {
                 wide: false,
                 spacer: false,
                 same_text: false,
+                zerowidth: ['\0'; 4],
+                zerowidth_len: 0,
             });
         }
         self.apply_keyword_rules(&mut cells);
@@ -1219,6 +1246,20 @@ mod tests {
         assert_eq!(at(1, 0).ch, 'c');
         assert_eq!(at(1, 1).ch, 'd');
         assert_eq!(at(0, 2).ch, ' ');
+    }
+
+    #[test]
+    fn tab_cells_render_blank_not_tofu() {
+        // BSD ls pads columns with tabs; alacritty stores '\t' in
+        // the cell it tabs from. visible_cells must blank it (and
+        // any control char) so the renderer never draws .notdef.
+        let mut term = TermState::new(20, 5);
+        term.feed(b"assets\tbuild.rs\r\n");
+        let cells = term.visible_cells();
+        assert!(cells.iter().all(|c| !c.ch.is_control()));
+        let row: String = cells[..20].iter().map(|c| c.ch).collect();
+        assert!(row.starts_with("assets"), "row: {row:?}");
+        assert!(row.contains("build.rs"), "row: {row:?}");
     }
 
     #[test]

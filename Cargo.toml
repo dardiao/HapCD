@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "hapcd"
-version = "1.0.2"
+version = "1.0.4"
 edition = "2021"
 description = "HapCD：下载、浏览器嗅探、Telegram、终端、SSH/SFTP、笔记与钥匙串一体化的 Rust 桌面工具"
 license = "MIT"
@@ -86,6 +86,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+# Shaping-level regression test for the embedded icon font (1.0.4);
+# same version iced 0.14 uses, already in Cargo.lock.
+cosmic-text = "0.15"
 
 [build-dependencies]
 # Windows 上把 assets/icon.ico 嵌进 exe（build.rs 用）

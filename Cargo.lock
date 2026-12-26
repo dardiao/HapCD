@@ -2532,7 +2532,7 @@ dependencies = [
 
 [[package]]
 name = "hapcd"
-version = "1.0.2"
+version = "1.0.4"
 dependencies = [
  "aes 0.8.4",
  "alacritty_terminal",
@@ -2544,6 +2544,7 @@ dependencies = [
  "chrono",
  "cipher 0.4.4",
  "clap",
+ "cosmic-text",
  "encoding_rs",
  "fontdb",
  "futures-util",
