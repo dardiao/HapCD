@@ -27,7 +27,7 @@ use iced::mouse;
 use iced::widget::canvas::{Action, Cache, Canvas, Event, Frame, Geometry, Program, Text};
 use iced::{Color, Element, Font, Length, Pixels, Point, Rectangle, Size};
 
-use crate::term::state::{DEFAULT_LINE_HEIGHT, TermState, cell_size_with};
+use crate::term::state::{DEFAULT_LINE_HEIGHT, TERM_PAD_X, TERM_PAD_Y, TermState, cell_size_with};
 
 fn rgb_color(rgb: [u8; 3]) -> Color {
     Color::from_rgb8(rgb[0], rgb[1], rgb[2])
@@ -439,8 +439,8 @@ impl<'a> Program<TermCanvasEvent> for TermCanvas<'a> {
     ) -> Option<Action<TermCanvasEvent>> {
         let cell_at = |pos: Point| -> (usize, usize) {
             let (cw, ch) = cell_size_with(self.font_size, self.line_height);
-            let col = ((pos.x - bounds.x) / cw).floor().max(0.0) as usize;
-            let row = ((pos.y - bounds.y) / ch).floor().max(0.0) as usize;
+            let col = ((pos.x - bounds.x - TERM_PAD_X) / cw).floor().max(0.0) as usize;
+            let row = ((pos.y - bounds.y - TERM_PAD_Y) / ch).floor().max(0.0) as usize;
             (
                 col.min(self.term.cols().saturating_sub(1) as usize),
                 row.min(self.term.rows().saturating_sub(1) as usize),
@@ -726,7 +726,7 @@ impl<'a> TermCanvas<'a> {
         };
 
         for row in 0..rows {
-            let y = row as f32 * ch;
+            let y = TERM_PAD_Y + row as f32 * ch;
             // Background spans.
             let mut col = 0;
             while col < cols {
@@ -741,7 +741,7 @@ impl<'a> TermCanvas<'a> {
                     col += 1;
                 }
                 frame.fill_rectangle(
-                    Point::new(start as f32 * cw, y),
+                    Point::new(TERM_PAD_X + start as f32 * cw, y),
                     Size::new((col - start) as f32 * cw, ch),
                     bg,
                 );
@@ -752,7 +752,7 @@ impl<'a> TermCanvas<'a> {
             for col in 0..cols {
                 if cells[row * cols + col].same_text {
                     frame.fill_rectangle(
-                        Point::new(col as f32 * cw, y),
+                        Point::new(TERM_PAD_X + col as f32 * cw, y),
                         Size::new(cw, ch),
                         same_bg,
                     );
@@ -779,7 +779,7 @@ impl<'a> TermCanvas<'a> {
                 };
                 frame.fill_text(Text {
                     content: cell.ch.to_string(),
-                    position: Point::new(col as f32 * cw + x_off, y),
+                    position: Point::new(TERM_PAD_X + col as f32 * cw + x_off, y),
                     max_width: max_w,
                     color: fg,
                     size: Pixels(font_size),
@@ -795,7 +795,7 @@ impl<'a> TermCanvas<'a> {
                     }
                     frame.fill_text(Text {
                         content: zw.to_string(),
-                        position: Point::new(col as f32 * cw - cw * 0.25, y),
+                        position: Point::new(TERM_PAD_X + col as f32 * cw - cw * 0.25, y),
                         max_width: cell_w + cw * 0.5,
                         color: fg,
                         size: Pixels(font_size),
@@ -825,7 +825,7 @@ impl<'a> TermCanvas<'a> {
                         col += 1;
                     }
                     frame.fill_rectangle(
-                        Point::new(start as f32 * cw, y + y_off),
+                        Point::new(TERM_PAD_X + start as f32 * cw, y + y_off),
                         Size::new((col - start) as f32 * cw, 1.0),
                         fg,
                     );
@@ -838,8 +838,8 @@ impl<'a> TermCanvas<'a> {
             if self.focused && !self.blink_on {
                 // blink off phase: draw nothing
             } else {
-                let x = cursor.col as f32 * cw;
-                let y = cursor.row as f32 * ch;
+                let x = TERM_PAD_X + cursor.col as f32 * cw;
+                let y = TERM_PAD_Y + cursor.row as f32 * ch;
                 let idx = cursor.row * cols + cursor.col;
                 let wide = cells.get(idx).map(|c| c.wide).unwrap_or(false);
                 let w = if wide { cw * 2.0 } else { cw };
@@ -917,7 +917,7 @@ impl<'a> TermCanvas<'a> {
                         let wide = glyph_font(ch_ghost) == GlyphFont::Cjk;
                         frame.fill_text(Text {
                             content: ch_ghost.to_string(),
-                            position: Point::new(col as f32 * cw, cursor.row as f32 * ch),
+                            position: Point::new(TERM_PAD_X + col as f32 * cw, TERM_PAD_Y + cursor.row as f32 * ch),
                             max_width: cw * 2.0,
                             color,
                             size: Pixels(font_size),
@@ -938,7 +938,7 @@ impl<'a> TermCanvas<'a> {
             let thumb_h = (track_h * rows as f32 / total).max(24.0);
             let offset = term.display_offset() as f32;
             let frac = 1.0 - offset / history as f32;
-            let thumb_y = (track_h - thumb_h) * frac;
+            let thumb_y = TERM_PAD_Y + (track_h - thumb_h) * frac;
             let thumb_color = Color { a: 0.35, ..cursor_color };
             frame.fill_rectangle(
                 Point::new(size.width - 4.0, thumb_y),

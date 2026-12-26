@@ -1099,6 +1099,13 @@ pub fn sanitize_line_height(line_height: f32) -> f32 {
     }
 }
 
+/// Terminal canvas inner padding (1.0.7, user: first character sat
+/// flush against the left border). Rendering, mouse->cell mapping
+/// and cols/rows math all share these, so the grid can never drift
+/// from the drawing.
+pub const TERM_PAD_X: f32 = 8.0;
+pub const TERM_PAD_Y: f32 = 6.0;
+
 /// How many whole cells fit in a pixel area at `font_size` (at least 1x1).
 /// The GUI uses this to size the PTY when the canvas area changes.
 #[cfg(test)]
@@ -1109,8 +1116,8 @@ pub fn cols_rows_for(area: Size, font_size: f32) -> (u16, u16) {
 /// [`cols_rows_for`] with an explicit line-height multiple.
 pub fn cols_rows_for_with(area: Size, font_size: f32, line_height: f32) -> (u16, u16) {
     let (cw, ch) = cell_size_with(font_size, line_height);
-    let cols = (area.width / cw).floor() as u16;
-    let rows = (area.height / ch).floor() as u16;
+    let cols = ((area.width - TERM_PAD_X * 2.0).max(0.0) / cw).floor() as u16;
+    let rows = ((area.height - TERM_PAD_Y * 2.0).max(0.0) / ch).floor() as u16;
     (cols.max(1), rows.max(1))
 }
 
@@ -1293,7 +1300,10 @@ mod tests {
     #[test]
     fn cols_rows_for_uses_same_cell_size() {
         let (cw, ch) = cell_size(FONT_SIZE);
-        let (cols, rows) = cols_rows_for(Size::new(cw * 80.0, ch * 24.0), FONT_SIZE);
+        let (cols, rows) = cols_rows_for(
+            Size::new(cw * 80.0 + TERM_PAD_X * 2.0, ch * 24.0 + TERM_PAD_Y * 2.0),
+            FONT_SIZE,
+        );
         assert_eq!((cols, rows), (80, 24));
         // Degenerate area still yields at least 1x1.
         assert_eq!(cols_rows_for(Size::new(1.0, 1.0), FONT_SIZE), (1, 1));
@@ -1578,7 +1588,14 @@ mod tests {
         assert_eq!(cell_size(13.0), cell_size_with(13.0, DEFAULT_LINE_HEIGHT));
         assert_eq!(cell_size_with(10.0, 2.0), (6.0, 20.0));
         assert_eq!(cell_size_with(10.0, f32::NAN).1, 13.0);
-        assert_eq!(cols_rows_for_with(Size::new(60.0, 200.0), 10.0, 2.0), (10, 10));
+        assert_eq!(
+            cols_rows_for_with(
+                Size::new(60.0 + TERM_PAD_X * 2.0, 200.0 + TERM_PAD_Y * 2.0),
+                10.0,
+                2.0
+            ),
+            (10, 10)
+        );
         let mut term = TermState::new(20, 5);
         assert_eq!(term.line_height(), DEFAULT_LINE_HEIGHT);
         term.set_line_height(1.6);

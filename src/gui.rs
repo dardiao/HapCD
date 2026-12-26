@@ -13470,7 +13470,8 @@ impl App {
             }
             let gutter = container(gutter)
                 .padding(iced::Padding {
-                    top: 0.0,
+                    // 与画布 TERM_PAD_Y 对齐，行号/时间戳与文本行同高。
+                    top: crate::term::state::TERM_PAD_Y,
                     right: 6.0,
                     bottom: 0.0,
                     left: 4.0,
@@ -17000,14 +17001,14 @@ mod tests {
         let app = App::new();
         assert!(!app.sidebar_collapsed);
         assert_eq!(app.term_area_size(), Size::new(700.0, 667.0));
-        assert_eq!(app.term_size(), (77, 31));
+        assert_eq!(app.term_size(), (76, 31)); // 1.0.7 画布内边距扣 16px
         let (cols, _) = app.term_size();
         assert!((cols as f32) * 9.0 <= 700.0, "格子总宽不能超过画布实际宽度");
         // 更宽的窗口也一样：1600×900 → 宽 1280 → 164 列，804/16.9=47 行。
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
         assert_eq!(wide.term_area_size(), Size::new(1276.0, 799.0));
-        assert_eq!(wide.term_size(), (141, 38));
+        assert_eq!(wide.term_size(), (140, 37));
     }
 
     #[test]
@@ -17019,14 +17020,14 @@ mod tests {
         let mut app = App::new();
         app.sidebar_collapsed = true;
         assert_eq!(app.term_area_size(), Size::new(932.0, 667.0));
-        assert_eq!(app.term_size(), (103, 31));
+        assert_eq!(app.term_size(), (101, 31));
         let (cols, _) = app.term_size();
         assert!((cols as f32) * 9.0 <= 932.0, "格子总宽不能超过画布实际宽度");
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
         wide.sidebar_collapsed = true;
         assert_eq!(wide.term_area_size(), Size::new(1508.0, 799.0));
-        assert_eq!(wide.term_size(), (167, 38));
+        assert_eq!(wide.term_size(), (165, 37));
     }
 
     #[test]
@@ -17170,15 +17171,15 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::env::set_var("HOME", &tmp);
         let mut app = App::new();
-        assert_eq!(app.term_size(), (77, 31));
+        assert_eq!(app.term_size(), (76, 31)); // 1.0.7 画布内边距扣 16px
         let _ = app.update(Message::ToggleSidebar);
         assert!(app.sidebar_collapsed);
         assert_eq!(app.store.auth.sidebar_collapsed, Some(true));
-        assert_eq!(app.term_size(), (103, 31));
+        assert_eq!(app.term_size(), (101, 31));
         let _ = app.update(Message::ToggleSidebar);
         assert!(!app.sidebar_collapsed);
         assert_eq!(app.store.auth.sidebar_collapsed, Some(false));
-        assert_eq!(app.term_size(), (77, 31));
+        assert_eq!(app.term_size(), (76, 31)); // 1.0.7 画布内边距扣 16px
     }
 
     #[test]
