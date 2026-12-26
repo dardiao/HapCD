@@ -231,6 +231,7 @@ struct Shared {
     ev_tx: StdSender<TgEvent>,
     config: TgConfig,
     client: Option<Client>,
+    session: Option<Arc<SqliteSession>>,
     login_token: Option<grammers_client::client::LoginToken>,
     password_token: Option<grammers_client::client::PasswordToken>,
     peers: HashMap<i64, PeerRef>,
@@ -780,6 +781,7 @@ async fn ensure_client(shared: &Arc<Mutex<Shared>>) -> Result<Client, String> {
     {
         let mut s = shared.lock().await;
         s.client = Some(client.clone());
+        s.session = Some(session);
     }
     Ok(client)
 }
@@ -790,6 +792,47 @@ async fn is_authorized(shared: &Arc<Mutex<Shared>>) -> bool {
         Err(_) => return false,
     };
     client.is_authorized().await.unwrap_or(false)
+}
+
+
+/// 1.0.19：为并行下载的其余路各建一个独立 SenderPool（独立 TCP 连接，
+/// 共用同一会话/auth key）。单连接经 SOCKS 代理时 4 路请求挤一条流，
+/// 速度被单流限住；多连接是官方客户端的常规做法。返回 (client, runner
+/// 任务句柄)，下载结束 abort 句柄即断开。建不出来就少一路，不挡下载。
+async fn make_extra_clients(
+    shared: &Arc<Mutex<Shared>>,
+    n: usize,
+) -> Vec<(Client, tokio::task::JoinHandle<()>)> {
+    let (session, api_id, proxy_raw) = {
+        let s = shared.lock().await;
+        (s.session.clone(), s.config.api_id.clone(), s.config.proxy_url.clone())
+    };
+    let (Some(session), Ok(api_id)) = (session, api_id.trim().parse::<i32>()) else {
+        return Vec::new();
+    };
+    let Ok(proxy_url) = normalize_proxy_url(&proxy_raw) else {
+        return Vec::new();
+    };
+    (0..n)
+        .map(|_| {
+            let params = ConnectionParams { proxy_url: proxy_url.clone(), ..Default::default() };
+            let SenderPool { runner, handle, .. } =
+                SenderPool::with_configuration(Arc::clone(&session), api_id, params);
+            (Client::new(handle), tokio::spawn(runner.run()))
+        })
+        .collect()
+}
+
+/// FLOOD_WAIT_<秒> 解析（1.0.19）：限流不是失败，等够秒数重试同一块。
+fn flood_wait_secs(err: &str) -> Option<u64> {
+    let pos = err.find("FLOOD_WAIT_")? + "FLOOD_WAIT_".len();
+    let digits: String = err[pos..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// 速度平滑（1.0.19）：指数滑动平均，避免 500ms 采样在 0 与峰值间跳。
+fn smooth_speed(prev: f64, sample: f64) -> f64 {
+    if prev <= 0.0 { sample } else { prev * 0.7 + sample * 0.3 }
 }
 
 // ---------- 下载 ----------
@@ -805,9 +848,10 @@ enum DlOutcome {
     Failed(String),
 }
 
-/// 并行下载的路数。MTProto 单连接限速，4 路并行一般能跑满家用宽带；
-/// 开太多路反而容易被 Telegram 限流，4 是个保守值。
-const TG_DL_WORKERS: usize = 4;
+/// 并行下载的路数（1.0.19：4→8，且每路独立 MTProto 连接，见
+/// make_extra_clients——此前 4 路共用一条连接，单 TCP 流经代理被限速，
+/// 实测 1.11GB 只有约 1–3 MB/s）。仍只同时下 1 个视频，文件内并行。
+const TG_DL_WORKERS: usize = 8;
 
 /// 第 c 块的实际字节数（最后一块可能不足 512KB）。
 fn chunk_len(c: i64, total: u64) -> u64 {
@@ -820,6 +864,11 @@ fn chunk_len(c: i64, total: u64) -> u64 {
 }
 
 /// 把 total_chunks 块尽量均分成 workers 路连续区间（每路 [start, end)）。
+/// 块 c 是否在旧 dl_ranges 记录的已下区间内（续传迁移用）。
+fn chunk_pre_done(old_ranges: &[(i64, i64)], old_next: &[u64], c: i64) -> bool {
+    old_ranges.iter().zip(old_next).any(|(&(s, _), &n)| c >= s && c < n as i64)
+}
+
 fn split_ranges(total_chunks: i64, workers: usize) -> Vec<(i64, i64)> {
     let workers = workers.max(1) as i64;
     let mut ranges = Vec::with_capacity(workers as usize);
@@ -913,9 +962,18 @@ async fn download_one(
         for &(s, _) in &ranges {
             next_chunks.push(s);
         }
-    } else if item.dl_ranges.len() == workers {
+    } else if !item.dl_ranges.is_empty() {
+        // 1.0.19 路数 4→8：旧 dl_ranges 按旧路数还原已下区间，
+        // 新每路从区间内第一个未下块开始；已下块重下时不重复计数
+        // （pre_done 标记，见下方计数）。同路数时退化为原行为。
+        let old_ranges = split_ranges(total_chunks, item.dl_ranges.len());
         for (w, &(s, e)) in ranges.iter().enumerate() {
-            next_chunks.push((item.dl_ranges[w] as i64).clamp(s, e));
+            let mut n = s;
+            while n < e && chunk_pre_done(&old_ranges, &item.dl_ranges, n) {
+                n += 1;
+            }
+            let _ = w;
+            next_chunks.push(n);
         }
     } else {
         // 旧单线程数据：连续前缀长度以队列记的 downloaded 为准，不看文件大小
@@ -940,12 +998,27 @@ async fn download_one(
         }
     }
     // 已下载字节数（从每路 next_chunk 推导，只算整块写完的）
+    // 已下字节：按旧区间全量算（新区间内跳过的已下块也算），
+    // 无旧记录时按新每路前缀算。
+    let pre_done: Vec<bool> = if part_existed && !item.dl_ranges.is_empty() {
+        let old_ranges = split_ranges(total_chunks, item.dl_ranges.len());
+        (0..total_chunks).map(|c| chunk_pre_done(&old_ranges, &item.dl_ranges, c)).collect()
+    } else {
+        vec![false; total_chunks as usize]
+    };
     let mut downloaded0: u64 = 0;
-    for (w, &(s, _)) in ranges.iter().enumerate() {
-        for c in s..next_chunks[w] {
-            downloaded0 += chunk_len(c, total);
+    if pre_done.iter().any(|&d| d) {
+        for c in 0..total_chunks {
+            if pre_done[c as usize] { downloaded0 += chunk_len(c, total); }
+        }
+    } else {
+        for (w, &(s, _)) in ranges.iter().enumerate() {
+            for c in s..next_chunks[w] {
+                downloaded0 += chunk_len(c, total);
+            }
         }
     }
+    let pre_done = Arc::new(pre_done);
     let downloaded = Arc::new(std::sync::atomic::AtomicU64::new(downloaded0));
     // 每路的下一个块（各路写完一块就推进，暂停/续传都靠它）
     let next_shared = Arc::new(Mutex::new(next_chunks.clone()));
@@ -960,8 +1033,15 @@ async fn download_one(
         let ev_tx = ev_tx.clone();
         let msg_id = item.msg_id;
         tokio::spawn(async move {
-            let mut last_t = Instant::now();
-            let mut last_b = downloaded.load(std::sync::atomic::Ordering::Relaxed);
+            let last_t = Instant::now();
+            let last_b = downloaded.load(std::sync::atomic::Ordering::Relaxed);
+            let base_b = last_b;
+            let mut smoothed = 0.0f64;
+            // 1.0.19：5 秒滚动窗口——分块到达是突发式的（512KB 一块
+            // 一块到），500ms 采样必然 0 与峰值交替；窗口内字节/时长
+            // 再 EMA，显示才稳。
+            let mut window: std::collections::VecDeque<(Instant, u64)> =
+                std::collections::VecDeque::from([(last_t, last_b)]);
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 if done_flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -969,16 +1049,23 @@ async fn download_one(
                 }
                 let now = Instant::now();
                 let cur = downloaded.load(std::sync::atomic::Ordering::Relaxed);
-                let dt = now.duration_since(last_t).as_secs_f64();
-                let speed = if dt > 0.0 {
-                    cur.saturating_sub(last_b) as f64 / dt
+                window.push_back((now, cur));
+                while window.len() > 2
+                    && now.duration_since(window[0].0).as_secs_f64() > 5.0
+                {
+                    window.pop_front();
+                }
+                let (t0, b0) = window[0];
+                let span = now.duration_since(t0).as_secs_f64();
+                let sample = if span > 0.5 {
+                    cur.saturating_sub(b0) as f64 / span
                 } else {
                     0.0
                 };
-                last_t = now;
-                last_b = cur;
+                smoothed = smooth_speed(smoothed, sample);
+                let speed = smoothed;
                 let elapsed = now.duration_since(start_t).as_secs_f64();
-                let avg = if elapsed > 0.0 { cur as f64 / elapsed } else { 0.0 };
+                let avg = if elapsed > 0.0 { cur.saturating_sub(base_b) as f64 / elapsed } else { 0.0 }; // 只算本次新增，续传已下部分不灌水
                 let ranges_now = next_shared.lock().await.clone();
                 {
                     let mut s = shared.lock().await;
@@ -1002,11 +1089,22 @@ async fn download_one(
         })
     };
     // ---- 开 workers 路并行下：每路一个 iter_download，从自己的 next_chunk 开始 ----
+    // 1.0.19：其余路用独立连接（extra），建不出来回退主连接。
+    let mut extra = make_extra_clients(shared, workers.saturating_sub(1)).await;
+    let mut runner_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut handles = Vec::with_capacity(workers);
     for w in 0..workers {
         let (_s, e) = ranges[w];
         let start_chunk = next_chunks[w];
-        let client_w = client.clone();
+        let (client_w, is_extra) = if w == 0 || extra.is_empty() {
+            (client.clone(), false)
+        } else {
+            let (c, rh) = extra.remove(0);
+            runner_handles.push(rh);
+            (c, true)
+        };
+        let main_client = client.clone();
+        let pre_done_w = Arc::clone(&pre_done);
         let media_w = media.clone();
         let shared_w = Arc::clone(shared);
         let downloaded_w = Arc::clone(&downloaded);
@@ -1027,7 +1125,9 @@ async fn download_one(
                 Ok(f) => f,
                 Err(e) => return DlOutcome::Failed(format!("打不开保存文件：{e}")),
             };
-            let mut iter = client_w
+            let mut cur_client = client_w;
+            let mut fell_back = !is_extra;
+            let mut iter = cur_client
                 .iter_download(&media_w)
                 .chunk_size(CHUNK as i32)
                 .skip_chunks(start_chunk as i32);
@@ -1067,8 +1167,10 @@ async fn download_one(
                         if let Err(e) = file.write_all(&chunk).await {
                             return DlOutcome::Failed(format!("写文件失败：{e}"));
                         }
-                        downloaded_w
-                            .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        if !pre_done_w.get(idx as usize).copied().unwrap_or(false) {
+                            downloaded_w
+                                .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                        }
                         idx += 1;
                         {
                             let mut n = next_shared_w.lock().await;
@@ -1086,7 +1188,25 @@ async fn download_one(
                         }
                         return DlOutcome::Done;
                     }
-                    Err(e) => return DlOutcome::Failed(format!("下载失败：{e}")),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if let Some(secs) = flood_wait_secs(&msg) {
+                            // 限流：等够秒数（封顶 120s）重试同一块
+                            tokio::time::sleep(std::time::Duration::from_secs(secs.min(120) + 1)).await;
+                            iter = cur_client.iter_download(&media_w)
+                                .chunk_size(CHUNK as i32).skip_chunks(idx as i32);
+                            continue;
+                        }
+                        if !fell_back {
+                            // 独立连接失败：回退主连接重试当前块一次
+                            fell_back = true;
+                            cur_client = main_client.clone();
+                            iter = cur_client.iter_download(&media_w)
+                                .chunk_size(CHUNK as i32).skip_chunks(idx as i32);
+                            continue;
+                        }
+                        return DlOutcome::Failed(format!("下载失败：{e}"));
+                    }
                 }
             }
         }));
@@ -1110,6 +1230,7 @@ async fn download_one(
             Err(e) => outcome = DlOutcome::Failed(format!("下载任务出错：{e}")),
         }
     }
+    for rh in runner_handles { rh.abort(); }
     done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = reporter.await;
     // 把各路最后的进度写回队列项（暂停/失败后靠它续传）
@@ -1822,6 +1943,7 @@ async fn worker_main(
         ev_tx: ev_tx.clone(),
         config: TgConfig::load(),
         client: None,
+            session: None,
         login_token: None,
         password_token: None,
         peers: HashMap::new(),
@@ -2073,6 +2195,7 @@ mod tests {
                     proxy_url: String::new(),
                 },
                 client: None,
+                session: None,
                 login_token: None,
                 password_token: None,
                 peers: HashMap::new(),
@@ -2201,6 +2324,7 @@ mod tests {
                     proxy_url: String::new(),
                 },
                 client: None,
+                session: None,
                 login_token: None,
                 password_token: None,
                 peers: HashMap::new(),
@@ -2257,6 +2381,29 @@ mod tests {
     }
 
     #[test]
+    fn flood_wait_and_speed_smoothing() {
+        assert_eq!(flood_wait_secs("rpc error FLOOD_WAIT_37"), Some(37));
+        assert_eq!(flood_wait_secs("timeout"), None);
+        assert_eq!(smooth_speed(0.0, 100.0), 100.0);
+        assert!((smooth_speed(100.0, 0.0) - 70.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn resume_migration_4_to_8_workers() {
+        // 旧 4 路已下区间，新 8 路每路起点 = 区间内首个未下块
+        let total_chunks = 80;
+        let old = split_ranges(total_chunks, 4);
+        let old_next = vec![20u64, 25, 40, 65];
+        let new = split_ranges(total_chunks, 8);
+        let starts: Vec<i64> = new.iter().map(|&(s, e)| {
+            let mut n = s;
+            while n < e && chunk_pre_done(&old, &old_next, n) { n += 1; }
+            n
+        }).collect();
+        assert_eq!(starts, vec![10, 20, 25, 30, 40, 50, 65, 70]);
+    }
+
+    #[test]
     fn split_ranges_covers_all_chunks_evenly() {
         // 10 块分 4 路：3/3/2/2，连续不重不漏
         assert_eq!(
@@ -2302,6 +2449,7 @@ mod tests {
             ev_tx,
             config: TgConfig::default(),
             client: None,
+            session: None,
             login_token: None,
             password_token: None,
             peers: HashMap::new(),

@@ -26,7 +26,7 @@
     "contextMenus",
     "notifications"
   ],
-  "version": "1.0.18",
+  "version": "1.0.19",
   "content_scripts": [
     {
       "matches": [
