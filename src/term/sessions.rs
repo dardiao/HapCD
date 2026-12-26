@@ -78,6 +78,39 @@ pub struct TermSession {
     /// makes the shell redraw / the SSH channel churn. Seeded with the
     /// spawn size, since the worker already starts at that size.
     pub last_sent_size: Option<(u32, u32)>,
+    /// Local shell command as spawned (None = platform default /
+    /// SSH). Clear-screen picks its sequence from this: cmd.exe
+    /// echoes ^L literally, PowerShell/unix shells clear on it.
+    pub shell_cmd: Option<String>,
+}
+
+/// Bytes that clear the screen for this session's shell (1.0.8):
+/// cmd.exe has no ^L binding (it echoes `^L`), so send `cls`;
+/// PowerShell clears on the `clear` alias (and ^L, but the alias
+/// also resets PSReadLine's prompt); unix shells and SSH keep ^L.
+/// Platform-default local shell: cmd.exe on Windows, unix elsewhere.
+pub fn clear_screen_bytes(kind: TermSessionKind, shell_cmd: Option<&str>) -> Vec<u8> {
+    if kind == TermSessionKind::Ssh {
+        return vec![0x0c];
+    }
+    let prog = shell_cmd
+        .map(|c| {
+            c.split_whitespace()
+                .next()
+                .unwrap_or("")
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    if prog.starts_with("powershell") || prog.starts_with("pwsh") {
+        b"clear\r".to_vec()
+    } else if prog.starts_with("cmd") || (prog.is_empty() && cfg!(windows)) {
+        b"cls\r".to_vec()
+    } else {
+        vec![0x0c]
+    }
 }
 
 /// Whether a Resize control needs sending: only when the size differs
@@ -183,7 +216,7 @@ impl TermSessions {
         let handle = crate::term::local::spawn_retry(|| {
             LocalSession::spawn_with(cols, rows, None)
         })?;
-        Ok(self.register_local(handle, cols, rows, None))
+        Ok(self.register_local(handle, cols, rows, None, None))
     }
 
     /// Spawn local with chosen shell command + tab name (0.12.0).
@@ -195,7 +228,7 @@ impl TermSessions {
         name: Option<String>,
     ) -> std::io::Result<u64> {
         let handle = LocalSession::spawn_with(cols, rows, command)?;
-        Ok(self.register_local(handle, cols, rows, name))
+        Ok(self.register_local(handle, cols, rows, name, command.map(str::to_string)))
     }
 
     /// Register an already-spawned local session as a new tab
@@ -207,6 +240,7 @@ impl TermSessions {
         cols: u32,
         rows: u32,
         name: Option<String>,
+        shell_cmd: Option<String>,
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -220,6 +254,7 @@ impl TermSessions {
             handle,
             status: SessionStatus::Running,
             last_sent_size: Some((cols, rows)),
+            shell_cmd,
         });
         self.active_id = Some(id);
         id
@@ -242,6 +277,7 @@ impl TermSessions {
             handle,
             status: SessionStatus::Running,
             last_sent_size: Some(spawn_size),
+            shell_cmd: None,
         });
         self.active_id = Some(id);
         id
@@ -367,7 +403,28 @@ mod tests {
     /// shell (no PTY fds — see local::pty_test_guard for why real
     /// spawns in parallel tests are fd-fragile on macOS).
     fn add_dummy_local(mgr: &mut TermSessions) -> u64 {
-        mgr.register_local(dummy_handle(), 80, 24, None)
+        mgr.register_local(dummy_handle(), 80, 24, None, None)
+    }
+
+    #[test]
+    fn clear_screen_bytes_match_shell() {
+        use TermSessionKind::{Local, Ssh};
+        // cmd.exe echoes ^L literally (user Windows 1.0.7): cls.
+        assert_eq!(clear_screen_bytes(Local, Some("cmd.exe")), b"cls\r".to_vec());
+        assert_eq!(
+            clear_screen_bytes(Local, Some(r"C:\Windows\System32\cmd.exe /k")),
+            b"cls\r".to_vec()
+        );
+        assert_eq!(
+            clear_screen_bytes(Local, Some("powershell.exe -NoLogo")),
+            b"clear\r".to_vec()
+        );
+        assert_eq!(clear_screen_bytes(Local, Some("pwsh")), b"clear\r".to_vec());
+        assert_eq!(clear_screen_bytes(Local, Some("/bin/zsh -i")), vec![0x0c]);
+        assert_eq!(clear_screen_bytes(Ssh, None), vec![0x0c]);
+        // Platform default: cls on Windows, ^L elsewhere.
+        let want: Vec<u8> = if cfg!(windows) { b"cls\r".to_vec() } else { vec![0x0c] };
+        assert_eq!(clear_screen_bytes(Local, None), want);
     }
 
     #[test]
@@ -386,6 +443,7 @@ mod tests {
             handle: SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
             status: SessionStatus::Running,
             last_sent_size: None,
+            shell_cmd: None,
         };
 
         // conhost's startup DSR cursor query must be answered on the
@@ -452,6 +510,7 @@ mod tests {
             handle: SessionHandle::new(events, input, control, Arc::new(std::sync::atomic::AtomicUsize::new(0))),
             status: SessionStatus::Running,
             last_sent_size: None,
+            shell_cmd: None,
         };
         event_tx.send(TermEvent::Output(b"\x1b[6n".to_vec())).unwrap();
         drop(session);

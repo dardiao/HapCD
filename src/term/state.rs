@@ -671,9 +671,19 @@ impl TermState {
             self.stamped_through = -1;
         }
         let cleared_stamps = cols != self.cols;
+        // 1.0.8: a resize while parked at the live bottom must stay
+        // at the bottom. Reflow (cols shrink wraps the prompt, rows
+        // shrink pushes lines up) could leave the viewport showing
+        // only the wrapped tail of the prompt line at the top with
+        // its head in history (Windows: 'ams\HapCD>' for the full
+        // PS prompt). Scrolled-back reading position is untouched.
+        let was_at_bottom = self.term.grid().display_offset() == 0;
         self.cols = cols;
         self.rows = rows;
         self.term.resize(TermSize::new(cols as usize, rows as usize));
+        if was_at_bottom {
+            self.term.scroll_display(Scroll::Bottom);
+        }
         if cleared_stamps {
             // Restamp visible lines immediately (0.16.12): a
             // resize (e.g. toggling the gutter itself) must not
@@ -1295,6 +1305,23 @@ mod tests {
         assert_eq!(term.version(), 2);
         term.scroll_lines(1);
         assert_eq!(term.version(), 3);
+    }
+
+    #[test]
+    fn resize_at_bottom_keeps_prompt_head_visible() {
+        // Windows 1.0.7: full prompt, then cols+rows shrink (compose
+        // pane / sidebar) wrapped it and only the tail showed.
+        let mut term = TermState::new(88, 24);
+        term.feed(b"PS C:\\Users\\7\\AppData\\Local\\Programs\\HapCD> ");
+        term.resize(40, 16);
+        term.resize(88, 24);
+        let text: String = term
+            .visible_cells()
+            .iter()
+            .map(|c| c.ch)
+            .collect();
+        assert!(text.contains("PS C:"), "prompt head lost: {text:?}");
+        assert_eq!(term.display_offset(), 0);
     }
 
     #[test]

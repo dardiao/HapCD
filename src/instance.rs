@@ -20,9 +20,25 @@ use std::path::{Path, PathBuf};
 
 /// 拿到的单实例锁。持有期间别的 GUI/serve 起不来；drop 即释放。
 pub struct InstanceLock {
-    _file: File,
+    file: File,
     #[allow(dead_code)]
     path: PathBuf,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Explicit LOCK_UN (1.0.9): closing the fd alone is not enough
+        // if the fd was duplicated (fork in a parallel test / PTY spawn
+        // inheriting it) -- the lock then survives drop and the next
+        // acquire is refused (seen on macOS: reacquire after drop
+        // failed in second_acquire_refused_while_first_holds).
+        // LOCK_UN on any duplicate releases the lock deterministically.
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
 }
 
 pub enum Acquire {
@@ -82,7 +98,7 @@ pub fn try_acquire_at(lock: &Path, mode: &str) -> std::io::Result<Acquire> {
     let _ = file.flush();
     let _ = std::fs::write(pid_path(lock), format!("{pid} {mode}\n"));
     Ok(Acquire::Got(InstanceLock {
-        _file: file,
+        file,
         path: lock.to_path_buf(),
     }))
 }
@@ -168,7 +184,16 @@ mod tests {
     use super::*;
 
     fn tmp_lock(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("hapcd-instance-test-{}-{name}", std::process::id()));
+        // Unique per call (pid + nanos): pid alone can collide with a
+        // leftover/concurrent test process after pid reuse.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hapcd-instance-test-{}-{nanos}-{name}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("hapcd.lock")
     }

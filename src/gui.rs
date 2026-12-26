@@ -149,6 +149,10 @@ const STATUS_BAR_H: f32 = 27.0;
 const TITLE_BAR_H: f32 = 42.0;
 /// 撰写窗格高 / 查找条高（0.14.0，渲染与 term_area_size 共用）。
 const COMPOSE_PANE_H: f32 = 132.0;
+/// 片段区展开时撰写窗格多出的高度（片段名输入行 + 片段列表 +
+/// 间距）。1.0.8 前窗格定高 132，展开后输入框被压扁、文字裁切
+/// （用户 Windows 截图）；渲染与 term_area_size 共用 compose_pane_h。
+const COMPOSE_SNIPPETS_H: f32 = 80.0;
 const FIND_BAR_H: f32 = 34.0;
 /// 0.10.3 文件传输面板（终端页下半部）分隔条高与面板高上下限：
 /// 拖动调高、持久化到设置 sftp_panel_height；上限还受窗口高钳制
@@ -4069,7 +4073,7 @@ impl App {
                                 .selection_update(cols.saturating_sub(1) as usize, rows.saturating_sub(1) as usize);
                         }
                     }
-                    "clear" => self.term_send_bytes(vec![0x0c]),
+                    "clear" => self.term_clear_screen(),
                     "find" => return self.update(Message::TermFindOpen),
                     "record" => self.term_toggle_recording(),
                     "compose" => return self.update(Message::ComposeToggle),
@@ -4173,6 +4177,8 @@ impl App {
             Message::ComposeSnippetsToggle => {
                 self.compose_ensure_loaded();
                 self.term.compose.snippets_open = !self.term.compose.snippets_open;
+                // 窗格高度变了，画布行数跟着重算。
+                self.term_apply_size();
                 Task::none()
             }
             Message::ComposeSnippetName(v) => {
@@ -5189,18 +5195,15 @@ impl App {
                 let (cols, rows) = self.term_size();
                 if let Some(session) = self.term.sessions.get_mut(id) {
                     session.term.resize(cols, rows);
-                    // 尺寸没变不下发（0.9.5 去重，与 term_apply_size 同口径）。
-                    if resize_needs_send(
-                        session.last_sent_size,
-                        cols as u32,
-                        rows as u32,
-                    ) {
-                        session.last_sent_size = Some((cols as u32, rows as u32));
-                        let _ = session.handle.control.send(SessionControl::Resize {
-                            cols: cols as u32,
-                            rows: rows as u32,
-                        });
-                    }
+                    // 1.0.8：切回来强制重发一次尺寸（不去重），让
+                    // shell 按当前宽度重画提示符——布局变动后提示符
+                    // 可能只剩尾段（Windows 实测截断）。ConPTY/SSH
+                    // 收到同尺寸 resize 无害。
+                    session.last_sent_size = Some((cols as u32, rows as u32));
+                    let _ = session.handle.control.send(SessionControl::Resize {
+                        cols: cols as u32,
+                        rows: rows as u32,
+                    });
                 }
                 // 文件面板开着时切了会话：SFTP 跟当前选中的 SSH 会话
                 // 走，绑的不是这路就先断开、再对这路试着开一次。
@@ -5414,7 +5417,7 @@ impl App {
                             return self.update(Message::ComposeToggle);
                         }
                         Physical::Code(Code::KeyK) if modifiers.shift() => {
-                            self.term_send_bytes(vec![0x0c]);
+                            self.term_clear_screen();
                             return Task::none();
                         }
                         _ => {}
@@ -8463,7 +8466,7 @@ impl App {
                 0.0
             }
             // 0.14.0 撰写窗格高（与渲染同一常量）+ 查找条。
-            - if self.term.compose.open { COMPOSE_PANE_H } else { 0.0 }
+            - if self.term.compose.open { self.compose_pane_h() } else { 0.0 }
             - if self.term.find.is_some() { FIND_BAR_H } else { 0.0 })
             .max(60.0);
         Size::new(w, h)
@@ -9439,6 +9442,21 @@ impl App {
         match std::str::from_utf8(&bytes) {
             Ok(text) => encoding.encode(text).0.into_owned(),
             Err(_) => bytes,
+        }
+    }
+
+    /// 清屏（1.0.8）：按会话 shell 选序列——cmd.exe 发 cls、
+    /// PowerShell 发 clear、unix/SSH 发 ^L（cmd 里 ^L 只会原样
+    /// 打出，用户 Windows 实测）。菜单与 ⇧⌘K 共用。
+    fn term_clear_screen(&mut self) {
+        let bytes = self.term.sessions.active().map(|session| {
+            crate::term::sessions::clear_screen_bytes(
+                session.kind,
+                session.shell_cmd.as_deref(),
+            )
+        });
+        if let Some(bytes) = bytes {
+            self.term_send_bytes(bytes);
         }
     }
 
@@ -12533,6 +12551,15 @@ impl App {
     /// 撰写窗格（0.14.0，学 ShellRS）：标题带会话名，片段/
     /// Ctrl+C/发送/关闭在右上；回车发送、Shift+Enter 换行、
     /// ↑↓ 翻历史（订阅层判定，见 ComposeEnterKey）。
+    /// 撰写窗格当前高度（片段区展开时更高）。
+    fn compose_pane_h(&self) -> f32 {
+        if self.term.compose.snippets_open {
+            COMPOSE_PANE_H + COMPOSE_SNIPPETS_H
+        } else {
+            COMPOSE_PANE_H
+        }
+    }
+
     fn compose_pane_view(&self) -> Element<'_, Message> {
         let compose = &self.term.compose;
         let session_name = self
@@ -12605,7 +12632,7 @@ impl App {
             col = col.push(scrollable(list).height(Length::Fixed(28.0)));
         }
         container(col)
-            .height(Length::Fixed(COMPOSE_PANE_H))
+            .height(Length::Fixed(self.compose_pane_h()))
             .width(Fill)
             .padding([6, 8])
             .style(container::rounded_box)
@@ -18183,6 +18210,7 @@ mod tests {
             ),
             status: crate::term::sessions::SessionStatus::Running,
             last_sent_size: None,
+            shell_cmd: None,
         });
         crate::term::session::send_event(
             &event_tx,
