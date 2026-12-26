@@ -87,7 +87,8 @@ function ensureBtn() {
         kind: t.kind,
         source: "page_button",
       });
-      btn.textContent = r && r.ok ? "已发送 #" + r.id : "发送失败";
+      btn.textContent =
+        r && r.ok ? "已发送 #" + r.id : (r && r.status) || "发送失败";
     } catch (e) {
       btn.textContent = "HapCD 没连上";
     }

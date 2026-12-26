@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "hapcd"
-version = "1.0.4"
+version = "1.0.6"
 edition = "2021"
 description = "HapCD：下载、浏览器嗅探、Telegram、终端、SSH/SFTP、笔记与钥匙串一体化的 Rust 桌面工具"
 license = "MIT"

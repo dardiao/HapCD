@@ -249,9 +249,28 @@ impl TaskStore {
                 Err(_) => return,
             };
             let client = reqwest::Client::new();
+            // serve 重启后任务 id 从 1 重排：boot 变了就清已删除忽略集，
+            // 免得新任务撞上旧 id 被当已删除挡掉（1.0.5 点了没任务）。
+            let mut last_boot: Option<u64> = None;
             // 嗅探任务的速度是两次轮询的已下字节数之差算出来的（serve 只给总量）
             let mut last: std::collections::HashMap<usize, (Instant, u64)> = std::collections::HashMap::new();
             loop {
+                if let Ok(root) = rt.block_on(async {
+                    client
+                        .get("http://127.0.0.1:8472/")
+                        .timeout(Duration::from_secs(2))
+                        .send()
+                        .await?
+                        .json::<serde_json::Value>()
+                        .await
+                }) {
+                    if let Some(boot) = root.get("boot").and_then(|b| b.as_u64()) {
+                        if last_boot.is_some_and(|b| b != boot) {
+                            dismissed_poll.lock().unwrap().clear();
+                        }
+                        last_boot = Some(boot);
+                    }
+                }
                 let res: Result<Vec<ServeTaskJson>, _> = rt.block_on(async {
                     let resp = client
                         .get("http://127.0.0.1:8472/tasks")

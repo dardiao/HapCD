@@ -27,8 +27,14 @@ async function refresh() {
     statusEl.textContent = "没连上本地服务：先在终端跑 hapcd serve，再刷新这个页面。";
     statusEl.className = "bad";
   } else {
-    statusEl.textContent = "本地服务已连接。";
-    statusEl.className = "";
+    const extVer = chrome.runtime.getManifest().version;
+    if (ping.version && ping.version !== extVer) {
+      statusEl.textContent = `本地服务已连接（HapCD ${ping.version}），但扩展还是 ${extVer}：请在 chrome://extensions 重新加载扩展，下载才拉得起来。`;
+      statusEl.className = "bad";
+    } else {
+      statusEl.textContent = "本地服务已连接。";
+      statusEl.className = "";
+    }
   }
   // YouTube 视频页：显示“下载当前页面视频”按钮
   if (isYouTubePage(tab.url)) {
@@ -45,7 +51,10 @@ async function refresh() {
         kind: "yt",
         source: "popup",
       });
-      ytBtn.textContent = r.ok ? `已发送 #${r.id}` : `失败：${r.error || "未知"}`;
+      ytBtn.textContent = r.ok
+        ? `已发送 #${r.id}（${r.status || "排队"}）`
+        : r.status || `失败：${r.error || "未知"}`;
+      ytBtn.disabled = r.ok;
     };
   } else {
     ytBtn.style.display = "none";
@@ -80,7 +89,10 @@ async function refresh() {
         title: tab.title || null,
         source: "popup",
       });
-      btn.textContent = r.ok ? `已发送 #${r.id}` : `失败：${r.error || "未知"}`;
+      btn.textContent = r.ok
+        ? `已发送 #${r.id}（${r.status || "排队"}）`
+        : r.status || `失败：${r.error || "未知"}`;
+      btn.disabled = r.ok;
     };
     row.appendChild(kind);
     row.appendChild(btn);
@@ -94,6 +106,10 @@ document.getElementById("all").onclick = async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const data = await chrome.storage.local.get(`tab_${tab.id}`);
   const items = data[`tab_${tab.id}`] || [];
+  if (items.length === 0) {
+    statusEl.textContent = "这个页面还没抓到可发送的链接；YouTube 页点上面「下载当前页面视频」。";
+    return;
+  }
   for (const it of items) {
     await chrome.runtime.sendMessage({ action: "send", url: it.url, title: tab.title || null, source: "popup" });
   }

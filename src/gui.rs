@@ -501,16 +501,17 @@ fn cmd_key_label() -> &'static str {
 
 /// 快捷键速查表（? 弹窗的唯一数据源）：(按键, 说明)。按键里的 `{cmd}`
 /// 渲染时换成平台主修饰键名。逐项与代码里真实存在的键对齐：
-/// ⌘1/2/4/5 切工具、⌘3 文件传输面板开关（0.10.3），⌘K/⌘N/⌘V/⌘T/⌘S
+/// ⌘1-5 按 rail 顺序切工具（终端/笔记/钥匙串/下载/活动，1.0.6 用户
+/// 标注重排）、⌘6 文件传输面板开关，⌘K/⌘N/⌘V/⌘T/⌘S
 /// 走 shell_shortcut_code，⌘B 走
 /// is_sidebar_toggle_shortcut，Esc 关面板/速查，? 开速查。
 const SHORTCUT_ROWS: &[(&str, &str)] = &[
-    ("{cmd}1", "去下载"),
-    ("{cmd}2", "去终端"),
-    ("{cmd}3", "文件传输面板开关（终端页下半部）"),
-    ("{cmd}4", "去活动"),
-    ("{cmd}5", "去笔记"),
-    ("{cmd}6", "去钥匙串"),
+    ("{cmd}1", "去终端"),
+    ("{cmd}2", "去笔记"),
+    ("{cmd}3", "去钥匙串"),
+    ("{cmd}4", "去下载"),
+    ("{cmd}5", "去活动"),
+    ("{cmd}6", "文件传输面板开关（终端页下半部）"),
     ("{cmd}S", "保存笔记（笔记页）"),
     ("{cmd}K", "命令面板（动词 dl / ssh / sftp / tg）"),
     ("{cmd}N", "新建下载"),
@@ -2417,7 +2418,7 @@ enum Message {
     TermNewHost,      // 打开“新建主机”弹窗（表单清空成默认值）
     TermNewHostCancel, // 关掉“新建主机”弹窗（点遮罩或取消）
     TermHostSearch(String), // 主机边栏搜索框：只过滤显示
-    TermSftpToggle,   // 终端页下半部文件传输面板开关（顶栏文件夹键 / ⌘3）
+    TermSftpToggle,   // 终端页下半部文件传输面板开关（顶栏文件夹键 / ⌘6）
     TermSshSavedConnect(usize), // 直接连上这台已保存主机（新开 SSH 会话标签）
     TermSshSavedDelete(usize),  // 从 hosts.json 里删掉这台主机
     TermPromptTrust,
@@ -2647,7 +2648,7 @@ impl App {
             // 键盘订阅收窄（0.9.5）：终端按键由画布在控件树阶段捕获
             // publish，不再走这条有界通道（容量 100、try_send 静默丢弃，
             // 快打/洪流时丢字）。这里只留应用级键：命令修饰键组合
-            // （⌘K/⌘N/⌘V/⌘T/⌘B/⌘1-5，画布对这些不捕获、专程放行）、
+            // （⌘K/⌘N/⌘V/⌘T/⌘B/⌘1-6，画布对这些不捕获、专程放行）、
             // Esc（关面板/速查）、?（开速查）。文本输入框有焦点时按键被
             // 输入框捕获、到不了这里（listen 只发 Ignored），原生粘贴/
             // 输入不受影响；画布捕获的键同样不会再到这里，不双发。
@@ -5443,7 +5444,7 @@ impl App {
                     }
                     return Task::none();
                 }
-                // ⌘K/⌘N/⌘V/⌘T/⌘S/⌘1-5：阻塞弹窗（SSH 提问/SFTP 提问）开着时不响应。
+                // ⌘K/⌘N/⌘V/⌘T/⌘S/⌘1-6：阻塞弹窗（SSH 提问/SFTP 提问）开着时不响应。
                 // 焦点守卫靠 keyboard::listen() 的 Ignored 语义：文本输入框
                 // （含 text_editor）有焦点时按键被输入框吃掉、到不了这里，
                 // 所以 ⌘V 在搜索框/TG 登录字段/新建表单里仍是原生粘贴，
@@ -5512,14 +5513,9 @@ impl App {
                             }
                             return iced::clipboard::read().map(Message::PasteClipboard);
                         }
+                        // 1.0.6 rail 重排（用户标注）：⌘1 终端、⌘2 笔记、
+                        // ⌘3 钥匙串、⌘4 下载、⌘5 活动；文件传输面板顺延 ⌘6。
                         Some(Code::Digit1) => {
-                            if self.page == Page::Terminal {
-                                self.term_set_focused(false);
-                            }
-                            self.page = Page::Tasks;
-                            return Task::none();
-                        }
-                        Some(Code::Digit2) => {
                             self.page = Page::Terminal;
                             self.term_ensure_hosts();
                             self.term_ensure_local();
@@ -5527,25 +5523,7 @@ impl App {
                             self.term_set_focused(true);
                             return Task::none();
                         }
-                        Some(Code::Digit3) => {
-                            // 0.10.3 ⌘3 = 文件传输面板开关：不在终端
-                            // 页先切过去并展开；在终端页点一下放出、
-                            // 再点关掉（与顶栏文件夹键同一动作）。
-                            if self.page != Page::Terminal {
-                                self.open_sftp_panel();
-                            } else {
-                                return self.update(Message::TermSftpToggle);
-                            }
-                            return Task::none();
-                        }
-                        Some(Code::Digit4) => {
-                            if self.page == Page::Terminal {
-                                self.term_set_focused(false);
-                            }
-                            self.page = Page::Activity;
-                            return Task::none();
-                        }
-                        Some(Code::Digit5) => {
+                        Some(Code::Digit2) => {
                             if self.page == Page::Terminal {
                                 self.term_set_focused(false);
                             }
@@ -5553,11 +5531,36 @@ impl App {
                             self.notes_ensure();
                             return Task::none();
                         }
-                        Some(Code::Digit6) => {
+                        Some(Code::Digit3) => {
                             if self.page == Page::Terminal {
                                 self.term_set_focused(false);
                             }
                             self.page = Page::Keychain;
+                            return Task::none();
+                        }
+                        Some(Code::Digit4) => {
+                            if self.page == Page::Terminal {
+                                self.term_set_focused(false);
+                            }
+                            self.page = Page::Tasks;
+                            return Task::none();
+                        }
+                        Some(Code::Digit5) => {
+                            if self.page == Page::Terminal {
+                                self.term_set_focused(false);
+                            }
+                            self.page = Page::Activity;
+                            return Task::none();
+                        }
+                        Some(Code::Digit6) => {
+                            // 文件传输面板开关（原 ⌘3，1.0.6 顺延 ⌘6）：
+                            // 不在终端页先切过去并展开；在终端页点一下
+                            // 放出、再点关掉（与顶栏文件夹键同一动作）。
+                            if self.page != Page::Terminal {
+                                self.open_sftp_panel();
+                            } else {
+                                return self.update(Message::TermSftpToggle);
+                            }
                             return Task::none();
                         }
                         Some(Code::KeyS) => {
@@ -6227,42 +6230,42 @@ impl App {
             column![
                 // 0.10.2：rail 顶部 V2 logo 去除（用户标注），图标上移
                 // 补位（0.10.4 顶栏品牌组亦去除）。
-                rail_btn(
-                    Icon::Download,
-                    format!("下载 {}1", cmd_key_label()),
-                    tool == Tool::Downloads,
-                    dl_badge,
-                    Message::Nav(Page::Tasks),
-                ),
+                // 1.0.6 rail 重排（用户标注）：终端 1、笔记 2、
+                // 钥匙串 3、下载 4、活动 5；徽标随工具走。
                 rail_btn(
                     Icon::Terminal,
-                    format!("终端 {}2", cmd_key_label()),
+                    format!("终端 {}1", cmd_key_label()),
                     tool == Tool::Terminal,
                     term_rail_badge(term_unread, ssh_n, tool == Tool::Terminal),
                     Message::Nav(Page::Terminal),
                 ),
-                // 0.10.3：rail「文件」工具去除，SFTP 并入终端页
-                // 下半部（顶栏文件夹键 / ⌘3 开关面板）。
-                rail_btn(
-                    Icon::Activity,
-                    format!("活动 {}4", cmd_key_label()),
-                    tool == Tool::Activity,
-                    None,
-                    Message::Nav(Page::Activity),
-                ),
                 rail_btn(
                     Icon::Note,
-                    format!("笔记 {}5", cmd_key_label()),
+                    format!("笔记 {}2", cmd_key_label()),
                     tool == Tool::Notes,
                     None,
                     Message::Nav(Page::Notes),
                 ),
                 rail_btn(
                     Icon::Key,
-                    format!("钥匙串 {}6", cmd_key_label()),
+                    format!("钥匙串 {}3", cmd_key_label()),
                     tool == Tool::Keychain,
                     None,
                     Message::Nav(Page::Keychain),
+                ),
+                rail_btn(
+                    Icon::Download,
+                    format!("下载 {}4", cmd_key_label()),
+                    tool == Tool::Downloads,
+                    dl_badge,
+                    Message::Nav(Page::Tasks),
+                ),
+                rail_btn(
+                    Icon::Activity,
+                    format!("活动 {}5", cmd_key_label()),
+                    tool == Tool::Activity,
+                    None,
+                    Message::Nav(Page::Activity),
                 ),
                 space::vertical(),
                 tip(
@@ -7484,7 +7487,7 @@ impl App {
 
     /// 底部状态栏（0.14.3 精简）：嗅探服务状态 + 当前页状态提示
     /// （终端页是会话状态，如“本地终端运行中”；其余页是全局日志
-    /// 状态行）+ 快捷键提示 + 版本。原中段的总速度/下载中/失败/
+    /// 状态行）+ ⌘K 提示 + 版本（1.0.5 用户标注去掉 ⌘1/2/4/5/6 工具·⌘3 文件提示）。原中段的总速度/下载中/失败/
     /// SSH 会话计数按用户标注去除。
     fn status_bar(&self) -> Element<'_, Message> {
         let serve_ok = *self.store.serve_ok.lock().unwrap();
@@ -7497,7 +7500,7 @@ impl App {
                 text(if serve_ok { "● 嗅探服务运行中" } else { "○ 嗅探服务未启动" }).size(11),
                 text(page_status).size(11),
                 space::horizontal(),
-                text("⌘K 命令 · ⌘1/2/4/5/6 工具 · ⌘3 文件").size(11),
+                text("⌘K 命令").size(11),
                 text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11),
             ]
             .spacing(12)
@@ -7623,12 +7626,12 @@ impl App {
             }
         };
         push_act("新建下载", "⌘N", PaletteAction::NewDownload);
-        push_act("去下载", "⌘1", PaletteAction::GoPage(Page::Tasks));
-        push_act("去终端", "⌘2", PaletteAction::GoPage(Page::Terminal));
-        push_act("文件传输面板", "⌘3", PaletteAction::OpenSftpPanel);
-        push_act("去活动", "⌘4", PaletteAction::GoPage(Page::Activity));
-        push_act("去笔记", "⌘5", PaletteAction::GoPage(Page::Notes));
-        push_act("去钥匙串", "⌘6", PaletteAction::GoPage(Page::Keychain));
+        push_act("去终端", "⌘1", PaletteAction::GoPage(Page::Terminal));
+        push_act("去笔记", "⌘2", PaletteAction::GoPage(Page::Notes));
+        push_act("去钥匙串", "⌘3", PaletteAction::GoPage(Page::Keychain));
+        push_act("去下载", "⌘4", PaletteAction::GoPage(Page::Tasks));
+        push_act("去活动", "⌘5", PaletteAction::GoPage(Page::Activity));
+        push_act("文件传输面板", "⌘6", PaletteAction::OpenSftpPanel);
         push_act("去 Telegram", "tg", PaletteAction::GoPage(Page::Telegram));
         push_act("全部暂停", "下载", PaletteAction::PauseAll);
         push_act("全部继续", "下载", PaletteAction::ResumeAll);
@@ -8384,7 +8387,7 @@ impl App {
         self.sftp_panel_h.min(avail.max(SFTP_PANEL_MIN_H))
     }
 
-    /// 去终端页并展开下半部文件传输面板（⌘3 不在终端页时、命令
+    /// 去终端页并展开下半部文件传输面板（⌘6 不在终端页时、命令
     /// 面板、设置页入口共用）：按当前 SSH 会话开 SFTP，没连上只
     /// 显示门提示。
     fn open_sftp_panel(&mut self) {
@@ -9010,7 +9013,7 @@ impl App {
                 });
             }
             self.term.files.notice =
-                "远程文件请在下半部文件传输面板双击打开编辑（⌘3）".to_string();
+                "远程文件请在下半部文件传输面板双击打开编辑（⌘6）".to_string();
             self.term.sftp_panel_open = true;
             self.term_apply_size();
         } else {
@@ -12130,7 +12133,7 @@ impl App {
                 .on_press(Message::TermSftpToggle)
                 .padding([4, 10])
                 .style(nav_style(panel_open)),
-                text(format!("文件传输 {}3", cmd_key_label())).size(12),
+                text(format!("文件传输 {}6", cmd_key_label())).size(12),
                 tooltip::Position::Bottom,
             )
             .style(tooltip_style);
@@ -15298,7 +15301,7 @@ impl App {
                     ]
                     .spacing(10)
                     .align_y(iced::alignment::Vertical::Center),
-                    text(format!("{cmd}T 新建本地终端；{cmd}1/2/4/5 切换工具；{cmd}3 文件传输面板；{cmd}K 命令面板。"))
+                    text(format!("{cmd}T 新建本地终端；{cmd}1-5 切换工具；{cmd}6 文件传输面板；{cmd}K 命令面板。"))
                         .size(self.set_fs(12.5)),
                 ]
                 .spacing(10)
@@ -17566,7 +17569,8 @@ mod tests {
     #[test]
     fn shell_shortcuts_open_palette_and_switch_tools() {
         // 外壳快捷键走 TermKey 通路：⌘K 开命令面板、Esc 关、
-        // ⌘J 已去除（0.11.1：不捕获、不动作）、⌘1/⌘4 切工具、⌘N 开新建下载。
+        // ⌘J 已去除（0.11.1：不捕获、不动作）、⌘1-5 按 rail 顺序
+        // 切工具（1.0.6 重排）、⌘N 开新建下载。
         // 物理键没认出来时逻辑字符兜底（与 Cmd+B 同一套规矩）。
         let _home_guard = crate::yt::lock_test_home();
         let tmp = std::env::temp_dir().join(format!(
@@ -17613,19 +17617,20 @@ mod tests {
         ));
         assert_eq!(app.page, page_before);
         assert!(!app.palette_open && !app.show_create && !app.show_shortcuts);
-        // ⌘4 去活动、⌘1 回下载。
-        let _ = app.update(Message::TermKey(
-            keyboard::Key::Character("4".into()),
-            cmd,
-            Physical::Code(Code::Digit4),
-        ));
-        assert_eq!(app.page, Page::Activity);
-        let _ = app.update(Message::TermKey(
-            keyboard::Key::Character("1".into()),
-            cmd,
-            Physical::Code(Code::Digit1),
-        ));
-        assert_eq!(app.page, Page::Tasks);
+        // 1.0.6 rail 重排：⌘2 笔记、⌘3 钥匙串、⌘5 活动、⌘4 回下载。
+        for (ch, code, page) in [
+            ("2", Code::Digit2, Page::Notes),
+            ("3", Code::Digit3, Page::Keychain),
+            ("5", Code::Digit5, Page::Activity),
+            ("4", Code::Digit4, Page::Tasks),
+        ] {
+            let _ = app.update(Message::TermKey(
+                keyboard::Key::Character(ch.into()),
+                cmd,
+                Physical::Code(code),
+            ));
+            assert_eq!(app.page, page);
+        }
         // ⌘N 开新建下载弹窗。
         let _ = app.update(Message::TermKey(
             keyboard::Key::Character("n".into()),

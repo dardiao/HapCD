@@ -72,7 +72,9 @@ async function sendToRdl(url, title, kind, source) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  return res.json();
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(j.status || `本地服务拒绝（HTTP ${res.status}）`);
+  return j;
 }
 
 // 右键点任意链接 → 用 HapCD 下载这个链接（不用先打开 popup）
@@ -87,12 +89,12 @@ chrome.runtime.onInstalled.addListener(() => {
 chrome.contextMenus.onClicked.addListener(async (info) => {
   if (info.menuItemId !== "hapcd-download-link" || !info.linkUrl) return;
   try {
-    await sendToRdl(info.linkUrl, null, null, "context_menu");
+    const j = await sendToRdl(info.linkUrl, null, null, "context_menu");
     chrome.notifications.create({
       type: "basic",
       iconUrl: "icon.png",
       title: "HapCD",
-      message: "已发给 HapCD 开始下载（文件存 ~/Downloads）",
+      message: j.created ? "已发给 HapCD 开始下载（文件存 ~/Downloads）" : j.status || "未建任务",
     });
   } catch (e) {
     chrome.notifications.create({
@@ -107,14 +109,18 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.action === "send") {
     sendToRdl(msg.url, msg.title || null, msg.kind || null, msg.source || null)
-      .then((j) => sendResponse({ ok: true, id: j.id }))
+      .then((j) =>
+        // created=false = 只记候选没建任务（如旧扩展被降级），
+        // 必须把 status 原样带回 popup 显示，不许报「已发送 #0」
+        sendResponse({ ok: j.created === true, id: j.id, status: j.status, version: j.version })
+      )
       .catch((e) => sendResponse({ ok: false, error: String(e) }));
     return true; // 异步回
   }
   if (msg.action === "ping") {
     fetch(`${SERVER}/`)
       .then((r) => r.json())
-      .then(() => sendResponse({ ok: true }))
+      .then((j) => sendResponse({ ok: true, version: j.version || null }))
       .catch(() => sendResponse({ ok: false }));
     return true;
   }

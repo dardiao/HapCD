@@ -9,7 +9,8 @@
   "description": "抓取网页里的视频流（m3u8 / mpd / mp4），发给本机的 HapCD 下载器下载；打开 YouTube 视频页面只会嗅探候选、不会自动下载，点 popup 里的下载才走 yt-dlp 解析；视频右上角会出现一个 HapCD 下载按钮，点一下就下；右键点任意链接也可以直接用 HapCD 下载。",
   "host_permissions": [
     "http://*/*",
-    "https://*/*"
+    "https://*/*",
+    "http://127.0.0.1/*"
   ],
   "icons": {
     "16": "icon.png",
@@ -25,7 +26,7 @@
     "contextMenus",
     "notifications"
   ],
-  "version": "1.0.4",
+  "version": "1.0.6",
   "content_scripts": [
     {
       "matches": [

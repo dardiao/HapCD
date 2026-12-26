@@ -20,7 +20,7 @@ use crate::engine;
 use crate::hf;
 use crate::queue::filename_from_url;
 use crate::stream;
-use axum::{extract::State, http::{HeaderMap, StatusCode}, routing::{get, post}, Json, Router};
+use axum::{extract::State, http::{HeaderMap, HeaderValue, StatusCode}, routing::{get, post}, Json, Router};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -207,6 +207,16 @@ pub fn upsert_candidate(list: &mut Vec<SniffCandidate>, url: String, title: Opti
 struct SniffResp {
     id: u64,
     status: String,
+    /// true = 真建了任务（或已在列表）；false = 只记候选/被拒绝。
+    /// 1.0.5：扩展必须看这个字段——旧版只看 HTTP 成功就报「已发送 #0」，
+    /// 用户点了下载没任务还以为发了（真机事故）。
+    created: bool,
+    /// serve 版本：扩展与之比对，不一致提示重载扩展。
+    version: &'static str,
+}
+
+fn sniff_resp(id: u64, status: String, created: bool) -> SniffResp {
+    SniffResp { id, status, created, version: env!("CARGO_PKG_VERSION") }
 }
 
 #[derive(Clone)]
@@ -214,6 +224,9 @@ struct AppState {
     tasks: Arc<Mutex<Vec<ServeTask>>>,
     candidates: Arc<Mutex<Vec<SniffCandidate>>>,
     next_id: Arc<AtomicU64>,
+    /// 本次 serve 启动标识：任务 id 从 1 重排，GUI 靠 boot 变化
+    /// 清掉「已删除嗅探任务」忽略集，免得新任务撞旧 id 被挡（1.0.5）。
+    boot: u64,
 }
 
 fn downloads_dir() -> PathBuf {
@@ -224,23 +237,50 @@ fn downloads_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// 扩展 Origin 的 CORS/PNA 响应头：Chrome 对公网页面→回环的
+/// fetch 可能先发预检（Private Network Access），1.0.4 前
+/// OPTIONS 直接 405，预检不过 POST 就发不出去（1.0.5 补齐）。
+/// 只回显已通过 origin_allowed 的扩展 Origin，普通网页不给。
+fn cors_headers(origin: Option<&str>) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    if let Some(o) = origin.filter(|o| origin_allowed(Some(o)) && *o != "null") {
+        if let Ok(v) = HeaderValue::from_str(o) {
+            h.insert("access-control-allow-origin", v);
+            h.insert("access-control-allow-methods", HeaderValue::from_static("POST, GET, OPTIONS"));
+            h.insert("access-control-allow-headers", HeaderValue::from_static("content-type"));
+            h.insert("access-control-allow-private-network", HeaderValue::from_static("true"));
+        }
+    }
+    h
+}
+
+async fn handle_sniff_preflight(headers: HeaderMap) -> (StatusCode, HeaderMap) {
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    if origin_allowed(origin) {
+        (StatusCode::NO_CONTENT, cors_headers(origin))
+    } else {
+        (StatusCode::FORBIDDEN, HeaderMap::new())
+    }
+}
+
 async fn handle_sniff(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<SniffReq>,
-) -> Result<Json<SniffResp>, StatusCode> {
+) -> Result<(HeaderMap, Json<SniffResp>), StatusCode> {
+    let cors = cors_headers(headers.get("origin").and_then(|v| v.to_str().ok()));
     let origin = headers.get("origin").and_then(|v| v.to_str().ok());
     if !origin_allowed(origin) {
         return Err(StatusCode::FORBIDDEN);
     }
     let url = req.url.trim().to_string();
     if url.len() > 8192 || req.title.as_deref().is_some_and(|s| s.len() > 1024) {
-        return Ok(Json(SniffResp { id: 0, status: "拒绝：链接或标题过长".to_string() }));
+        return Ok((cors, Json(sniff_resp(0, "拒绝：链接或标题过长".to_string(), false))));
     }
     // 嗅探协议校验（0.9.3）：只接受 http/https，挡 file:// 等本地协议与
     // 以 - 开头的伪 URL（下游 yt-dlp 位置参数注入面）
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Ok(Json(SniffResp { id: 0, status: "拒绝：仅支持 http/https 链接".to_string() }));
+        return Ok((cors, Json(sniff_resp(0, "拒绝：仅支持 http/https 链接".to_string(), false))));
     }
     // 非明确点击上报 = 嗅探候选：只记列表，绝不建任务。
     // 打开/导航/标题变化只更新候选；建任务只有三条路：复制链接
@@ -251,7 +291,14 @@ async fn handle_sniff(
     if !is_explicit_download(req.explicit, req.source.as_deref()) {
         let mut list = state.candidates.lock().unwrap_or_else(|e| e.into_inner());
         upsert_candidate(&mut list, url, title, req.kind.clone());
-        return Ok(Json(SniffResp { id: 0, status: "已嗅探，未下载（点「使用 HapCD 下载」才建任务）".to_string() }));
+        // explicit 却没带合法 source = 浏览器里还是旧扩展（0.16.8 前
+        // 的点击不带 source），明说要重载，别让用户以为点了没反应。
+        let status = if req.explicit {
+            "未建任务：扩展版本太旧，请在 chrome://extensions 重新加载 HapCD 扩展后再点下载".to_string()
+        } else {
+            "已嗅探，未下载（点「使用 HapCD 下载」才建任务）".to_string()
+        };
+        return Ok((cors, Json(sniff_resp(0, status, false))));
     }
     // 去重（0.16.7）：按 canonical 视频 ID 比，不按 URL 原文；
     // 排队/下载中/已完成都算已在列表（完成后再点不再重复下）；
@@ -264,14 +311,18 @@ async fn handle_sniff(
     let id = {
         let mut tasks = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = tasks.iter_mut().find(|t| canonical_key(&t.url) == key) {
-            if t.status == "失败" {
+            // 已完成但文件已被删/移走：再点下载要真重下，不能回
+            // 「已在列表：完成」装没事（1.0.5，用户删了文件点不起来）。
+            let done_but_gone = t.status == "完成"
+                && (t.output.is_empty() || !std::path::Path::new(&t.output).is_file());
+            if t.status == "失败" || done_but_gone {
                 t.status = "排队".to_string();
                 t.error.clear();
                 t.url = url.clone();
                 if title.is_some() { t.title = title.clone(); }
                 t.id
             } else {
-                return Ok(Json(SniffResp { id: t.id, status: format!("已在列表：{}", t.status) }));
+                return Ok((cors, Json(sniff_resp(t.id, format!("已在列表：{}", t.status), true))));
             }
         } else {
             // 任务表封顶：只清最老的已完成/失败，下载中的绝不动。
@@ -403,7 +454,7 @@ async fn handle_sniff(
             Err(e) => set_status(&tasks, id, "失败", &format!("{}", e)),
         }
     });
-    Ok(Json(SniffResp { id, status: "排队".to_string() }))
+    Ok((cors, Json(sniff_resp(id, "排队".to_string(), true))))
 }
 
 fn set_status(tasks: &Arc<Mutex<Vec<ServeTask>>>, id: u64, status: &str, error: &str) {
@@ -424,8 +475,13 @@ async fn handle_candidates(State(state): State<AppState>) -> Json<Vec<SniffCandi
     Json(state.candidates.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
-async fn handle_root() -> Json<serde_json::Value> {
-    Json(serde_json::json!({"ok": true, "service": "hapcd-sniff"}))
+async fn handle_root(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "hapcd-sniff",
+        "version": env!("CARGO_PKG_VERSION"),
+        "boot": state.boot,
+    }))
 }
 
 pub async fn run_serve(port: u16) -> anyhow::Result<()> {
@@ -442,10 +498,14 @@ pub async fn run_serve_shutdown(
         tasks: Arc::new(Mutex::new(Vec::new())),
         candidates: Arc::new(Mutex::new(Vec::new())),
         next_id: Arc::new(AtomicU64::new(1)),
+        boot: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1),
     };
     let app = Router::new()
         .route("/", get(handle_root))
-        .route("/sniff", post(handle_sniff))
+        .route("/sniff", post(handle_sniff).options(handle_sniff_preflight))
         .route("/tasks", get(handle_tasks))
         .route("/candidates", get(handle_candidates))
         .with_state(state);
@@ -462,7 +522,7 @@ pub async fn run_serve_shutdown(
 
 #[cfg(test)]
 mod tests {
-    use super::{canonical_key, clean_page_title, is_explicit_download, is_video_page, origin_allowed, upsert_candidate, verify_output, SniffCandidate};
+    use super::{canonical_key, clean_page_title, cors_headers, is_explicit_download, is_video_page, origin_allowed, sniff_resp, upsert_candidate, verify_output, SniffCandidate, SniffReq};
 
     #[test]
     fn video_pages_route_to_ytdlp_not_http() {
@@ -530,6 +590,38 @@ mod tests {
         assert!(!origin_allowed(Some("https://www.youtube.com")));
         assert!(!origin_allowed(Some("http://127.0.0.1:8472")));
         assert!(!origin_allowed(Some("null")));
+    }
+
+    #[test]
+    fn extension_click_payloads_create_tasks() {
+        // 1.0.5 回归：按扩展 background.js sendToRdl 实际发的 JSON
+        // 原文模拟三种点击 + 候选上报 + 旧扩展无 source，断言判定。
+        let ext = Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop");
+        for (json, want) in [
+            // popup「下载当前页面视频」
+            (r#"{"url":"https://www.youtube.com/watch?v=y7GyBemTvXs","title":"t - YouTube","explicit":true,"source":"popup","kind":"yt"}"#, true),
+            // 页面内「使用 HapCD 下载」
+            (r#"{"url":"https://www.youtube.com/watch?v=y7GyBemTvXs","title":"t","explicit":true,"source":"page_button","kind":"yt"}"#, true),
+            // 右键菜单（无 kind/title）
+            (r#"{"url":"https://example.com/a.mp4","title":null,"explicit":true,"source":"context_menu"}"#, true),
+            // popup 列表项下载（无 kind）
+            (r#"{"url":"https://cdn.example.com/v.m3u8","title":"t","explicit":true,"source":"popup"}"#, true),
+            // 打开页面候选上报（tabs.onUpdated，无 explicit/source）
+            (r#"{"url":"https://www.youtube.com/watch?v=y7GyBemTvXs","title":"t","kind":"yt"}"#, false),
+            // 旧扩展点击（explicit 无 source）→ 降候选并提示重载
+            (r#"{"url":"https://www.youtube.com/watch?v=y7GyBemTvXs","title":"t","explicit":true,"kind":"yt"}"#, false),
+        ] {
+            let req: SniffReq = serde_json::from_str(json).unwrap();
+            assert!(origin_allowed(ext), "{json}");
+            assert_eq!(is_explicit_download(req.explicit, req.source.as_deref()), want, "{json}");
+        }
+        // 响应 created 标记与版本：扩展靠它区分真建任务/只记候选
+        let r = sniff_resp(0, "未建任务".into(), false);
+        assert!(!r.created && r.version == env!("CARGO_PKG_VERSION"));
+        // 预检头只给扩展 Origin，普通网页拿不到
+        assert!(cors_headers(ext).contains_key("access-control-allow-private-network"));
+        assert!(cors_headers(Some("https://www.youtube.com")).is_empty());
+        assert!(cors_headers(None).is_empty());
     }
 
     #[test]
