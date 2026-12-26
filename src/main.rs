@@ -163,9 +163,6 @@ enum Command {
         /// 用指定浏览器的登录 Cookie 解析：firefox / chromium / edge / chrome（浏览器要先登录 YouTube）
         #[arg(long, value_name = "BROWSER")]
         cookies_from_browser: Option<String>,
-        /// 用导出的 cookies.txt 文件解析（从登录了 YouTube 的浏览器里导出；和 --cookies-from-browser 同时给时用这个）
-        #[arg(long, value_name = "FILE")]
-        cookies: Option<PathBuf>,
     },
     /// 下载流媒体：HLS (.m3u8) 或 DASH (.mpd)，并发拉分片后合并成 MP4
     Stream {
@@ -625,18 +622,13 @@ async fn async_main(args: Args) -> Result<()> {
             let _instance = instance::acquire_or_exit("serve");
             serve::run_serve(port).await
         }
-        Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser, cookies }) => {
+        Some(Command::Yt { url, output, threads, limit, quality, cookies_from_browser }) => {
             // 命令行给了 Cookie 就只按给的来（浏览器那档失败再回落直连）；
             // 没给就用 GUI 里设好存在 ~/.hapcd/settings.json 的解锁策略（默认自动：
             // 先直连，被拦截时依次试 Safari → Chrome → Edge → Firefox → Chromium → Brave → Arc）
-            let attempts = match (cookies, cookies_from_browser) {
-                (Some(f), Some(_)) => {
-                    println!("同时给了浏览器 Cookie 和 cookies.txt，用 cookies.txt");
-                    vec![Some(yt::CookieSpec::File(f)), None]
-                }
-                (Some(f), None) => vec![Some(yt::CookieSpec::File(f)), None],
-                (None, Some(b)) => vec![Some(yt::CookieSpec::Browser(b)), None],
-                (None, None) => yt::cookie_attempts(&yt::load_settings()),
+            let attempts = match cookies_from_browser {
+                Some(b) => vec![Some(yt::CookieSpec::Browser(b)), None],
+                None => yt::cookie_attempts(&yt::load_settings()),
             };
             match yt::download_yt(&url, &output, threads, &limit, quality, attempts, None, None).await {
                 Ok(p) => {

@@ -136,6 +136,10 @@ pub enum Icon {
     Outline,
     /// 历史命令（0.16.0）：时钟圆 + 指针 + 盘心点。
     History,
+    /// 撰写窗格（1.0.10）：输入框轮廓 + 两行字 + 光标线。
+    Compose,
+    /// 录制终端（1.0.10）：外圈 + 实心盘心点（录制键）。
+    Record,
 }
 
 impl Icon {
@@ -143,7 +147,7 @@ impl Icon {
     /// 只在测试里用：正常构建会报 dead_code，只给这个函数单独 allow，
     /// 不把整个模块 allow 回去。
     #[allow(dead_code)]
-    pub fn all() -> [Icon; 32] {
+    pub fn all() -> [Icon; 34] {
         [
             Icon::Download,
             Icon::Telegram,
@@ -177,6 +181,8 @@ impl Icon {
             Icon::Note,
             Icon::Outline,
             Icon::History,
+            Icon::Compose,
+            Icon::Record,
         ]
     }
 }
@@ -510,6 +516,22 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
             Segment::Line(p(12.0, 12.0), p(12.0, 7.5)),
             Segment::Line(p(12.0, 12.0), p(15.5, 14.0)),
             Segment::Dot { center: p(12.0, 12.0), radius: 1.0 },
+        ],
+        Icon::Compose => vec![
+            // 新画：撰写输入框 + 两行待发文本 + 末尾光标竖线。
+            Segment::RoundedRect {
+                top_left: p(3.5, 5.0),
+                size: Size::new(17.0, 14.0),
+                radius: 2.0,
+            },
+            Segment::Line(p(7.0, 9.5), p(15.0, 9.5)),
+            Segment::Line(p(7.0, 13.0), p(11.5, 13.0)),
+            Segment::Line(p(14.0, 11.5), p(14.0, 15.5)),
+        ],
+        Icon::Record => vec![
+            // 新画：录制键外圈 + 实心盘心点。
+            Segment::Circle { center: p(12.0, 12.0), radius: 8.5 },
+            Segment::Dot { center: p(12.0, 12.0), radius: 3.4 },
         ],
     }
 }

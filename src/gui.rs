@@ -186,7 +186,16 @@ const TRAFFIC_LIGHT_INSET: f32 = 0.0;
 /// serve 行间距）；页面大标题 Telegram/扩展都是 20、卡片标题都是
 /// 14，只有登录表单标题写了 16。统一成下面这套数，各页外层容器和
 /// 卡片都用它，免得每页各写一套慢慢走样。功能逻辑一律不动。
-const PAGE_PADDING: f32 = 16.0;
+/// 1.0.11 全程序页面外边距统一（用户标注终端页与其它菜单页
+/// 大小不一致）：终端/笔记/钥匙串/下载/活动/Telegram 六页
+/// 外层统一 12px，由 main() 一处包裹，各页不再自带外边距；
+/// 设置弹窗内边距同数。终端画布尺寸公式扣 2×此值。
+const PAGE_PADDING: f32 = 12.0;
+/// 1.0.17 设置页滚动条槽（用户标注：卡片太宽，右框线被滚动条
+/// 覆盖断线）：设置右侧卡片区与左导航的滚动内容右侧统一留
+/// 16px（滚动条宽约 10 + 间隙），卡片右框线完整露在滚动条
+/// 左边，不再被压住。原右侧只留 8px、导航留 10px，都不够。
+const SETTINGS_SCROLL_GUTTER: f32 = 16.0;
 /// 行内间距（四页本来就都是 8，扩展页 serve 行的 12 改过来）。
 const ROW_SPACING: f32 = 8.0;
 
@@ -1475,7 +1484,6 @@ struct TermUi {
     log_files: HashMap<u64, std::fs::File>,
     expect_watchers: HashMap<u64, ExpectWatcher>, // 0.13.0 自动登录观察器（按会话）
     // ---- 0.14.0 ShellRS 式终端 UX ----
-    menu_sub_transfer: bool, // 右键菜单「传输文件」子菜单展开
     find: Option<FindUi>,
     compose: ComposeUi,
     files: FilesUi,
@@ -1536,7 +1544,6 @@ impl Default for TermUi {
             session_cwd: HashMap::new(),
             log_files: HashMap::new(),
             expect_watchers: HashMap::new(),
-            menu_sub_transfer: false,
             find: None,
             compose: ComposeUi::default(),
             files: FilesUi::default(),
@@ -1753,6 +1760,7 @@ struct App {
     notes: NotesUi, // 笔记页（0.11.0）
     keychain: KeychainUi, // 钥匙串页（0.13.0）
     ext_browser: usize, // 设置·下载·浏览器扩展装扩展时选的浏览器：下标对应 EXT_BROWSERS
+    ytdlp_test_status: String, // 1.0.13 设置·下载 Cookie 卡测试按钮结果（yt-dlp 版本）
     last_clipboard: String,  // 上次看到的剪贴板内容（变了才处理）
     last_clip_check: Instant, // 上次查剪贴板的时间（1 秒查一次）
     clipboard_pending: bool, // 正在等一次剪贴板读的结果（没回来前不重复发）
@@ -2284,6 +2292,7 @@ enum Message {
     TermFindStep(bool), // true=下一处 false=上一处
     TermFindClose,
     ComposeToggle,
+    TermRecordToggle, // 右边缘录制键（1.0.10，原右键菜单项）
     ComposeEdit(text_editor::Action),
     ComposeSend,
     ComposeEnterKey(bool), // 订阅层回车：true=Shift+Enter 换行
@@ -2325,7 +2334,6 @@ enum Message {
     FilesRenameCancel,
     FilesDeleteConfirm,
     FilesDeleteCancel,
-    TermUploadPicked(Option<std::path::PathBuf>),
     TermConfirmYes,
     TermImagePasted(Option<Vec<u8>>),
     TermConfirmNo,
@@ -2345,12 +2353,14 @@ enum Message {
     SetServeAutostart(bool),
     SetAutoUnzip(bool),
     SetInfiniteRetry(bool),
+    SetCookieStrategy(String), // auto/browser/none
+    SetCookieBrowser(String),
+    TestYtdlp,
+    YtdlpVersion(String),
     ToggleTheme,
     StartServe,
     StopServe,
     RevealFile(String),
-    /// 嗅探候选点下载（设置·浏览器扩展候选列表）：明确点击才建任务
-    DownloadCandidate(String, Option<String>),
     // ---- 浏览器扩展（设置·下载子页，0.14.1 迁入） ----
     ExtBrowser(usize),
     InstallExtension,
@@ -2570,6 +2580,7 @@ impl App {
             },
             keychain: KeychainUi::default(),
             ext_browser: 0,
+            ytdlp_test_status: String::new(),
             last_clipboard: String::new(),
             last_clip_check: Instant::now(),
             clipboard_pending: false,
@@ -4038,18 +4049,12 @@ impl App {
                 Task::none()
             }
             Message::TermContextAction(action) => {
-                // 子菜单展开不关菜单，其余条目点击即关。
-                if action == "transfer" {
-                    self.term.menu_sub_transfer = !self.term.menu_sub_transfer;
-                    return Task::none();
-                }
                 self.term_menu_event(MenuEvent::ItemClick);
-                // 0.14.2：菜单动作后焦点回终端（查找/撰写/上传
-                // 自己转移焦点，文件面板在 FilesToggle 里还）。
+                // 0.14.2：菜单动作后焦点回终端（查找自己转移焦点）。
                 // 旧代码动作后不还焦点，点菜单项时画布先收到
                 // 画布外左键按下发 Focus(false)，之后 accept_input
                 // 又挡住点画布 refocus，终端假死。
-                if !matches!(action, "find" | "compose" | "upload") {
+                if action != "find" {
                     self.term.compose.focused = false;
                     self.term_set_focused(true);
                 }
@@ -4075,30 +4080,8 @@ impl App {
                     }
                     "clear" => self.term_clear_screen(),
                     "find" => return self.update(Message::TermFindOpen),
-                    "record" => self.term_toggle_recording(),
-                    "compose" => return self.update(Message::ComposeToggle),
-                    "files" => return self.update(Message::FilesToggle),
-                    "upload" => {
-                        // 上传文件到当前远程目录（选文件后走 SFTP）。
-                        return Task::perform(
-                            rfd::AsyncFileDialog::new().pick_file(),
-                            |picked| {
-                                Message::TermUploadPicked(
-                                    picked.map(|f| f.path().to_path_buf()),
-                                )
-                            },
-                        );
-                    }
-                    "download" => self.files_download_selected(),
                     _ => {}
                 }
-                Task::none()
-            }
-            Message::TermUploadPicked(path) => {
-                if let Some(local) = path {
-                    self.files_upload_path(local);
-                }
-                self.term_refocus();
                 Task::none()
             }
             // ---- 0.14.0 查找 ----
@@ -4124,6 +4107,13 @@ impl App {
                     session.term.selection_clear();
                     session.term.scroll_to_bottom();
                 }
+                self.term_set_focused(true);
+                Task::none()
+            }
+            Message::TermRecordToggle => {
+                self.term_menu_event(MenuEvent::ItemClick);
+                self.term_toggle_recording();
+                self.term.compose.focused = false;
                 self.term_set_focused(true);
                 Task::none()
             }
@@ -4741,6 +4731,24 @@ impl App {
                 self.apply_settings();
                 Task::none()
             }
+            Message::SetCookieStrategy(v) => {
+                self.settings_draft.strategy = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetCookieBrowser(v) => {
+                self.settings_draft.browser = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::TestYtdlp => {
+                self.ytdlp_test_status = "测试中…".to_string();
+                Task::perform(async { crate::yt::ytdlp_version() }, Message::YtdlpVersion)
+            }
+            Message::YtdlpVersion(v) => {
+                self.ytdlp_test_status = format!("yt-dlp 版本：{v}");
+                Task::none()
+            }
             Message::ToggleTheme => {
                 // 0.6.2：三态循环，按 theme 字符串本身轮转（light → dark →
                 // follow → light）。跟随系统的值是 "follow"（yt.rs 的
@@ -4772,21 +4780,6 @@ impl App {
                 } else {
                     self.store.log(format!("定位失败：文件不存在 {}", path));
                 }
-                Task::none()
-            }
-            Message::DownloadCandidate(url, title) => {
-                let yt = crate::serve::is_video_page(&url);
-                let dir = self.store.auth.out_dir.clone();
-                let threads = self.store.auth.threads;
-                self.store.create_gui_task(url.clone(), String::new(), threads, String::new(), dir, yt, String::new(), false);
-                if let Some(title) = title {
-                    let key = crate::serve::canonical_key(&url);
-                    if let Some(t) = self.store.tasks.lock().unwrap().iter_mut()
-                        .find(|t| crate::serve::canonical_key(&t.url) == key) {
-                        t.title = Some(title);
-                    }
-                }
-                self.page = Page::Tasks;
                 Task::none()
             }
             // ---- 浏览器扩展（设置·下载子页，0.14.1 迁入） ----
@@ -6626,7 +6619,6 @@ impl App {
             ]
             .spacing(10),
         )
-        .padding(PAGE_PADDING)
         .width(Fill)
         .height(Fill)
         .into()
@@ -7826,14 +7818,21 @@ impl App {
     }
 
     fn main(&self) -> Element<'_, Message> {
-        match self.page {
+        // 1.0.11：六页统一外边距 PAGE_PADDING（12px），一处包裹，
+        // 各页内部不再自带外层 padding，页面大小口径一致。
+        let page = match self.page {
             Page::Tasks => self.download_page(),
             Page::Telegram => self.telegram_page(),
             Page::Terminal => self.terminal_page(),
             Page::Activity => self.activity_page(),
             Page::Notes => self.notes_page(),
             Page::Keychain => self.keychain_page(),
-        }
+        };
+        container(page)
+            .padding(PAGE_PADDING)
+            .width(Fill)
+            .height(Fill)
+            .into()
     }
 
     /// 任务是否命中当前筛选（侧栏状态 + 来源 + 搜索框）：
@@ -7871,11 +7870,13 @@ impl App {
         let density = density_metrics(self.density());
         let header = container(
             row![
-                text("名称").size(11).width(Length::FillPortion(5)),
+                // 1.0.14 列宽重分配：名称/进度弹性吃满，大小/剩余/操作
+                // 定宽收窄，操作列后不再留空，整表铺满页面宽。
+                text("名称").size(11).width(Length::FillPortion(6)),
                 text("进度").size(11).width(Length::FillPortion(4)),
-                text("大小").size(11).width(Length::Fixed(128.0)),
-                text("剩余").size(11).width(Length::FillPortion(2)),
-                text("操作").size(11).width(Length::FillPortion(4)),
+                text("大小").size(11).width(Length::Fixed(88.0)),
+                text("剩余").size(11).width(Length::Fixed(110.0)),
+                text("操作").size(11).width(Length::Fixed(84.0)),
             ]
             .spacing(10)
             .align_y(iced::alignment::Vertical::Center),
@@ -7951,7 +7952,7 @@ impl App {
             );
         }
         name_cell = name_cell.push(text(source_label).size(10));
-        name_cell = name_cell.push(text(truncate_name(&name.chars().take(20).collect::<String>())).size(12.5));
+        name_cell = name_cell.push(text(truncate_name(&name.chars().take(40).collect::<String>())).size(12.5));
         // 0.16.8 操作列学 HapDNS：单个「操作⌄」下拉，菜单项按状态变，
         // 不再平铺暂停/取消/删除一排按钮。菜单在行下方展开（右对齐），
         // 点菜单外/Esc/选一项即关（见 ToggleTaskMenu/TaskMenuClose）。
@@ -7965,7 +7966,7 @@ impl App {
         .spacing(4);
         let row_el = container(
             row![
-                name_cell.width(Length::FillPortion(5)),
+                name_cell.width(Length::FillPortion(6)),
                 column![
                     progress_bar(0.0..=1.0, pct).girth(Length::Fixed(5.0)),
                     segment_strip(t, pct),
@@ -7977,14 +7978,14 @@ impl App {
                 ]
                 .spacing(3)
                 .width(Length::FillPortion(4)),
-                // 0.14.4：大小列只显示实际已下载容量，单值一行，列加宽。
+                // 大小列只显示实际已下载容量，单值一行（1.0.14 收窄定宽）。
                 text(human_size(t.downloaded))
                     .size(11)
-                    .width(Length::Fixed(128.0)),
+                    .width(Length::Fixed(88.0)),
                 column![text(eta_text(t)).size(11), sparkline(hist, 14.0)]
                     .spacing(2)
-                    .width(Length::FillPortion(2)),
-                actions.width(Length::FillPortion(4)),
+                    .width(Length::Fixed(110.0)),
+                actions.width(Length::Fixed(84.0)),
             ]
             .spacing(10)
             .align_y(iced::alignment::Vertical::Center),
@@ -8428,9 +8429,9 @@ impl App {
     }
 
     /// 终端 canvas 占的主区尺寸（像素）：窗口宽 − 60 图标轨 −
-    /// 终端页 container 左右 padding 16×2 − 主机边栏（展开 220 /
+    /// 页面统一外边距左右 PAGE_PADDING×2（1.0.11 起 12×2） − 主机边栏（展开 220 /
     /// 收起 0）− 边栏与主区间距 8；窗口高 − 标题栏高 36 − 状态行
-    /// 高 18 − 上下 padding 16×2 − 终端页列间距 10。
+    /// 高 18 − 上下外边距 12×2 − 终端页列间距 10。
     /// 0.8.0：标签栏搬进窗口级标题栏，终端页内不再扣“标签栏与内容
     /// 之间的 8px 间距”，高度公式从 0.7.1 的“窗口高 − 104”变成
     /// “窗口高 − 96”（36 标题栏 + 18 状态行 + 32 padding + 10
@@ -8444,7 +8445,7 @@ impl App {
     fn term_area_size(&self) -> Size {
         let w = (self.term.window_size.width
             - MAIN_SIDEBAR_W
-            - 32.0
+            - 2.0 * PAGE_PADDING
             - self.effective_sidebar_width()
             - 8.0
             // 0.14.0 右侧文件面板（含拖动手柄与间距）。
@@ -8457,7 +8458,7 @@ impl App {
         let h = (self.term.window_size.height
             - TITLE_BAR_H
             - STATUS_BAR_H
-            - 32.0
+            - 2.0 * PAGE_PADDING
             // 0.10.3：文件面板展开时画布只占上半部，扣面板高 +
             // 分隔条（与 terminal_page 布局同一个 effective 数）。
             - if self.term.sftp_panel_open {
@@ -8556,7 +8557,6 @@ impl App {
             MenuState::Open { x, y } => self.term.context_menu = Some((x, y)),
             MenuState::Closed => {
                 self.term.context_menu = None;
-                self.term.menu_sub_transfer = false;
             }
         }
     }
@@ -9201,78 +9201,6 @@ impl App {
             };
             self.files_refresh();
         }
-    }
-
-    /// 右键菜单「上传文件到当前目录」：SSH 会话把选中的本地
-    /// 文件传到文件面板当前远程目录（面板没开过则远程家目录）。
-    fn files_upload_path(&mut self, local: PathBuf) {
-        if !self.files_is_remote() {
-            self.term.status_line = "上传只对 SSH 会话有效".to_string();
-            return;
-        }
-        if self.term.sftp.session.is_none() {
-            self.sftp_maybe_open();
-            self.term.status_line = "SFTP 正在打开，稍后再传".to_string();
-            return;
-        }
-        let Some(session) = self.term.sftp.session.clone() else { return };
-        if self.term.sftp.busy {
-            self.term.status_line = "已有传输在进行".to_string();
-            return;
-        }
-        let remote = if self.term.files.remote_dir.is_empty() {
-            self.term.sftp.home.clone()
-        } else {
-            self.term.files.remote_dir.clone()
-        };
-        let name = local
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.term.sftp.busy = true;
-        self.term.sftp.progress = None;
-        self.term.status_line = format!("正在上传 {name} 到 {remote}…");
-        let tx = self.term.sftp.tx.clone();
-        std::thread::spawn(move || {
-            let result = session.upload(&local, &remote);
-            let _ = tx.send(SftpBgResult::TransferDone(result));
-        });
-    }
-
-    /// 右键菜单「下载选中文件」：文件面板选中的远程项下载到
-    /// 本地下载目录（SFTP 本地栏当前目录）。
-    fn files_download_selected(&mut self) {
-        if !self.files_is_remote() {
-            self.term.status_line = "下载只对 SSH 会话有效".to_string();
-            return;
-        }
-        let Some(entry) = self.files_selected_entry() else {
-            self.term.status_line =
-                "先在右侧文件面板选中要下载的远程文件（文件夹图标打开面板）".to_string();
-            return;
-        };
-        let Some(session) = self.term.sftp.session.clone() else {
-            self.term.status_line = "SFTP 未连接".to_string();
-            return;
-        };
-        if self.term.sftp.busy {
-            self.term.status_line = "已有传输在进行".to_string();
-            return;
-        }
-        let Ok(remote) = join_remote_path(&self.term.files.remote_dir.clone(), &entry.name)
-        else {
-            return;
-        };
-        let local = self.term.sftp.local_dir.clone();
-        self.term.sftp.busy = true;
-        self.term.sftp.progress = None;
-        self.term.status_line =
-            format!("正在下载 {} 到 {}…", entry.name, local.display());
-        let tx = self.term.sftp.tx.clone();
-        std::thread::spawn(move || {
-            let result = session.download(&remote, &local);
-            let _ = tx.send(SftpBgResult::TransferDone(result));
-        });
     }
 
     /// 画布鼠标（0.10.6）：程序开鼠标上报且没按 Shift → 上报
@@ -11393,7 +11321,6 @@ impl App {
         // 宽度全给视频表与队列。
         col = col.push(right);
         container(col)
-            .padding([10, 12])
             .width(Fill)
             .height(Fill)
             .into()
@@ -12238,12 +12165,6 @@ impl App {
                         .on_press(Message::TermContextClose),
                 );
                 let cmd = cmd_key_label();
-                let recording = self
-                    .term
-                    .sessions
-                    .active_id
-                    .is_some_and(|id| self.term.recordings.contains_key(&id));
-                let is_ssh = self.files_is_remote();
                 let item = |label: String, shortcut: String, action: &'static str| {
                     button(
                         row![
@@ -12273,52 +12194,17 @@ impl App {
                     .width(Length::Fixed(216.0))
                     .padding([2, 8])
                 };
-                let mut menu = column![
+                // 1.0.10：传输文件/录制/撰写窗格移出右键菜单
+                // （传输走右边缘文件面板，撰写/录制改右边缘图标键）。
+                let menu = column![
                     item("复制".into(), format!("{cmd}C"), "copy"),
                     item("粘贴".into(), format!("{cmd}V"), "paste"),
                     item("全选".into(), format!("{cmd}A"), "select_all"),
                     sep(),
                     item("查找…".into(), format!("{cmd}F"), "find"),
                     item("清屏".into(), format!("⇧{cmd}K"), "clear"),
-                    item(
-                        if recording {
-                            "停止录制 ●".into()
-                        } else {
-                            "录制当前终端…".into()
-                        },
-                        String::new(),
-                        "record",
-                    ),
-                    item(
-                        format!(
-                            "传输文件 {}",
-                            if self.term.menu_sub_transfer { "▾" } else { "▸" }
-                        ),
-                        String::new(),
-                        "transfer",
-                    ),
                 ]
                 .spacing(2);
-                if self.term.menu_sub_transfer {
-                    if is_ssh {
-                        menu = menu
-                            .push(item("　上传文件到当前目录".into(), String::new(), "upload"))
-                            .push(item("　下载选中文件".into(), String::new(), "download"));
-                    }
-                    menu = menu.push(item(
-                        "　打开文件面板".into(),
-                        String::new(),
-                        "files",
-                    ));
-                }
-                menu = menu.push(sep()).push(item(
-                    format!(
-                        "{}撰写窗格",
-                        if self.term.compose.open { "✓ " } else { "　" }
-                    ),
-                    format!("⇧{cmd}E"),
-                    "compose",
-                ));
                 layers = layers.push(
                     container(
                         container(menu).padding(4).style(|theme: &Theme| {
@@ -12440,6 +12326,56 @@ impl App {
                         tooltip::Position::Left,
                     )
                     .style(tooltip_style),
+                    // 1.0.10：撰写窗格/录制从右键菜单移到右边缘，
+                    // 历史正下方撰写、再下录制（用户标注顺序）。
+                    tooltip(
+                        button(icon(Icon::Compose, 15.0))
+                            .padding(5)
+                            .style(nav_style(self.term.compose.open))
+                            .on_press(Message::ComposeToggle),
+                        text(format!("撰写窗格 ⇧{}E", cmd_key_label())).size(12),
+                        tooltip::Position::Left,
+                    )
+                    .style(tooltip_style),
+                    tooltip(
+                        button(if self
+                            .term
+                            .sessions
+                            .active_id
+                            .is_some_and(|id| self.term.recordings.contains_key(&id))
+                        {
+                            icon_colored(
+                                Icon::Record,
+                                15.0,
+                                Some(iced::Color::from_rgb8(0xE5, 0x48, 0x4D)),
+                            )
+                        } else {
+                            icon(Icon::Record, 15.0)
+                        })
+                        .padding(5)
+                        .style(nav_style(
+                            self.term
+                                .sessions
+                                .active_id
+                                .is_some_and(|id| self.term.recordings.contains_key(&id)),
+                        ))
+                        .on_press(Message::TermRecordToggle),
+                        text(
+                            if self
+                                .term
+                                .sessions
+                                .active_id
+                                .is_some_and(|id| self.term.recordings.contains_key(&id))
+                            {
+                                "停止录制 ●"
+                            } else {
+                                "录制当前终端"
+                            },
+                        )
+                        .size(12),
+                        tooltip::Position::Left,
+                    )
+                    .style(tooltip_style),
                 ]
                 .spacing(4),
             )
@@ -12495,7 +12431,6 @@ impl App {
         // 状态栏、跟在嗅探服务状态后面；页内不再单独占一行，主机
         // 边栏与终端/撰写区占满腾出来的高度。
         container(main_row)
-        .padding(PAGE_PADDING)
         .width(Fill)
         .height(Fill)
         .into()
@@ -14259,7 +14194,11 @@ impl App {
         };
         let right = column![
             text(self.settings_page.title()).size(self.set_fs(16.0)),
-            scrollable(container(content).width(Fill).padding(iced::Padding { right: 8.0, ..iced::Padding::ZERO }))
+            // 右侧留滚动条槽，卡片右框线不被滚动条覆盖（1.0.17）。
+            scrollable(container(content).width(Fill).padding(iced::Padding {
+                right: SETTINGS_SCROLL_GUTTER,
+                ..iced::Padding::ZERO
+            }))
                 .height(Fill)
                 .width(Fill),
         ]
@@ -14278,7 +14217,7 @@ impl App {
         )
         .width(Length::Fixed(width))
         .height(Length::Fixed(height))
-        .padding(16)
+        .padding(PAGE_PADDING)
         .style(container::rounded_box)
         .into()
     }
@@ -14341,10 +14280,10 @@ impl App {
                 }
             }
         }
-        // 右侧留 10px 给滚动条，免得它压住分组的折叠箭头。
+        // 右侧留滚动条槽，免得它压住分组的折叠箭头（1.0.17 同宽）。
         container(
             scrollable(container(nav).padding(iced::Padding {
-                right: 10.0,
+                right: SETTINGS_SCROLL_GUTTER,
                 ..iced::Padding::ZERO
             }))
             .height(Fill),
@@ -14405,8 +14344,18 @@ impl App {
         &self,
         options: Vec<(String, bool, Message)>,
     ) -> Element<'_, Message> {
+        // 1.0.15：按估算宽度折行，数字/选项再多也不溢出卡片被裁。
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
         let mut r = row![].spacing(6);
+        let mut used = 0.0f32;
         for (label, active, msg) in options {
+            let est = label.chars().map(|c| if c.is_ascii() { 7.0 } else { 13.0 }).sum::<f32>() + 30.0;
+            if used > 0.0 && used + est > 620.0 {
+                rows.push(r.align_y(iced::alignment::Vertical::Center).into());
+                r = row![].spacing(6);
+                used = 0.0;
+            }
+            used += est;
             let btn = button(text(label).size(self.set_fs(12.5)))
                 .padding([4, 12])
                 .on_press(msg);
@@ -14417,7 +14366,54 @@ impl App {
             };
             r = r.push(btn);
         }
-        r.align_y(iced::alignment::Vertical::Center).into()
+        rows.push(r.align_y(iced::alignment::Vertical::Center).into());
+        column(rows).spacing(6).into()
+    }
+
+    /// 1.0.15 紧凑步进器：数值框 + 上下箭头，替代一排数字按钮。
+    fn settings_stepper(
+        &self,
+        label: &'static str,
+        value: String,
+        dec: Message,
+        inc: Message,
+        can_dec: bool,
+        can_inc: bool,
+    ) -> Element<'_, Message> {
+        let arrow = |glyph: &'static str, msg: Message, enabled: bool| {
+            let b = button(text(glyph).size(self.set_fs(9.0)))
+                .padding([1, 7])
+                .style(button::secondary);
+            if enabled { b.on_press(msg) } else { b }
+        };
+        column![
+            text(label).size(self.set_fs(12.5)),
+            row![
+                container(text(value).size(self.set_fs(13.0)))
+                    .padding([6, 12])
+                    .width(Length::Fixed(64.0))
+                    .style(|t: &Theme| container::Style {
+                        background: Some(iced::Background::Color(
+                            t.extended_palette().background.weak.color,
+                        )),
+                        border: iced::Border {
+                            color: t.extended_palette().background.strong.color,
+                            width: 1.0,
+                            radius: 6.0.into(),
+                        },
+                        ..Default::default()
+                    }),
+                column![
+                    arrow("▲", inc, can_inc),
+                    arrow("▼", dec, can_dec),
+                ]
+                .spacing(2),
+            ]
+            .spacing(4)
+            .align_y(iced::alignment::Vertical::Center),
+        ]
+        .spacing(6)
+        .into()
     }
 
     // ---- 外观 · 常规 ----
@@ -14738,29 +14734,8 @@ impl App {
     // ---- 下载 · 浏览器扩展（0.14.1：原下载主区「扩展」页整页迁入，
     // 嗅探服务卡 + 安装扩展卡都在这里；旧「插件嗅探」子项的
     // 打开就启动开关合并进嗅探卡，不再重复一份） ----
-    /// 嗅探候选列表：扩展上报但用户还没点下载的链接，点「下载」才建任务。
-    fn candidate_list(&self) -> Element<'_, Message> {
-        let cands = self.store.candidates.lock().unwrap().clone();
-        if cands.is_empty() {
-            return text("暂无嗅探候选（打开视频页面后会出现在这里，不会自动下载）。").size(12).into();
-        }
-        let mut col = column![text(format!("嗅探候选（{}）", cands.len())).size(13)].spacing(6);
-        for c in cands.iter().rev().take(20) {
-            let base = crate::serve::clean_page_title(c.title.as_deref()).unwrap_or_else(|| c.url.clone());
-            let label = if c.kind.as_deref() == Some("yt") || crate::serve::is_video_page(&c.url) { format!("视频 · {base}") } else { base };
-            col = col.push(
-                row![
-                    text(label).size(12).width(Length::Fill),
-                    button(text("下载").size(11)).padding([3, 10]).style(ghost_style)
-                        .on_press(Message::DownloadCandidate(c.url.clone(), crate::serve::clean_page_title(c.title.as_deref()))),
-                ]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
-            );
-        }
-        col.into()
-    }
-
+    // 1.0.14：嗅探候选不在设置页展示（没人会在后台设置里操作），
+    // 只经扩展 popup / 页面按钮明确点击才建任务。
     fn settings_plugins(&self) -> Element<'_, Message> {
         let serve_ok = *self.store.serve_ok.lock().unwrap();
         let serve_local = *self.store.serve_local.lock().unwrap();
@@ -14793,11 +14768,33 @@ impl App {
             let idx = EXT_BROWSERS.iter().position(|b| *b == label).unwrap_or(0);
             Message::ExtBrowser(idx)
         };
+        let cookie_seg = self.settings_segmented(vec![
+            ("自动（已装浏览器）".to_string(), self.settings_draft.strategy == "auto", Message::SetCookieStrategy("auto".to_string())),
+            ("指定浏览器".to_string(), self.settings_draft.strategy == "browser", Message::SetCookieStrategy("browser".to_string())),
+            ("不使用 Cookie".to_string(), self.settings_draft.strategy == "none", Message::SetCookieStrategy("none".to_string())),
+        ]);
+        let cookie_browsers: Vec<String> = ["safari","chrome","edge","firefox","chromium","brave","arc"].iter().map(|b| b.to_string()).collect();
         column![
             self.settings_card(
+                "YouTube 解锁（Cookie）",
+                Some("被 YouTube 要求验证登录/机器人验证时用。照原版 taoxia：自动模式先无 Cookie 直连，被拦截时依次尝试已装浏览器（Edge 优先，你的 YouTube 登录在 Edge；读 ~/Library/Application Support/Microsoft Edge/Default/Cookies，macOS 钥匙串弹窗点允许，读前完全退出 Edge）；指定浏览器只读所选浏览器。无需导出任何文件。鉴权拦截失败不会自动重试，处理好后手动重试任务。"),
+                column![
+                    cookie_seg,
+                    row![
+                        text("浏览器：").size(14),
+                        pick_list(cookie_browsers, Some(self.settings_draft.browser.clone()), Message::SetCookieBrowser)
+                            .width(Length::Fixed(140.0)).padding(INPUT_PADDING),
+                        
+                        button(text("测试 yt-dlp")).on_press(Message::TestYtdlp),
+                    ].spacing(8).align_y(iced::alignment::Vertical::Center),
+                    text("无需导出任何文件：应用直接从已登录的浏览器读取 Cookie。Chrome/Edge 读取前先完全退出浏览器，macOS 钥匙串弹窗点允许。").size(12),
+                    text(self.ytdlp_test_status.clone()).size(12),
+                ].spacing(8).into(),
+            ),
+            self.settings_card(
                 "浏览器扩展嗅探",
-                Some("扩展嗅探到的视频只进下面候选列表，不会自动下载；点「下载」才建任务。"),
-                column![serve_row, self.candidate_list()].spacing(8).into(),
+                Some("扩展嗅探到的视频只记候选、不会自动下载；在扩展 popup 点「下载当前页面视频」或页面上的「使用 HapCD 下载」才建任务。"),
+                serve_row.into(),
             ),
             self.settings_card(
                 "安装浏览器扩展",
@@ -14816,7 +14813,7 @@ impl App {
                     .align_y(iced::alignment::Vertical::Center),
                     text("点一下打开扩展页和文件夹，浏览器不让程序静默装扩展，装好一次就行。")
                         .size(12),
-                    text("怎么用：1. 点“安装扩展”按提示装到浏览器；2. 打开视频页面播一下；3. 在扩展 popup 或上面候选列表里点下载，才会建任务。")
+                    text("怎么用：1. 点“安装扩展”按提示装到浏览器；2. 打开视频页面播一下；3. 在扩展 popup 点「下载当前页面视频」，或点页面上的「使用 HapCD 下载」，才会建任务。")
                         .size(12),
                 ]
                 .spacing(8)
@@ -14969,27 +14966,10 @@ impl App {
         } else {
             draft.term_font_family.clone()
         };
-        let sizes: Vec<(String, bool, Message)> = (8..=32)
-            .step_by(1)
-            .filter(|v| *v <= 20 || *v % 2 == 0)
-            .map(|v| {
-                (
-                    if v == 15 { "15（默认）".to_string() } else { v.to_string() },
-                    (clamp_term_font_size(draft.term_font_size) - v as f32).abs() < 0.01,
-                    Message::SetTermFontSize(v as f32),
-                )
-            })
-            .collect();
-        let heights: Vec<(String, bool, Message)> = [1.0f32, 1.2, 1.4, 1.6, 1.8, 2.0, 2.5]
-            .iter()
-            .map(|v| {
-                (
-                    if (*v - 1.4).abs() < 0.01 { "1.4（默认）".to_string() } else { format!("{v:.1}") },
-                    (draft.term_line_height - v).abs() < 0.01,
-                    Message::TermOptF32("line_height", *v),
-                )
-            })
-            .collect();
+        // 1.0.15：字号/行高改步进器（8–32 步进 1、1.0–2.5 步进 0.1），
+        // 与字体同一行，不再一排数字溢出卡片。
+        let cur_size = clamp_term_font_size(draft.term_font_size).round();
+        let cur_height = (crate::term_logic::clamp_line_height(draft.term_line_height) * 10.0).round() / 10.0;
         // 主题卡：跟随应用 + 全部命名主题，色条预览。
         let mut theme_cards: Vec<Element<'_, Message>> = Vec::new();
         let follow_active = draft.term_theme_mode == "follow";
@@ -15085,25 +15065,45 @@ impl App {
         column![
             self.settings_card(
                 "字体",
-                Some("终端使用的等宽字体。改完所有会话立刻生效；字体不存在时系统回退。"),
-                pick_list(font_options, Some(font_selected), |v: String| {
-                    Message::SetTermFontFamily(
-                        if v == "系统等宽字体" { String::new() } else { v },
-                    )
-                })
-                .text_size(self.set_fs(13.0))
-                .width(Length::Fixed(260.0))
+                Some("终端使用的等宽字体、字号（8–32，默认 15）与行高倍率（1.0–2.5，默认 1.4）。改完所有会话立刻生效，行列数重算并同步；字体不存在时系统回退。"),
+                row![
+                    column![
+                        text("字体").size(self.set_fs(12.5)),
+                        pick_list(font_options, Some(font_selected), |v: String| {
+                            Message::SetTermFontFamily(
+                                if v == "系统等宽字体" { String::new() } else { v },
+                            )
+                        })
+                        .text_size(self.set_fs(13.0))
+                        .width(Length::Fixed(220.0)),
+                    ]
+                    .spacing(6),
+                    self.settings_stepper(
+                        "字号",
+                        format!("{cur_size:.0}"),
+                        Message::SetTermFontSize((cur_size - 1.0).clamp(8.0, 32.0)),
+                        Message::SetTermFontSize((cur_size + 1.0).clamp(8.0, 32.0)),
+                        cur_size > 8.0,
+                        cur_size < 32.0,
+                    ),
+                    self.settings_stepper(
+                        "行高",
+                        format!("{cur_height:.1}"),
+                        Message::TermOptF32(
+                            "line_height",
+                            ((cur_height - 0.1) * 10.0).round() / 10.0,
+                        ),
+                        Message::TermOptF32(
+                            "line_height",
+                            ((cur_height + 0.1) * 10.0).round() / 10.0,
+                        ),
+                        cur_height > 1.0,
+                        cur_height < 2.5,
+                    ),
+                ]
+                .spacing(18)
+                .align_y(iced::alignment::Vertical::Bottom)
                 .into(),
-            ),
-            self.settings_card(
-                "字号",
-                Some("终端字体大小，范围 8–32。改完行列数重算并同步会话。"),
-                self.settings_segmented(sizes),
-            ),
-            self.settings_card(
-                "行高",
-                Some("行高相对字号的倍率，范围 1.0–2.5，默认 1.4，数值越大行距越宽。"),
-                self.settings_segmented(heights),
             ),
             self.settings_card(
                 "终端主题",
@@ -15121,26 +15121,6 @@ impl App {
                         container(dark_col).width(Length::FillPortion(1)),
                     ]
                     .spacing(14),
-                ]
-                .spacing(10)
-                .into(),
-            ),
-            self.settings_card(
-                "光标与高亮",
-                None,
-                column![
-                    checkbox(draft.term_cursor_blink)
-                        .label("光标闪烁（终端光标空闲时闪烁）")
-                        .on_toggle(|v| Message::TermOptBool("cursor_blink", v)),
-                    checkbox(draft.term_same_text_highlight)
-                        .label("相同文本高亮（选中文本时高亮所有相同内容）")
-                        .on_toggle(|v| Message::TermOptBool("same_text", v)),
-                    checkbox(draft.term_line_numbers)
-                        .label("显示行号（终端内容左侧）")
-                        .on_toggle(|v| Message::TermOptBool("line_numbers", v)),
-                    checkbox(draft.term_timestamps)
-                        .label("显示时间戳（每行输出产生的时间）")
-                        .on_toggle(|v| Message::TermOptBool("timestamps", v)),
                 ]
                 .spacing(10)
                 .into(),
@@ -15309,6 +15289,26 @@ impl App {
                     checkbox(draft.term_wheel_arrows)
                         .label("滚轮映射为方向键（在 vim 等全屏程序里把鼠标滚轮映射为方向键）")
                         .on_toggle(|v| Message::TermOptBool("wheel_arrows", v)),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            self.settings_card(
+                "光标与高亮",
+                None,
+                column![
+                    checkbox(draft.term_cursor_blink)
+                        .label("光标闪烁（终端光标空闲时闪烁）")
+                        .on_toggle(|v| Message::TermOptBool("cursor_blink", v)),
+                    checkbox(draft.term_same_text_highlight)
+                        .label("相同文本高亮（选中文本时高亮所有相同内容）")
+                        .on_toggle(|v| Message::TermOptBool("same_text", v)),
+                    checkbox(draft.term_line_numbers)
+                        .label("显示行号（终端内容左侧）")
+                        .on_toggle(|v| Message::TermOptBool("line_numbers", v)),
+                    checkbox(draft.term_timestamps)
+                        .label("显示时间戳（每行输出产生的时间）")
+                        .on_toggle(|v| Message::TermOptBool("timestamps", v)),
                 ]
                 .spacing(10)
                 .into(),
@@ -17027,14 +17027,14 @@ mod tests {
         std::env::set_var("HOME", &tmp);
         let app = App::new();
         assert!(!app.sidebar_collapsed);
-        assert_eq!(app.term_area_size(), Size::new(700.0, 667.0));
+        assert_eq!(app.term_area_size(), Size::new(708.0, 675.0));
         assert_eq!(app.term_size(), (76, 31)); // 1.0.7 画布内边距扣 16px
         let (cols, _) = app.term_size();
-        assert!((cols as f32) * 9.0 <= 700.0, "格子总宽不能超过画布实际宽度");
+        assert!((cols as f32) * 9.0 <= 708.0, "格子总宽不能超过画布实际宽度");
         // 更宽的窗口也一样：1600×900 → 宽 1280 → 164 列，804/16.9=47 行。
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
-        assert_eq!(wide.term_area_size(), Size::new(1276.0, 799.0));
+        assert_eq!(wide.term_area_size(), Size::new(1284.0, 807.0));
         assert_eq!(wide.term_size(), (140, 37));
     }
 
@@ -17046,15 +17046,15 @@ mod tests {
         // 0.8.0：高度公式同展开态（窗口高 − 96）：672 / 804px，行数不变。
         let mut app = App::new();
         app.sidebar_collapsed = true;
-        assert_eq!(app.term_area_size(), Size::new(932.0, 667.0));
-        assert_eq!(app.term_size(), (101, 31));
+        assert_eq!(app.term_area_size(), Size::new(940.0, 675.0));
+        assert_eq!(app.term_size(), (102, 31));
         let (cols, _) = app.term_size();
-        assert!((cols as f32) * 9.0 <= 932.0, "格子总宽不能超过画布实际宽度");
+        assert!((cols as f32) * 9.0 <= 940.0, "格子总宽不能超过画布实际宽度");
         let mut wide = App::new();
         wide.term.window_size = Size::new(1600.0, 900.0);
         wide.sidebar_collapsed = true;
-        assert_eq!(wide.term_area_size(), Size::new(1508.0, 799.0));
-        assert_eq!(wide.term_size(), (165, 37));
+        assert_eq!(wide.term_area_size(), Size::new(1516.0, 807.0));
+        assert_eq!(wide.term_size(), (166, 37));
     }
 
     #[test]
@@ -17202,7 +17202,7 @@ mod tests {
         let _ = app.update(Message::ToggleSidebar);
         assert!(app.sidebar_collapsed);
         assert_eq!(app.store.auth.sidebar_collapsed, Some(true));
-        assert_eq!(app.term_size(), (101, 31));
+        assert_eq!(app.term_size(), (102, 31));
         let _ = app.update(Message::ToggleSidebar);
         assert!(!app.sidebar_collapsed);
         assert_eq!(app.store.auth.sidebar_collapsed, Some(false));
@@ -17841,12 +17841,12 @@ mod tests {
         }));
         assert!(app.term.context_menu.is_some());
         assert!(app.term.focused, "右键开菜单先聚焦");
-        // 模拟点菜单项时画布先失焦，再走录制开始/停止动作：
+        // 模拟点右边缘录制键时画布先失焦，再走录制开始/停止：
         // 两次动作后焦点都在终端、菜单都关。
         for round in 0..2 {
             app.term.focused = false;
             app.term.context_menu = Some((10.0, 10.0));
-            let _ = app.update(Message::TermContextAction("record"));
+            let _ = app.update(Message::TermRecordToggle);
             assert!(app.term.context_menu.is_none());
             assert!(
                 app.term.focused && forward(&app),
@@ -17856,7 +17856,7 @@ mod tests {
         }
         assert!(app.term.recordings.is_empty(), "第二下已停止录制");
         // 其余菜单动作同样还焦点。
-        for action in ["copy", "select_all", "clear", "download"] {
+        for action in ["copy", "select_all", "clear"] {
             app.term.focused = false;
             app.term.context_menu = Some((10.0, 10.0));
             let _ = app.update(Message::TermContextAction(action));

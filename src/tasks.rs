@@ -49,7 +49,8 @@ pub struct GuiTask {
     pub skip_probe: bool, // 直接下载：跳过 Content-Disposition 真名探测
     pub checksum: String, // 期望的 SHA-256（空 = 不校验）
     pub title: Option<String>, // 页面/视频真标题（嗅探/候选带来，清洗后）；显示名优先用它
-    pub auto_retries: usize, // 还剩几次自动重试
+    pub auto_retries: usize, // 已自动重试次数
+    pub no_auto_retry: bool, // 1.0.13：鉴权/机器人拦截终局失败，零自动重试（无限重试也不例外）
     pub failed_at: Option<Instant>, // 这次失败的时间（自动重试要隔 10 秒再试）
 }
 
@@ -84,14 +85,15 @@ impl GuiTask {
             checksum: String::new(),
             title: None,
             auto_retries: 0,
+            no_auto_retry: false,
             failed_at: None,
         }
     }
 }
 
 /// 还会不会自动重试（决定失败通知是否该弹：中间失败不弹，最终才弹）。
-pub(crate) fn will_auto_retry(auto_retries: usize, max_retries: usize, infinite: bool) -> bool {
-    infinite || auto_retries < max_retries
+pub(crate) fn will_auto_retry(auto_retries: usize, max_retries: usize, infinite: bool, terminal: bool) -> bool {
+    !terminal && (infinite || auto_retries < max_retries)
 }
 
 /// 恢复任务的 auto_retries：已失败且非无限重试 → 视为耗尽（防每次启动
@@ -152,13 +154,8 @@ struct ServeTaskJson {
     yt_page: bool,
 }
 
-/// 嗅探候选（serve /candidates）：只列表，用户点下载才建任务。
-#[derive(Debug, Deserialize, Clone)]
-pub struct SniffCandidateJson {
-    pub url: String,
-    pub title: Option<String>,
-    pub kind: Option<String>,
-}
+// 1.0.14：嗅探候选不在 GUI 展示（设置页列表已去除），GUI 不再轮询
+// /candidates；候选只经扩展 popup/页面按钮明确点击才建任务。
 
 /// 假完成判定：状态「完成」但已下/总量都是 0（0.16.2 油管自动任务
 /// 瞬间「完成 0% 0 B」），或输出文件存在但 0 字节。真下完的
@@ -204,7 +201,6 @@ pub struct TaskStore {
     pub auth: yt::AppSettings,
     pub shared_limiter: Option<Arc<RateLimiter>>,
     pub shared_limiter_key: String,
-    pub candidates: Arc<Mutex<Vec<SniffCandidateJson>>>,
     pub dismissed_sniff: Arc<Mutex<std::collections::HashSet<usize>>>,
     pub serve_ok: Arc<Mutex<bool>>,
     pub serve_local: Arc<Mutex<bool>>,
@@ -225,7 +221,6 @@ impl TaskStore {
     pub fn new() -> Self {
         let tasks: Arc<Mutex<Vec<GuiTask>>> = Arc::new(Mutex::new(Vec::new()));
         let serve_ok = Arc::new(Mutex::new(false));
-        let candidates: Arc<Mutex<Vec<SniffCandidateJson>>> = Arc::new(Mutex::new(Vec::new()));
         let dismissed_sniff: Arc<Mutex<std::collections::HashSet<usize>>> =
             Arc::new(Mutex::new(std::collections::HashSet::new()));
 
@@ -238,7 +233,6 @@ impl TaskStore {
         if sniff_poll_enabled {
         let tasks_poll = tasks.clone();
         let ok_poll = serve_ok.clone();
-        let candidates_poll = candidates.clone();
         let dismissed_poll = dismissed_sniff.clone();
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -279,18 +273,6 @@ impl TaskStore {
                         .await?;
                     resp.json::<Vec<ServeTaskJson>>().await
                 });
-                // 候选列表一并轮询（设置·浏览器扩展里展示，点下载才建任务）
-                let cand: Result<Vec<SniffCandidateJson>, _> = rt.block_on(async {
-                    let resp = client
-                        .get("http://127.0.0.1:8472/candidates")
-                        .timeout(Duration::from_secs(2))
-                        .send()
-                        .await?;
-                    resp.json::<Vec<SniffCandidateJson>>().await
-                });
-                if let Ok(list) = cand {
-                    *candidates_poll.lock().unwrap() = list;
-                }
                 match res {
                     Ok(list) => {
                         *ok_poll.lock().unwrap() = true;
@@ -445,6 +427,8 @@ impl TaskStore {
                     // 不落盘为 None、auto_retries 重置 0，泵立刻重试）。
                     // 无限重试开着的照旧；手动重试会清零。
                     t.auto_retries = restored_auto_retries(&t.status, s.auto_retries, auth.max_retries, auth.infinite_retry);
+                    // 1.0.13：恢复的鉴权失败任务终局化，重启不再整链重跑
+                    t.no_auto_retry = t.status == "失败" && yt::yt_auth_blocked(&t.error);
                     if t.status == "失败" {
                         t.failed_at = Some(Instant::now());
                     }
@@ -461,7 +445,6 @@ impl TaskStore {
                 "就绪：点“创建任务”开始下载。".to_string()
             ])),
             next_id,
-            candidates,
             dismissed_sniff,
             serve_ok,
             serve_local: Arc::new(Mutex::new(false)),
@@ -769,13 +752,13 @@ impl TaskStore {
             let tasks = self.tasks.lock().unwrap();
             tasks
                 .iter()
-                .filter(|t| !t.deleted && t.status == "失败")
+                .filter(|t| !t.deleted && !t.sniffed && !t.no_auto_retry && t.status == "失败")
                 .filter(|t| {
                     let enough_time = t
                         .failed_at
                         .map(|f| f.elapsed() > Duration::from_secs(10))
                         .unwrap_or(true);
-                    let retries_left = self.auth.infinite_retry || t.auto_retries < self.auth.max_retries;
+                    let retries_left = will_auto_retry(t.auto_retries, self.auth.max_retries, self.auth.infinite_retry, t.no_auto_retry);
                     enough_time && retries_left
                 })
                 .map(|t| t.id)
@@ -979,6 +962,13 @@ impl TaskStore {
                 } else {
                     None
                 };
+                if use_yt {
+                    log.lock().unwrap().push(format!(
+                        "yt-dlp 版本 {}；解析尝试顺序：{}",
+                        yt::ytdlp_version(),
+                        attempts.iter().map(yt::attempt_label_pub).collect::<Vec<_>>().join(" -> ")
+                    ));
+                }
                 let res: Result<PathBuf, anyhow::Error> = if use_yt {
                     // 视频页面：yt-dlp 解析，默认上限 1080p（和命令行 hapcd yt 一样）；
                     // 进度回写到任务行（m3u8 / 直链两档有，yt-dlp 原生合并那档没有）
@@ -1186,13 +1176,20 @@ impl TaskStore {
                             } else {
                                 task.status = "失败".to_string();
                                 task.error = format!("{}", e);
+                                // 1.0.12：YouTube 鉴权拦截整链已试完，自动重试只会
+                                // 原样重跑解析链（截图里的循环）——耗尽重试停下，
+                                // 等用户在浏览器登录后手动重试
+                                if use_yt && yt::yt_auth_blocked(&task.error) {
+                                    task.no_auto_retry = true;
+                                    task.auto_retries = auth.max_retries.max(task.auto_retries);
+                                }
                                 task.failed_at = Some(Instant::now());
                                 log.lock()
                                     .unwrap()
                                     .push(format!("失败：{}（{}）", task.url, e));
                                 // 只在自动重试耗尽的最终失败才通知，中间重试失败不弹
                                 if auth.desktop_notify
-                                    && !will_auto_retry(task.auto_retries, auth.max_retries, auth.infinite_retry)
+                                    && !will_auto_retry(task.auto_retries, auth.max_retries, auth.infinite_retry, task.no_auto_retry)
                                 {
                                     let name = out_path
                                         .file_name()
@@ -1217,6 +1214,7 @@ impl TaskStore {
                 task.status = "排队".to_string();
                 task.error = String::new();
                 task.auto_retries = 0;
+                task.no_auto_retry = false;
                 task.failed_at = None;
                 task.paused = false;
                 task.cancelled = false;
@@ -1764,10 +1762,13 @@ mod tests {
     #[test]
     fn failure_notify_only_when_retries_exhausted() {
         // 中间自动重试失败不通知，最终失败才通知
-        assert!(will_auto_retry(0, 3, false));
-        assert!(will_auto_retry(2, 3, false));
-        assert!(!will_auto_retry(3, 3, false));
-        assert!(will_auto_retry(99, 3, true));
+        assert!(will_auto_retry(0, 3, false, false));
+        assert!(will_auto_retry(2, 3, false, false));
+        assert!(!will_auto_retry(3, 3, false, false));
+        assert!(will_auto_retry(99, 3, true, false));
+        // 1.0.13：鉴权终局失败零自动重试，无限重试也不例外
+        assert!(!will_auto_retry(0, 3, true, true));
+        assert!(!will_auto_retry(0, 3, false, true));
     }
 
     #[test]

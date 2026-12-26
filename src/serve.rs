@@ -5,7 +5,7 @@
 //!   只有 explicit=true（用户在扩展 popup / 页面按钮 / 右键菜单里明确点了下载）
 //!   才建任务开下（视频页面走 yt-dlp 解析，直链走 engine，.m3u8/.mpd 走 stream，
 //!   HF 链接走 HF 模式），存在 ~/Downloads。没有 explicit 的上报只是嗅探候选：
-//!   记进候选列表（GET /candidates，GUI 设置·浏览器扩展里可点下载），绝不自动建任务
+//!   记进候选列表（GET /candidates），绝不自动建任务；下载只认扩展 popup/页面按钮的明确点击
 //!   ——打开 YouTube 页面就自动下是 0.16.2 的 bug，0.16.3 起服务端也挡住。
 //!   同一个链接正在下就不重复建任务，直接返回已有的任务 id。
 //! - GET /tasks：任务列表（GUI 轮询这个接口，把嗅探任务显示出来）。

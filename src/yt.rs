@@ -73,6 +73,14 @@ fn ytdlp_bin() -> PathBuf {
     .clone()
 }
 
+/// yt-dlp 版本（设置页测试按钮 + 活动日志用）；找不到回说明。
+pub fn ytdlp_version() -> String {
+    match std::process::Command::new(ytdlp_bin()).arg("--version").output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => "未找到 yt-dlp".to_string(),
+    }
+}
+
 fn check_ytdlp() -> Result<()> {
     let out = std::process::Command::new(ytdlp_bin()).arg("--version").output();
     match out {
@@ -145,15 +153,14 @@ fn default_keyword_color() -> String {
 /// - strategy "auto"（默认）：先无 Cookie 直连，被拦截时依次试浏览器
 /// - strategy "browser"：只试指定浏览器，失败再回落到直连
 /// - strategy "none"：不用 Cookie
-/// - strategy "file"：用导出的 cookies.txt，失败再回落到直连
+/// （导出文件那档已否决并删除：用户不会去导出，只走浏览器直读；
+/// 老 settings.json 里的旧策略值加载时按 auto 处理。）
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_strategy")]
     pub strategy: String,
     #[serde(default = "default_browser")]
     pub browser: String,
-    #[serde(default)]
-    pub cookie_file: Option<String>,
     /// 打开 GUI 就自动启动嗅探服务
     #[serde(default)]
     pub serve_autostart: bool,
@@ -545,7 +552,7 @@ fn default_strategy() -> String {
 }
 
 fn default_browser() -> String {
-    "safari".to_string()
+    "edge".to_string()
 }
 
 fn default_threads() -> usize {
@@ -557,7 +564,6 @@ impl Default for AppSettings {
         Self {
             strategy: default_strategy(),
             browser: default_browser(),
-            cookie_file: None,
             serve_autostart: false,
             yt_page: false,
             out_dir: String::new(),
@@ -672,7 +678,7 @@ pub fn lock_test_home() -> std::sync::MutexGuard<'static, ()> {
     TEST_HOME_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 一次 yt-dlp 鉴权尝试：None = 不带 Cookie，Some = 用那个浏览器或 cookies.txt
+/// 一次 yt-dlp 鉴权尝试：None = 不带 Cookie，Some = 用那个浏览器的登录 Cookie
 pub type CookieAttempt = Option<CookieSpec>;
 
 pub fn settings_path() -> PathBuf {
@@ -758,34 +764,69 @@ pub fn save_settings(s: &AppSettings) {
     }
 }
 
-pub fn attempt_label(a: &CookieAttempt) -> String {
+pub fn attempt_label_pub(a: &CookieAttempt) -> String {
     match a {
         None => "无 Cookie 直连".to_string(),
         Some(CookieSpec::Browser(b)) => format!("浏览器 {}", b),
-        Some(CookieSpec::File(_)) => "cookies.txt".to_string(),
     }
 }
 
-/// 按策略生成按优先级排列的鉴权尝试列表（韬侠的顺序：Safari 最稳，放最前；
-/// 用户这台 Mac 上有 Edge/Chromium/Firefox，没有 Chrome——没有的浏览器那档会
-/// 被 yt-dlp 秒拒（找不到 Cookie 库），不花时间，直接进下一个）。
+/// 浏览器 Cookie 库/配置目录候选（macOS/Windows/Linux 都列，存在任一即算已装）。
+/// 1.0.12：auto 只试本机真装了的浏览器——旧版 7 个全试，没装的也逐个
+/// 报「找不到 Cookie 库」，加上任务自动重试整链重跑，看起来像无限循环。
+fn browser_profile_candidates(name: &str, home: &std::path::Path) -> Vec<PathBuf> {
+    let rels: &[&str] = match name {
+        "safari" => &["Library/Cookies", "Library/Containers/com.apple.Safari/Data/Library/Cookies"],
+        // Windows：home = C:\Users\<用户>，%LOCALAPPDATA% = home/AppData/Local、
+        // %APPDATA% = home/AppData/Roaming。Chromium 系 Cookie 库在
+        // User Data/Default/Network/Cookies（旧版 Default/Cookies），
+        // yt-dlp --cookies-from-browser 按浏览器名自己定位，这里只判已装。
+        "chrome" => &["Library/Application Support/Google/Chrome/Default/Network/Cookies", "Library/Application Support/Google/Chrome", "AppData/Local/Google/Chrome/User Data/Default/Network/Cookies", "AppData/Local/Google/Chrome/User Data/Default/Cookies", "AppData/Local/Google/Chrome/User Data", ".config/google-chrome/Default/Network/Cookies", ".config/google-chrome"],
+        "edge" => &["Library/Application Support/Microsoft Edge/Default/Network/Cookies", "Library/Application Support/Microsoft Edge/Default/Cookies", "Library/Application Support/Microsoft Edge", "AppData/Local/Microsoft/Edge/User Data/Default/Network/Cookies", "AppData/Local/Microsoft/Edge/User Data/Default/Cookies", "AppData/Local/Microsoft/Edge/User Data", ".config/microsoft-edge/Default/Network/Cookies", ".config/microsoft-edge/Default/Cookies", ".config/microsoft-edge"],
+        "firefox" => &["Library/Application Support/Firefox/Profiles", "AppData/Roaming/Mozilla/Firefox/Profiles", "AppData/Roaming/Mozilla/Firefox/profiles.ini", ".mozilla/firefox"],
+        "chromium" => &["Library/Application Support/Chromium/Default/Network/Cookies", "Library/Application Support/Chromium", "AppData/Local/Chromium/User Data/Default/Network/Cookies", "AppData/Local/Chromium/User Data/Default/Cookies", "AppData/Local/Chromium/User Data", ".config/chromium/Default/Network/Cookies", ".config/chromium"],
+        "brave" => &["Library/Application Support/BraveSoftware/Brave-Browser/Default/Network/Cookies", "Library/Application Support/BraveSoftware/Brave-Browser", "AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Network/Cookies", "AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Cookies", "AppData/Local/BraveSoftware/Brave-Browser/User Data", ".config/BraveSoftware/Brave-Browser/Default/Network/Cookies", ".config/BraveSoftware/Brave-Browser"],
+        "arc" => &["Library/Application Support/Arc"],
+        _ => &[],
+    };
+    rels.iter().map(|r| home.join(r)).collect()
+}
+
+pub fn browser_installed(name: &str, home: &std::path::Path) -> bool {
+    browser_profile_candidates(name, home).iter().any(|p| p.exists())
+}
+
+/// 按策略生成鉴权尝试列表。auto：直连 + 本机已装浏览器（Edge 在前），
+/// 每档只出现一次；browser 为用户显式指定，照单试再回落直连；
+/// 老设置的 strategy "file" 落进 auto（导出文件方向已删除）。
 pub fn cookie_attempts(s: &AppSettings) -> Vec<CookieAttempt> {
-    const BROWSERS: [&str; 7] = ["safari", "chrome", "edge", "firefox", "chromium", "brave", "arc"];
+    cookie_attempts_in(s, &home_dir())
+}
+
+pub fn cookie_attempts_in(s: &AppSettings, home: &std::path::Path) -> Vec<CookieAttempt> {
+    const BROWSERS: [&str; 7] = ["edge", "safari", "chrome", "firefox", "chromium", "brave", "arc"]; // 1.0.13 Edge 优先（用户 YouTube 登录在 Edge）
     match s.strategy.as_str() {
         "none" => vec![None],
         "browser" => vec![Some(CookieSpec::Browser(s.browser.clone())), None],
-        "file" => match &s.cookie_file {
-            Some(p) => vec![Some(CookieSpec::File(PathBuf::from(p))), None],
-            None => vec![None],
-        },
         _ => {
             let mut v = vec![None];
             for b in BROWSERS {
-                v.push(Some(CookieSpec::Browser(b.to_string())));
+                if browser_installed(b, home) {
+                    v.push(Some(CookieSpec::Browser(b.to_string())));
+                }
             }
             v
         }
     }
+}
+
+/// YouTube 鉴权拦截（要登录/机器人验证/PO Token）：整链试完仍失败时，
+/// GUI 自动重试只会把同一条链原样重跑（截图里的循环），必须停下等用户
+/// 处理（浏览器登录/换网络）后手动重试。
+pub fn yt_auth_blocked(text: &str) -> bool {
+    let low = text.to_lowercase();
+    ["sign in to confirm", "not a bot", "sign in to watch", "please sign in", "login required", "authentication required", "要求验证登录", "仍被站点拦截", "po token", "potoken"]
+        .iter().any(|h| low.contains(h))
 }
 
 /// 这个错误值不值得换个方式再试（韬侠的两组关键词）：
@@ -1050,19 +1091,16 @@ async fn merge_m3u8_audio(audio_url: &str, out_file: &std::path::Path, threads: 
     }
 }
 
-/// Cookie 的两种给法：浏览器名（--cookies-from-browser）或导出的 cookies.txt 文件（--cookies）。
-/// 文件那档最稳：从登录了 YouTube 的浏览器里用“Get cookies.txt LOCALLY”这类扩展导出，
-/// 不挑浏览器、不走钥匙串、不依赖浏览器有没有把 Cookie 存到磁盘上。
+/// Cookie 只走浏览器直读（--cookies-from-browser）：应用直接从已登录
+/// 浏览器读，用户无需导出任何文件（导出方向已否决删除）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum CookieSpec {
     Browser(String),
-    File(PathBuf),
 }
 
 fn cookie_args(spec: &Option<CookieSpec>) -> Vec<String> {
     match spec {
         Some(CookieSpec::Browser(b)) => vec!["--cookies-from-browser".to_string(), b.clone()],
-        Some(CookieSpec::File(p)) => vec!["--cookies".to_string(), p.to_string_lossy().to_string()],
         None => vec![],
     }
 }
@@ -1088,26 +1126,33 @@ async fn fetch_yt_json(
     page_url: &str,
     attempts: &[CookieAttempt],
 ) -> Result<(Vec<u8>, Option<&'static str>, CookieAttempt)> {
+    // 每档只试一次（去重），总尝试数有界，绝不循环
+    let mut uniq: Vec<CookieAttempt> = Vec::new();
+    for a in attempts { if !uniq.contains(a) { uniq.push(a.clone()); } }
+    let attempts = &uniq[..];
     let core: Vec<String> = vec!["-J".to_string(), "--no-playlist".to_string(), "--no-warnings".to_string()];
     let mut last_err = String::new();
     let mut last_retryable = false;
+    let mut decrypt_failure = String::new();
     for (i, attempt) in attempts.iter().enumerate() {
-        // cookies.txt 文件被删了就直接跳过这档，不用等 yt-dlp 报错
-        if let Some(CookieSpec::File(p)) = attempt {
-            if !p.is_file() {
-                println!("cookies.txt 不存在：{}，跳过这档…", p.display());
-                continue;
-            }
-        }
-        println!("解析尝试：{}…", attempt_label(attempt));
+        println!("解析尝试：{}…", attempt_label_pub(attempt));
         let mut args: Vec<String> = core.clone();
         args.extend(cookie_args(attempt));
         let args = ytdlp_page_args(args, page_url);
+        // 活动日志留确切参数（只有浏览器名，无 Cookie 值）
+        println!("yt-dlp 参数：{}", args.join(" "));
         let out = ytdlp_json(&args).await?;
         if out.status.success() {
             return Ok((out.stdout, None, attempt.clone()));
         }
         last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        // 1.0.13：钥匙串解密失败单独记（Edge/Chrome macOS 常见：浏览器没退、
+        // 钥匙串弹窗点了拒绝），最终错误里与站点拦截分开说明
+        let low_err = last_err.to_lowercase();
+        if low_err.contains("decrypt") || low_err.contains("keyring") || low_err.contains("safe storage") {
+            decrypt_failure = format!("{}：{}", attempt_label_pub(attempt), last_err.lines().last().unwrap_or(""));
+            println!("⚠️ Cookie 解密失败（{}）：完全退出该浏览器后重试，macOS 钥匙串弹窗点「允许」；或换指定浏览器。", attempt_label_pub(attempt));
+        }
         last_retryable = error_needs_retry(&last_err);
         if last_retryable && i + 1 < attempts.len() {
             continue;
@@ -1118,19 +1163,21 @@ async fn fetch_yt_json(
         return Err(anyhow!("yt-dlp 解析失败：{}", last_err.trim()));
     }
     // 链条走完还被拦：换安卓客户端（不带 Cookie）最后试一次
-    println!("YouTube 要求验证登录，换安卓客户端再试（清晰度可能低一些）…");
-    let mut retry: Vec<String> = vec!["--extractor-args".to_string(), "youtube:player_client=android".to_string()];
+    println!("YouTube 要求验证登录，换 ios/android_vr 客户端最后试一次（清晰度可能低一些）…");
+    let mut retry: Vec<String> = vec!["--extractor-args".to_string(), "youtube:player_client=ios,android_vr".to_string()];
     retry.extend(core.iter().cloned());
     let retry = ytdlp_page_args(retry, page_url);
     let out2 = ytdlp_json(&retry).await?;
     if out2.status.success() {
-        return Ok((out2.stdout, Some("android"), None));
+        return Ok((out2.stdout, Some("ios,android_vr"), None));
     }
     let err2 = String::from_utf8_lossy(&out2.stderr).trim().to_string();
-    let tried: Vec<String> = attempts.iter().map(attempt_label).collect();
+    let tried: Vec<String> = attempts.iter().map(attempt_label_pub).collect();
+    let decrypt_note = if decrypt_failure.is_empty() { String::new() } else { format!("\n🔑 Cookie 解密失败（与站点拦截是两回事）：{decrypt_failure}。处理：完全退出 Edge/Chrome 后重试，macOS 钥匙串弹窗（Microsoft Edge Safe Storage）点「允许」；仍不行就在设置·下载换一个指定浏览器再试。") };
     Err(anyhow!(
-        "yt-dlp 解析失败：{}\n\n已尝试：{}\n💡 提示：仍被站点拦截。请确认浏览器已登录 YouTube（设置里可换解锁方式），且 Chrome/Edge 读取 Cookie 前需先完全退出；也可以从登录了 YouTube 的浏览器导出 cookies.txt 再试，或换个网络再试。",
+        "yt-dlp 解析失败：{}{}\n\n已尝试：{}\n💡 提示：仍被站点拦截（YouTube 要求验证登录/PO Token），已停止自动重试，不会循环。处理办法：①在已装浏览器里登录 YouTube 后，在设置·下载把解锁方式选为该浏览器（Chrome/Edge 读 Cookie 前需完全退出浏览器）；②或在设置·下载把解锁方式切到指定浏览器选 Edge（读前完全退出 Edge，钥匙串弹窗点允许）；③更新 yt-dlp 到最新版；④换个网络/IP 再手动重试。",
         err2,
+        decrypt_note,
         tried.join(" -> ")
     ))
 }
@@ -1208,6 +1255,7 @@ pub async fn download_yt(
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<PathBuf> {
     check_ytdlp()?;
+    println!("yt-dlp 版本：{}（{}）", ytdlp_version(), ytdlp_bin().display());
     println!("解析：{}", page_url);
     if quality == 0 {
         println!("清晰度：不设限（拿最高）");
@@ -1412,7 +1460,7 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::{cookie_attempts, error_needs_retry, parse_ytdlp_progress, YtProgressAgg, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, KeywordRule, YtFormat};
+    use super::{browser_profile_candidates, cookie_attempts, cookie_attempts_in, yt_auth_blocked, error_needs_retry, parse_ytdlp_progress, YtProgressAgg, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, KeywordRule, YtFormat};
 
     #[test]
     fn old_settings_json_without_0100_fields_still_loads() {
@@ -1570,16 +1618,18 @@ mod tests {
     }
 
     #[test]
-    fn auto_attempts_start_with_no_cookies_then_browsers() {
+    fn auto_attempts_only_installed_browsers_once() {
+        // 1.0.12：auto 只试已装浏览器（假 HOME 里只造 safari+firefox 配置目录）
         let s = AppSettings::default();
         assert_eq!(s.strategy, "auto");
-        let a = cookie_attempts(&s);
-        assert_eq!(a[0], None);
-        assert_eq!(a[1], Some(CookieSpec::Browser("safari".to_string())));
-        assert_eq!(a[2], Some(CookieSpec::Browser("chrome".to_string())));
-        assert!(a.iter().any(|x| x == &Some(CookieSpec::Browser("firefox".to_string()))));
-        assert!(a.iter().any(|x| x == &Some(CookieSpec::Browser("edge".to_string()))));
-        assert!(a.iter().any(|x| x == &Some(CookieSpec::Browser("chromium".to_string()))));
+        let home = std::env::temp_dir().join(format!("hapcd-yt-home-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(home.join("Library/Cookies")).unwrap();
+        std::fs::create_dir_all(home.join("Library/Application Support/Firefox/Profiles")).unwrap();
+        let a = cookie_attempts_in(&s, &home);
+        assert_eq!(a, vec![None, Some(CookieSpec::Browser("safari".into())), Some(CookieSpec::Browser("firefox".into()))]);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(yt_auth_blocked("Sign in to confirm you're not a bot"));
+        assert!(!yt_auth_blocked("This video is unavailable"));
     }
 
     #[test]
@@ -1664,16 +1714,45 @@ mod tests {
     }
 
     #[test]
-    fn file_attempts_fall_back_to_no_cookies() {
+    fn legacy_file_strategy_falls_back_to_auto() {
+        // 导出文件方向已删除：老 settings 的 strategy "file" 按 auto 处理，
+        // 只试已装浏览器，绝不读任何导出文件。
         let s = AppSettings {
             strategy: "file".to_string(),
-            cookie_file: Some("/tmp/cookies.txt".to_string()),
             ..Default::default()
         };
-        let a = cookie_attempts(&s);
-        assert_eq!(a.len(), 2);
-        assert!(matches!(a[0], Some(CookieSpec::File(_))));
-        assert_eq!(a[1], None);
+        let home = std::env::temp_dir().join(format!("hapcd-yt-legacy-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(home.join("AppData/Local/Microsoft/Edge/User Data/Default/Network")).unwrap();
+        std::fs::write(home.join("AppData/Local/Microsoft/Edge/User Data/Default/Network/Cookies"), b"x").unwrap();
+        let a = cookie_attempts_in(&s, &home);
+        assert_eq!(a, vec![None, Some(CookieSpec::Browser("edge".into()))]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn windows_browser_cookie_paths_constructed() {
+        // Windows 路径构造：home=C:\Users\u 时各浏览器候选必须含
+        // %LOCALAPPDATA%/%APPDATA% 下的真实 Cookie 库位置。
+        let home = std::path::Path::new("C:/Users/u");
+        let has = |name: &str, suffix: &str| browser_profile_candidates(name, home).iter()
+            .any(|p| p.to_string_lossy().replace('\\', "/").ends_with(suffix));
+        assert!(has("edge", "AppData/Local/Microsoft/Edge/User Data/Default/Network/Cookies"));
+        assert!(has("chrome", "AppData/Local/Google/Chrome/User Data/Default/Network/Cookies"));
+        assert!(has("chromium", "AppData/Local/Chromium/User Data/Default/Network/Cookies"));
+        assert!(has("brave", "AppData/Local/BraveSoftware/Brave-Browser/User Data/Default/Network/Cookies"));
+        assert!(has("firefox", "AppData/Roaming/Mozilla/Firefox/Profiles"));
+        let dir = std::env::temp_dir().join(format!("hapcd-yt-win-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        for rel in [
+            "AppData/Local/Microsoft/Edge/User Data/Default/Network",
+            "AppData/Local/Google/Chrome/User Data/Default/Network",
+            "AppData/Roaming/Mozilla/Firefox/Profiles/abc.default",
+        ] { std::fs::create_dir_all(dir.join(rel)).unwrap(); }
+        let a = cookie_attempts_in(&AppSettings::default(), &dir);
+        assert_eq!(a, vec![None,
+            Some(CookieSpec::Browser("edge".into())),
+            Some(CookieSpec::Browser("chrome".into())),
+            Some(CookieSpec::Browser("firefox".into()))]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
