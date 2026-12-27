@@ -252,10 +252,13 @@ pub struct AppSettings {
     /// 旧版界面语言选择（1.0.0 起设置入口已去除，仅保留字段兼容旧 settings.json）。
     #[serde(default = "default_language")]
     pub language: String,
-    /// 界面字号 px（默认 14）。目前只缩放设置页自身的文字，
-    /// 设置页字号（只缩放设置页，不影响主界面与终端）。
+    /// 设置页字号 px（默认 15，只缩放设置页，不影响主界面与终端）。
     #[serde(default = "default_ui_font_size")]
     pub ui_font_size: f32,
+    /// 1.0.29 默认字号迁移标记：老默认 14 视为没改过、迁到 15 一次；
+    /// 标记置位后用户再选 14 原样保留。
+    #[serde(default)]
+    pub ui_font_size_default_15_migrated: bool,
     /// 浅色外观时终端用的主题 id（见 term::theme::TERM_THEMES）。
     #[serde(default = "default_term_theme_light")]
     pub term_theme_light: String,
@@ -452,7 +455,19 @@ fn default_language() -> String {
 }
 
 fn default_ui_font_size() -> f32 {
-    14.0
+    15.0
+}
+
+/// 1.0.29：设置页字号默认 14→15。存量恰为旧默认 14 的视为没改过，
+/// 迁到 15 一次（用户已选 15 或其它字号原样保留）；标记置位后
+/// 用户再选 14 不再迁移。
+pub fn migrate_ui_font_size_default(s: &mut AppSettings) {
+    if !s.ui_font_size_default_15_migrated {
+        if (s.ui_font_size - 14.0).abs() < 0.01 {
+            s.ui_font_size = 15.0;
+        }
+        s.ui_font_size_default_15_migrated = true;
+    }
 }
 
 fn default_term_theme_light() -> String {
@@ -593,6 +608,7 @@ impl Default for AppSettings {
             sidebar_width: default_sidebar_width(),
             language: default_language(),
             ui_font_size: default_ui_font_size(),
+            ui_font_size_default_15_migrated: true,
             term_theme_light: default_term_theme_light(),
             term_theme_dark: default_term_theme_dark(),
             term_font_family: String::new(),
@@ -741,6 +757,7 @@ pub fn load_settings() -> AppSettings {
         s.threads = 16;
     }
     seed_keyword_rules(&mut s);
+    migrate_ui_font_size_default(&mut s);
     s
 }
 
@@ -1485,7 +1502,7 @@ mod tests {
         assert_eq!(s.density, "compact");
         assert!(!s.desktop_notify);
         assert_eq!(s.language, "system");
-        assert_eq!(s.ui_font_size, 14.0);
+        assert_eq!(s.ui_font_size, 15.0); // 1.0.29 默认 15
         assert_eq!(s.term_theme_light, "hapcd-light");
         assert_eq!(s.term_theme_dark, "hapcd-dark");
         assert_eq!(s.term_font_family, "");
@@ -1938,5 +1955,25 @@ mod tests {
     #[test]
     fn empty_candidates_is_none() {
         assert_eq!(pick_under_cap(&[], 1080), None);
+    }
+    #[test]
+    fn ui_font_size_default_15_migration() {
+        // 存量旧默认 14 → 迁到 15 一次。
+        let mut old: AppSettings = serde_json::from_str(r#"{"ui_font_size":14.0}"#).unwrap();
+        super::migrate_ui_font_size_default(&mut old);
+        assert_eq!(old.ui_font_size, 15.0);
+        assert!(old.ui_font_size_default_15_migrated);
+        // 迁移后用户再选 14：原样保留，不再迁。
+        old.ui_font_size = 14.0;
+        super::migrate_ui_font_size_default(&mut old);
+        assert_eq!(old.ui_font_size, 14.0);
+        // 已选 15 / 其它字号：原样保留。
+        let mut chosen: AppSettings = serde_json::from_str(r#"{"ui_font_size":16.0}"#).unwrap();
+        super::migrate_ui_font_size_default(&mut chosen);
+        assert_eq!(chosen.ui_font_size, 16.0);
+        // 新设置默认 15 且标记已置位。
+        let fresh = AppSettings::default();
+        assert_eq!(fresh.ui_font_size, 15.0);
+        assert!(fresh.ui_font_size_default_15_migrated);
     }
 }

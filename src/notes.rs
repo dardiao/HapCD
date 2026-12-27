@@ -1,6 +1,6 @@
 //! 笔记（0.11.0）：本地 Markdown 笔记的存储与解析。
 //!
-//! 设计参考云文档（左列表 + 合并即时编辑 + 自动保存 +
+//! 设计参考 WPS 云文档（左列表 + 全文编辑器 + 自动保存 +
 //! 右侧大纲），代码全新自写。笔记就是 `~/.hapcd/notes/` 下的
 //! `.md` 文件，一篇一个文件，标题取首个 `#` 一级标题、没有就取
 //! 文件名（去扩展名）。用户可以直接拿别的编辑器改这些文件，
@@ -60,7 +60,7 @@ pub fn ensure_seed(dir: &Path) -> std::io::Result<bool> {
 
 ## 怎么用
 
-- 左边列表选笔记，正文即时渲染，点任意一块就在原地改它的 Markdown，点别处或按完成即重新渲染
+- 左边列表选笔记，右边是整篇编辑器：左键拖选可跨段选字，⌘A 全选，任意位置直接打字，Markdown 语法会高亮
 - 停笔约一秒**自动保存**，页脚会显示保存状态
 - 右上角按钮打开**大纲**，点标题跳到对应位置
 
@@ -269,74 +269,6 @@ pub enum Span {
     Link { text: String, url: String },
 }
 
-/// 一块渲染单元。`line` 是源码行号（0 起），大纲点击定位用。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Block {
-    Heading {
-        level: u8,
-        spans: Vec<Span>,
-        line: usize,
-    },
-    Paragraph {
-        spans: Vec<Span>,
-        line: usize,
-    },
-    Code {
-        text: String,
-        line: usize,
-    },
-    ListItem {
-        ordered: bool,
-        /// 有序列表的序号（无序为 0）。
-        index: u32,
-        /// 缩进层级（每 2 空格一级，上限 4）。
-        depth: u8,
-        spans: Vec<Span>,
-        line: usize,
-    },
-    Quote {
-        spans: Vec<Span>,
-        line: usize,
-    },
-    Task {
-        checked: bool,
-        depth: u8,
-        spans: Vec<Span>,
-        line: usize,
-    },
-    Table {
-        header: Vec<Vec<Span>>,
-        aligns: Vec<u8>, // 0 左 1 中 2 右
-        rows: Vec<Vec<Vec<Span>>>,
-        line: usize,
-    },
-    Rule {
-        line: usize,
-    },
-    /// 1.0.23 独占一行的图片 ![alt](path)，预览真渲染。
-    Image {
-        alt: String,
-        path: String,
-        line: usize,
-    },
-}
-
-impl Block {
-    pub fn line(&self) -> usize {
-        match self {
-            Block::Heading { line, .. }
-            | Block::Paragraph { line, .. }
-            | Block::Code { line, .. }
-            | Block::ListItem { line, .. }
-            | Block::Quote { line, .. }
-            | Block::Task { line, .. }
-            | Block::Table { line, .. }
-            | Block::Image { line, .. }
-            | Block::Rule { line } => *line,
-        }
-    }
-}
-
 /// 大纲一条：标题级别、纯文本、源码行号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineItem {
@@ -529,159 +461,6 @@ fn list_item(raw: &str) -> Option<(bool, u32, u8, &str)> {
     None
 }
 
-/// 全文块解析：标题/段落/代码围栏/列表/引用/分隔线。
-/// 连续普通行并成一段（行间空格连接）；空行分段。
-pub fn parse_markdown(src: &str) -> Vec<Block> {
-    let mut blocks = Vec::new();
-    let lines: Vec<&str> = src.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let raw = lines[i];
-        let t = raw.trim_start();
-        // 代码围栏
-        if t.starts_with("```") || t.starts_with("~~~") {
-            let fence = &t[..3];
-            let start = i;
-            let mut body: Vec<&str> = Vec::new();
-            i += 1;
-            while i < lines.len() && !lines[i].trim_start().starts_with(fence) {
-                body.push(lines[i]);
-                i += 1;
-            }
-            i += 1; // 跳过闭合围栏（没闭合则越过文末，无害）
-            blocks.push(Block::Code {
-                text: body.join("\n"),
-                line: start,
-            });
-            continue;
-        }
-        if t.trim().is_empty() {
-            i += 1;
-            continue;
-        }
-        // 图片独占一行 ![alt](path)（1.0.23）
-        if let Some((alt, path)) = parse_image_line(t.trim()) {
-            blocks.push(Block::Image { alt, path, line: i });
-            i += 1;
-            continue;
-        }
-        // 图片独占一行 ![alt](path)（1.0.23）
-        if let Some((alt, path)) = parse_image_line(t.trim()) {
-            blocks.push(Block::Image { alt, path, line: i });
-            i += 1;
-            continue;
-        }
-        if let Some((level, text)) = atx_heading(t) {
-            blocks.push(Block::Heading {
-                level,
-                spans: parse_inline(text),
-                line: i,
-            });
-            i += 1;
-            continue;
-        }
-        // 分隔线 --- / *** / ___
-        let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.len() >= 3
-            && (compact.chars().all(|c| c == '-')
-                || compact.chars().all(|c| c == '*')
-                || compact.chars().all(|c| c == '_'))
-        {
-            blocks.push(Block::Rule { line: i });
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix('>') {
-            blocks.push(Block::Quote {
-                spans: parse_inline(rest.trim_start()),
-                line: i,
-            });
-            i += 1;
-            continue;
-        }
-        // 表格：| a | b | 下一行 |---|---| 
-        if t.starts_with('|') && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
-            let header = split_row(t).iter().map(|c| parse_inline(c)).collect();
-            let aligns = split_row(lines[i + 1].trim())
-                .iter()
-                .map(|c| {
-                    let c = c.trim();
-                    if c.starts_with(':') && c.ends_with(':') { 1 } else if c.ends_with(':') { 2 } else { 0 }
-                })
-                .collect();
-            let start = i;
-            i += 2;
-            let mut rows = Vec::new();
-            while i < lines.len() && lines[i].trim_start().starts_with('|') {
-                rows.push(split_row(lines[i].trim()).iter().map(|c| parse_inline(c)).collect());
-                i += 1;
-            }
-            blocks.push(Block::Table { header, aligns, rows, line: start });
-            continue;
-        }
-        if let Some((ordered, index, depth, content)) = list_item(raw) {
-            if !ordered {
-                if let Some(rest) = content.strip_prefix("[ ] ").or_else(|| content.strip_prefix("[x] ")).or_else(|| content.strip_prefix("[X] ")) {
-                    blocks.push(Block::Task {
-                        checked: !content.starts_with("[ ]"),
-                        depth,
-                        spans: parse_inline(rest),
-                        line: i,
-                    });
-                    i += 1;
-                    continue;
-                }
-            }
-            blocks.push(Block::ListItem {
-                ordered,
-                index,
-                depth,
-                spans: parse_inline(content),
-                line: i,
-            });
-            i += 1;
-            continue;
-        }
-        // 段落：并到空行或其它块起始为止。
-        let start = i;
-        let mut parts: Vec<&str> = vec![t.trim_end()];
-        i += 1;
-        while i < lines.len() {
-            let next = lines[i];
-            let nt = next.trim_start();
-            if nt.trim().is_empty()
-                || nt.starts_with("```")
-                || nt.starts_with("~~~")
-                || nt.starts_with('>')
-                || atx_heading(nt).is_some()
-                || list_item(next).is_some()
-                || nt.starts_with('|')
-            {
-                break;
-            }
-            parts.push(nt.trim_end());
-            i += 1;
-        }
-        blocks.push(Block::Paragraph {
-            spans: parse_inline(&parts.join(" ")),
-            line: start,
-        });
-    }
-    blocks
-}
-
-
-/// 图片行判定：整行就是 ![alt](path)。
-pub fn parse_image_line(t: &str) -> Option<(String, String)> {
-    let rest = t.strip_prefix("![")?;
-    let close = rest.find("](")?;
-    let alt = &rest[..close];
-    let tail = &rest[close + 2..];
-    let path = tail.strip_suffix(')')?;
-    if path.is_empty() || path.contains(char::is_whitespace) { return None; }
-    Some((alt.to_string(), path.to_string()))
-}
-
 /// 1.0.23 插入图片：复制到笔记目录 assets/（重名加序号），
 /// 返回要插入的 Markdown（相对路径，笔记目录可整体搬走）。
 pub fn import_image_asset(notes_dir: &Path, src: &Path) -> std::io::Result<String> {
@@ -701,27 +480,6 @@ pub fn import_image_asset(notes_dir: &Path, src: &Path) -> std::io::Result<Strin
     Ok(format!("\n![{clean}](assets/{name})\n"))
 }
 
-fn split_row(line: &str) -> Vec<String> {
-    let t = line.trim().trim_matches('|');
-    t.split('|').map(|c| c.trim().to_string()).collect()
-}
-fn is_table_sep(line: &str) -> bool {
-    let t = line.trim();
-    t.starts_with('|') && t.contains('-') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
-}
-
-/// 1.0.21 编辑变换（纯函数，工具栏/勾选/表格共用）。
-pub fn toggle_task(src: &str, line: usize) -> String {
-    let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
-    if let Some(l) = lines.get_mut(line) {
-        if l.contains("- [ ] ") { *l = l.replacen("- [ ] ", "- [x] ", 1); }
-        else if l.contains("- [x] ") { *l = l.replacen("- [x] ", "- [ ] ", 1); }
-        else if l.contains("- [X] ") { *l = l.replacen("- [X] ", "- [ ] ", 1); }
-    }
-    let mut out = lines.join("\n");
-    if src.ends_with('\n') { out.push('\n'); }
-    out
-}
 pub fn word_count(src: &str) -> (usize, usize) {
     let chars = src.chars().filter(|c| !c.is_whitespace()).count();
     let words = src.split_whitespace().count();
@@ -740,96 +498,76 @@ pub fn find_replace_all(src: &str, find: &str, repl: &str) -> (String, usize) {
     let n = src.matches(find).count();
     (src.replace(find, repl), n)
 }
-fn table_lines(src: &str, start: usize) -> Vec<String> {
-    src.lines().skip(start).take_while(|l| l.trim_start().starts_with('|')).map(|l| l.to_string()).collect()
-}
-fn rebuild_table(src: &str, start: usize, rows: Vec<Vec<String>>, aligns: &[u8]) -> String {
-    let old = table_lines(src, start).len();
-    let mut out: Vec<String> = src.lines().take(start).map(|l| l.to_string()).collect();
-    for (ri, row) in rows.iter().enumerate() {
-        out.push(format!("| {} |", row.join(" | ")));
-        if ri == 0 {
-            let sep: Vec<String> = (0..row.len()).map(|c| match aligns.get(c) { Some(1) => ":---:".into(), Some(2) => "---:".into(), _ => "---".into() }).collect();
-            out.push(format!("| {} |", sep.join(" | ")));
+/// 1.0.28 全文编辑器 Markdown 高亮区间（单行、无状态）：
+/// 返回 (字节区间, 类别)。类别：1 标题 2 粗体 3 斜体
+/// 4 代码 5 链接 6 标记（弱色）。区间不重叠、按序。
+pub fn md_highlight_ranges(line: &str) -> Vec<(std::ops::Range<usize>, u8)> {
+    let mut out: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+    let t = line.trim_start();
+    let indent = line.len() - t.len();
+    if t.starts_with("```") || t.starts_with("~~~") {
+        return vec![(0..line.len(), 4)];
+    }
+    if let Some((level, _)) = atx_heading(t) {
+        let _ = level;
+        return vec![(0..line.len(), 1)];
+    }
+    // 行首标记：引用 / 列表 / 任务 / 分隔线
+    if t.starts_with('>') {
+        out.push((indent..indent + 1, 6));
+    } else if let Some((_, _, _, content)) = list_item(line) {
+        let mark_len = line.len() - content.len();
+        out.push((0..mark_len, 6));
+    } else {
+        let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.len() >= 3 && (compact.chars().all(|c| c == '-')
+            || compact.chars().all(|c| c == '*') || compact.chars().all(|c| c == '_')) {
+            return vec![(0..line.len(), 6)];
         }
     }
-    out.extend(src.lines().skip(start + old).map(|l| l.to_string()));
-    out.join("\n")
-}
-fn parse_table_raw(src: &str, start: usize) -> (Vec<Vec<String>>, Vec<u8>) {
-    let ls = table_lines(src, start);
-    if ls.len() < 2 { return (vec![], vec![]); }
-    let aligns = split_row(&ls[1]).iter().map(|c| { let c=c.trim(); if c.starts_with(':')&&c.ends_with(':'){1}else if c.ends_with(':'){2}else{0} }).collect();
-    let mut rows = vec![split_row(&ls[0])];
-    rows.extend(ls[2..].iter().map(|l| split_row(l)));
-    (rows, aligns)
-}
-/// row 0=表头，1..=数据行。
-pub fn table_set_cell(src: &str, start: usize, row: usize, col: usize, val: &str) -> String {
-    let (mut rows, aligns) = parse_table_raw(src, start);
-    if let Some(r) = rows.get_mut(row) {
-        if col < r.len() { r[col] = val.replace('|', "\\|"); }
-    }
-    rebuild_table(src, start, rows, &aligns)
-}
-pub fn table_add_col(src: &str, start: usize) -> String {
-    let (mut rows, mut aligns) = parse_table_raw(src, start);
-    for (i, r) in rows.iter_mut().enumerate() { r.push(if i == 0 { "新列".into() } else { String::new() }); }
-    aligns.push(0);
-    rebuild_table(src, start, rows, &aligns)
-}
-pub fn table_del_col(src: &str, start: usize, col: usize) -> String {
-    let (mut rows, mut aligns) = parse_table_raw(src, start);
-    if rows.first().map(|r| r.len()).unwrap_or(0) <= 1 { return src.to_string(); }
-    for r in rows.iter_mut() { if col < r.len() { r.remove(col); } }
-    if col < aligns.len() { aligns.remove(col); }
-    rebuild_table(src, start, rows, &aligns)
-}
-pub fn table_cycle_align(src: &str, start: usize, col: usize) -> String {
-    let (rows, mut aligns) = parse_table_raw(src, start);
-    if col < aligns.len() { aligns[col] = (aligns[col] + 1) % 3; }
-    rebuild_table(src, start, rows, &aligns)
-}
-pub fn table_add_row(src: &str, start: usize) -> String {
-    let (mut rows, aligns) = parse_table_raw(src, start);
-    let n = rows.first().map(|r| r.len()).unwrap_or(0);
-    rows.push(vec![String::new(); n]);
-    rebuild_table(src, start, rows, &aligns)
-}
-
-
-/// 1.0.24 合并即时编辑：每块的源码行范围 (start, end)（end 不含，
-/// 已去掉块间空行），与 parse_markdown 的块一一对应。点块编辑时
-/// 取这段原文，提交时整段替换，块外内容原样保留。
-pub fn block_ranges(src: &str) -> Vec<(usize, usize)> {
-    let blocks = parse_markdown(src);
-    let lines: Vec<&str> = src.lines().collect();
-    let mut out = Vec::with_capacity(blocks.len());
-    for (i, b) in blocks.iter().enumerate() {
-        let start = b.line();
-        let mut end = blocks.get(i + 1).map(|n| n.line()).unwrap_or(lines.len());
-        while end > start + 1 && lines.get(end - 1).map(|l| l.trim().is_empty()).unwrap_or(false) {
-            end -= 1;
+    // 表格行：| 弱色
+    if t.starts_with('|') {
+        for (i, c) in line.char_indices() {
+            if c == '|' { out.push((i..i + 1, 6)); }
         }
-        out.push((start, end.max(start + 1)));
     }
-    out
-}
-
-/// 把 [start,end) 行替换成 new_text（可多行；空 = 删掉该块）。
-pub fn replace_block(src: &str, start: usize, end: usize, new_text: &str) -> String {
-    let lines: Vec<&str> = src.lines().collect();
-    let start = start.min(lines.len());
-    let end = end.clamp(start, lines.len());
-    let mut out: Vec<String> = lines[..start].iter().map(|l| l.to_string()).collect();
-    let trimmed = new_text.trim_end_matches('\n');
-    if !trimmed.is_empty() {
-        out.extend(trimmed.lines().map(|l| l.to_string()));
+    // 行内：**粗** *斜* `码` ~~删~~ ==高亮== [文](url)
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < line.len() {
+        let rest = &line[i..];
+        let pair = |mark: &str| -> Option<usize> {
+            if rest.starts_with(mark) {
+                rest[mark.len()..].find(mark).map(|e| i + mark.len() + e + mark.len())
+            } else { None }
+        };
+        if let Some(end) = pair("**") { out.push((i..end, 2)); i = end; continue; }
+        if let Some(end) = pair("`") { out.push((i..end, 4)); i = end; continue; }
+        if let Some(end) = pair("~~") { out.push((i..end, 6)); i = end; continue; }
+        if let Some(end) = pair("==") { out.push((i..end, 2)); i = end; continue; }
+        if rest.starts_with('[') {
+            if let Some(close) = rest.find("](") {
+                if let Some(paren) = rest[close + 2..].find(')') {
+                    let end = i + close + 2 + paren + 1;
+                    out.push((i..end, 5)); i = end; continue;
+                }
+            }
+        }
+        if bytes[i] == b'*' {
+            if let Some(e) = rest[1..].find('*') {
+                if e > 0 { let end = i + 1 + e + 1; out.push((i..end, 3)); i = end; continue; }
+            }
+        }
+        i += line[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
-    out.extend(lines[end..].iter().map(|l| l.to_string()));
-    let mut text = out.join("\n");
-    if src.ends_with('\n') && !text.is_empty() { text.push('\n'); }
-    text
+    out.sort_by_key(|(r, _)| r.start);
+    // 去重叠（保留先出现的大区间）
+    let mut clean: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+    for item in out {
+        if clean.last().map(|(r, _)| item.0.start < r.end).unwrap_or(false) { continue; }
+        clean.push(item);
+    }
+    clean
 }
 
 #[cfg(test)]
@@ -926,19 +664,6 @@ mod tests {
 
 
     #[test]
-    fn block_ranges_and_replace_for_merged_edit() {
-        let src = "# 标题\n\n第一段\n第二行\n\n- [ ] 任务\n\n```\ncode\n\nmore\n```\n\n| a |\n| --- |\n| 1 |\n";
-        let ranges = block_ranges(src);
-        assert_eq!(ranges, vec![(0,1),(2,4),(5,6),(7,12),(13,16)]);
-        let out = replace_block(src, 2, 4, "改过的段落");
-        assert!(out.contains("# 标题\n\n改过的段落\n\n- [ ] 任务"));
-        assert!(out.ends_with("| 1 |\n"));
-        let out = replace_block(src, 0, 1, "");
-        assert!(out.starts_with("\n第一段"));
-        assert_eq!(block_ranges(""), Vec::<(usize,usize)>::new());
-    }
-
-    #[test]
     fn outline_skips_fences_and_strips_markup() {
         let src = "# 一级 **粗**\n\n```\n# 不是标题\n```\n\n## 二级\n### 三级 ###\n#没有空格不是标题\n####### 七个井号不是\n";
         let items = outline(src);
@@ -947,21 +672,6 @@ mod tests {
         assert_eq!(items[1].level, 2);
         assert_eq!(items[2], OutlineItem { level: 3, text: "三级".into(), line: 7 });
         assert!(outline("没有标题\n\n正文").is_empty());
-    }
-
-    #[test]
-    fn parse_blocks_kinds() {
-        let src = "# 标题\n\n第一段\n第二行\n\n- 甲\n  - 乙\n1. 一\n2. 二\n\n> 引用\n\n---\n\n```rust\nlet x = 1;\n```\n";
-        let blocks = parse_markdown(src);
-        assert!(matches!(blocks[0], Block::Heading { level: 1, line: 0, .. }));
-        assert!(matches!(&blocks[1], Block::Paragraph { line: 2, spans } if plain_inline("第一段 第二行") == spans.iter().map(|s| match s { Span::Text(t) => t.clone(), _ => String::new() }).collect::<String>()));
-        assert!(matches!(blocks[2], Block::ListItem { ordered: false, depth: 0, .. }));
-        assert!(matches!(blocks[3], Block::ListItem { ordered: false, depth: 1, .. }));
-        assert!(matches!(blocks[4], Block::ListItem { ordered: true, index: 1, .. }));
-        assert!(matches!(blocks[5], Block::ListItem { ordered: true, index: 2, .. }));
-        assert!(matches!(blocks[6], Block::Quote { .. }));
-        assert!(matches!(blocks[7], Block::Rule { .. }));
-        assert!(matches!(&blocks[8], Block::Code { text, .. } if text == "let x = 1;"));
     }
 
     #[test]
@@ -983,29 +693,32 @@ mod tests {
     }
 
     #[test]
-    fn task_table_and_edit_helpers() {
-        let src = "- [ ] 甲\n- [x] 乙\n\n| 名 | 值 |\n| :--- | ---: |\n| a | 1 |\n";
-        let blocks = parse_markdown(src);
-        assert!(matches!(blocks[0], Block::Task { checked: false, .. }));
-        assert!(matches!(blocks[1], Block::Task { checked: true, .. }));
-        assert!(matches!(&blocks[2], Block::Table { aligns, rows, .. } if aligns == &vec![0,2] && rows.len()==1));
-        assert!(toggle_task(src, 0).starts_with("- [x] 甲"));
-        assert!(toggle_task(src, 1).contains("- [ ] 乙"));
-        assert_eq!(set_heading_line("标题\n正文", 0, 2), "## 标题\n正文");
+    fn edit_helpers() {
+        assert_eq!(set_heading_line("标题
+正文", 0, 2), "## 标题
+正文");
         assert_eq!(set_heading_line("## 标题", 0, 0), "标题");
         assert_eq!(find_replace_all("a a b", "a", "x"), ("x x b".into(), 2));
-        assert!(table_set_cell(src, 3, 1, 1, "2").contains("| a | 2 |"));
-        assert!(table_add_col(src, 3).contains("新列"));
-        assert!(!table_del_col(src, 3, 0).contains("| 名"));
-        assert!(table_cycle_align(src, 3, 0).contains(":---:"));
         assert_eq!(word_count("你好 world"), (7, 2));
     }
     #[test]
-    fn image_line_highlight_and_asset_import() {
-        let blocks = parse_markdown("![图](assets/a.png)\n\n==重点== 和正文");
-        assert!(matches!(&blocks[0], Block::Image { alt, path, .. } if alt == "图" && path == "assets/a.png"));
-        assert!(matches!(&blocks[1], Block::Paragraph { spans, .. } if spans.iter().any(|x| matches!(x, Span::Highlight(t) if t == "重点"))));
-        assert_eq!(parse_image_line("x ![a](b.png)"), None);
+    fn md_highlight_ranges_kinds() {
+        assert_eq!(md_highlight_ranges("# 标题"), vec![(0..8, 1)]);
+        assert_eq!(md_highlight_ranges("```rust"), vec![(0..7, 4)]);
+        let r = md_highlight_ranges("a **粗** `码` [文](https://x) *斜*");
+        assert!(r.iter().any(|(_, k)| *k == 2));
+        assert!(r.iter().any(|(_, k)| *k == 4));
+        assert!(r.iter().any(|(_, k)| *k == 5));
+        assert!(r.iter().any(|(_, k)| *k == 3));
+        // 区间不重叠且在行内
+        for w in r.windows(2) { assert!(w[0].0.end <= w[1].0.start); }
+        assert!(md_highlight_ranges("- [ ] 任务")[0].1 == 6);
+        assert!(md_highlight_ranges("| a | b |").iter().all(|(_, k)| *k == 6));
+        assert!(md_highlight_ranges("普通正文").is_empty());
+    }
+
+    #[test]
+    fn image_asset_import() {
         let dir = temp_dir("img");
         let src = dir.join("my pic.png");
         fs::write(&src, b"png").unwrap();
