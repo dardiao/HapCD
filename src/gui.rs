@@ -1792,6 +1792,8 @@ struct App {
     // Windows 更是写死深色、根本不读系统——用户标注「跟随系统好像不能」。
     system_dark: bool,
     last_system_check: Instant,
+    /// 1.0.20 后台查 GitHub 最新 Release tag（如 v1.0.21），状态栏版本号变绿+↑。
+    latest_release: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// 0.9.0 下载侧栏状态筛选。
@@ -2191,6 +2193,7 @@ impl iced::widget::canvas::Program<Message> for SparkProgram {
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
+    OpenReleases, // 状态栏版本号点击：打开 GitHub Releases（不自动下载/安装）
     // ---- 0.9.0 新 UI 外壳 ----
     ToggleSidebar,              // 折叠/展开工具侧栏（⌘B / 顶栏按钮，四工具统一）
     SidebarDragStart,           // 按下侧栏右边缘拖动手柄
@@ -2609,7 +2612,9 @@ impl App {
             keyword_cursor_y: 0.0,
             system_dark: system_is_dark(),
             last_system_check: Instant::now(),
+            latest_release: Arc::new(std::sync::Mutex::new(None)),
         };
+        spawn_release_check(app.latest_release.clone());
         app
     }
 
@@ -2993,6 +2998,10 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::OpenReleases => {
+                open_url("https://github.com/dardiao/HapCD/releases");
+                Task::none()
+            }
             Message::Tick => {
                 // 每 300ms 的维护（原来 egui 每帧做的事）：拉起排队的任务、
                 // 失败自动重试、限速桶、任务和设置持久化、底部状态行。
@@ -7496,7 +7505,20 @@ impl App {
                 text(page_status).size(11),
                 space::horizontal(),
                 text("⌘K 命令").size(11),
-                text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(11),
+                {
+                    let latest = self.latest_release.lock().unwrap().clone();
+                    let newer = latest.as_deref().map(|t| version_newer(t, env!("CARGO_PKG_VERSION"))).unwrap_or(false);
+                    let label = if newer {
+                        format!("↑ v{}（{}）", env!("CARGO_PKG_VERSION"), latest.unwrap())
+                    } else {
+                        format!("v{}", env!("CARGO_PKG_VERSION"))
+                    };
+                    let mut t = text(label).size(11);
+                    if newer {
+                        t = t.color(iced::Color::from_rgb(0.22, 0.85, 0.45));
+                    }
+                    button(t).padding([2, 4]).style(ghost_style).on_press(Message::OpenReleases)
+                },
             ]
             .spacing(12)
             .align_y(iced::alignment::Vertical::Center),
@@ -9667,8 +9689,9 @@ impl App {
             }
             #[cfg(target_os = "windows")]
             {
+                let audio = if sound { "" } else { "<audio silent='true'/>" };
                 let script = format!(
-                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $t.GetElementsByTagName('text')[0].AppendChild($t.CreateTextNode('{title}')) > $null; $t.GetElementsByTagName('text')[1].AppendChild($t.CreateTextNode('{body}')) > $null; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('HapCD').Show([Windows.UI.Notifications.ToastNotification]::new($t))"
+                    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $t.GetElementsByTagName('text')[0].AppendChild($t.CreateTextNode('{title}')) > $null; $t.GetElementsByTagName('text')[1].AppendChild($t.CreateTextNode('{body}')) > $null; if ('{audio}' -ne '') {{ $a=$t.CreateElement('audio'); $a.SetAttribute('silent','true'); $t.DocumentElement.AppendChild($a) > $null }}; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('HapCD').Show([Windows.UI.Notifications.ToastNotification]::new($t))"
                 );
                 let _ = std::process::Command::new("powershell")
                     .args(["-NoProfile", "-Command", &script])
@@ -12461,7 +12484,7 @@ impl App {
                     .on_submit(Message::TermFindStep(true))
                     .size(INPUT_TEXT_SIZE)
                     .padding(INPUT_PADDING)
-                    .width(Length::Fixed(260.0)),
+                    .width(Length::Fixed(420.0)),
                 text(count).size(12),
                 button(text("↑").size(12))
                     .style(ghost_style)
@@ -14783,7 +14806,7 @@ impl App {
                     row![
                         text("浏览器：").size(14),
                         pick_list(cookie_browsers, Some(self.settings_draft.browser.clone()), Message::SetCookieBrowser)
-                            .width(Length::Fixed(140.0)).padding(INPUT_PADDING),
+                            .width(Length::Fixed(220.0)).padding(INPUT_PADDING),
                         
                         button(text("测试 yt-dlp")).on_press(Message::TestYtdlp),
                     ].spacing(8).align_y(iced::alignment::Vertical::Center),
@@ -14803,7 +14826,7 @@ impl App {
                     row![
                         text("浏览器：").size(14),
                         pick_list(browsers, Some(selected_browser), ext_browser_opt)
-                            .width(Length::Fixed(140.0))
+                            .width(Length::Fixed(220.0))
                             .padding(INPUT_PADDING),
                         button(text("安装扩展"))
                             .on_press(Message::InstallExtension)
@@ -14938,7 +14961,7 @@ impl App {
                         )
                     })
                     .text_size(self.set_fs(13.0))
-                    .width(Length::Fixed(260.0)),
+                    .width(Length::Fixed(420.0)),
                     text("const hapcd = \"笔记代码预览 AaBbCc 0123\";")
                         .size(self.set_fs(12.5))
                         .font(mono_font_named(&draft.notes_code_font)),
@@ -15075,7 +15098,7 @@ impl App {
                             )
                         })
                         .text_size(self.set_fs(13.0))
-                        .width(Length::Fixed(220.0)),
+                        .width(Length::Fixed(300.0)),
                     ]
                     .spacing(6),
                     self.settings_stepper(
@@ -15238,7 +15261,7 @@ impl App {
                     Message::TermOptString("encoding", v)
                 })
                 .text_size(self.set_fs(13.0))
-                .width(Length::Fixed(200.0))
+                .width(Length::Fixed(320.0))
                 .into(),
             ),
             self.settings_card(
@@ -15466,7 +15489,7 @@ impl App {
                     Message::TermOptString("default_shell", cmd)
                 })
                 .text_size(self.set_fs(13.0))
-                .width(Length::Fixed(320.0))
+                .width(Length::Fixed(560.0))
                 .into(),
             ),
             self.settings_card(
@@ -15594,7 +15617,7 @@ impl App {
                 Some("只列本机探测到的编辑器；无偏好 = 系统默认程序打开。用外部编辑器打开远程文件时优先用它。"),
                 pick_list(editor_options, Some(editor_selected), Message::SetSftpExternalEditor)
                     .text_size(self.set_fs(13.0))
-                    .width(Length::Fixed(260.0))
+                    .width(Length::Fixed(420.0))
                     .into(),
             ),
             self.settings_card(
@@ -16271,6 +16294,46 @@ fn system_is_dark() -> bool {
     }
 }
 
+/// 1.0.20 版本比较：tag（可带 v 前缀）是否比当前版本新。
+fn version_newer(tag: &str, current: &str) -> bool {
+    fn parts(v: &str) -> Vec<u64> {
+        v.trim().trim_start_matches('v').split(['.', '-'])
+            .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0))
+            .collect()
+    }
+    parts(tag) > parts(current)
+}
+
+/// 1.0.20 后台查 GitHub 最新 Release（只查不下载不安装；失败静默）。
+/// 私有仓库未带 token 时 API 返回 404，状态栏保持原样；仓库公开后自动生效。
+fn spawn_release_check(slot: Arc<std::sync::Mutex<Option<String>>>) {
+    if cfg!(test) || std::env::var_os("HAPCD_NO_UPDATE_CHECK").is_some() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .user_agent(concat!("HapCD/", env!("CARGO_PKG_VERSION")))
+            .build() { Ok(c) => c, Err(_) => return };
+        if let Ok(resp) = client.get("https://api.github.com/repos/dardiao/HapCD/releases/latest").send() {
+            if let Ok(v) = resp.json::<serde_json::Value>() {
+                if let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()) {
+                    *slot.lock().unwrap() = Some(tag.to_string());
+                }
+            }
+        }
+    });
+}
+
+fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    { let _ = std::process::Command::new("open").arg(url).spawn(); }
+    #[cfg(target_os = "windows")]
+    { let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn(); }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    { let _ = std::process::Command::new("xdg-open").arg(url).spawn(); }
+}
+
 /// 在系统文件管理器里打开一个文件夹（macOS 访达 / Windows 资源管理器 / Linux xdg-open）
 fn open_dir(path: &std::path::Path) {
     #[cfg(target_os = "macos")]
@@ -16350,6 +16413,14 @@ mod tests {
 
     // 改 HOME 的锁在 crate::yt::lock_test_home()（共享的，telegram.rs
     // 的测试也要拿同一把；中毒时恢复，不让一个测试的 panic 连累其他测试）。
+    #[test]
+    fn version_newer_compares_tags() {
+        assert!(version_newer("v1.0.21", "1.0.20"));
+        assert!(version_newer("v1.1.0", "1.0.20"));
+        assert!(!version_newer("v1.0.20", "1.0.20"));
+        assert!(!version_newer("v1.0.9", "1.0.20"));
+    }
+
     #[test]
     fn keyword_notify_rate_limit_and_strip_ansi() {
         let now = std::time::Instant::now();

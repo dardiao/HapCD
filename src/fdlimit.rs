@@ -5,9 +5,11 @@
 //! HAPCD_NO_FD_RAISE=1 可关（验证/排障用）。
 
 /// 软上限目标封顶：够用即可，不无限制抬。
+#[cfg(any(unix, test))]
 pub const FD_SOFT_CAP: u64 = 8192;
 
 /// 纯逻辑：给定当前软/硬上限，算要抬到的值（不用抬返回 None）。
+#[cfg(any(unix, test))]
 pub fn raised_soft(soft: u64, hard: u64) -> Option<u64> {
     let target = hard.min(FD_SOFT_CAP);
     if soft < target {

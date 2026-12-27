@@ -20,6 +20,8 @@ use std::path::{Path, PathBuf};
 
 /// 拿到的单实例锁。持有期间别的 GUI/serve 起不来；drop 即释放。
 pub struct InstanceLock {
+    // Windows: exclusive open holds the lock; field never read.
+    #[cfg_attr(windows, allow(dead_code))]
     file: File,
     #[allow(dead_code)]
     path: PathBuf,
