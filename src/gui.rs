@@ -1854,6 +1854,8 @@ struct NotesUi {
     undo_stack: Vec<String>,
     redo_stack: Vec<String>,
     insert_open: bool, // 1.0.23 ⊕插入下拉菜单
+    hover_block: Option<usize>, // 1.0.25 飞书式块悬浮（起始行）
+    block_menu: Option<usize>, // 1.0.25 块把手菜单（起始行）
 }
 
 /// 1.0.24 原地编辑中的一块：源码行范围 + 该块自己的编辑器。
@@ -2046,17 +2048,20 @@ fn session_tab_style(active: bool) -> impl Fn(&Theme) -> container::Style {
         // 0.15.5：未选中标签静止时完全透明、无描边（与顶栏文件夹键
         // 同口径，悬浮胶囊由内部按钮的 hover 底色给出）；选中标签
         // 保留常驻胶囊作状态指示。
+        // 1.0.25：生成标签不要阴影块——选中胶囊改弱底色、无描边、
+        // 明确无阴影（阴影只留给顶栏 >_ 默认定位键）。
         container::Style {
             background: Some(iced::Background::Color(if active {
-                ext.background.strong.color
+                ext.background.weak.color
             } else {
                 iced::Color::TRANSPARENT
             })),
             border: iced::Border {
-                color: ext.background.strong.color,
-                width: if active { 1.0 } else { 0.0 },
+                width: 0.0,
                 radius: 8.0.into(),
+                ..Default::default()
             },
+            shadow: iced::Shadow::default(),
             ..Default::default()
         }
     }
@@ -2079,6 +2084,8 @@ fn session_tab_button_style(active: bool) -> impl Fn(&Theme, button::Status) -> 
                 radius: 6.0.into(),
                 ..Default::default()
             },
+            // 1.0.25：标签内按钮同样无阴影。
+            shadow: iced::Shadow::default(),
             ..Default::default()
         }
     }
@@ -2505,6 +2512,8 @@ enum Message {
     TermResize(Size),
     // ---- SFTP 双栏（0.3.0；0.10.3 起在终端页下半部面板里用） ----
     SftpOpen, // 在当前选中的 SSH 会话上打开 SFTP（后台线程）
+    SftpStandaloneConnect, // 1.0.27 面板内填表单直接连接（新开 SSH 标签，连上自动开 SFTP）
+    SftpSavedConnect(usize), // 1.0.27 面板内点已保存主机直接连接
     SftpDisconnect,
     SftpLocalSelect(usize),
     SftpLocalEnter, // 进选中的本地目录（选中的是目录才有效）
@@ -2542,7 +2551,6 @@ enum Message {
     NoteSearch(String),
     NoteBlockEdit(usize),      // 1.0.24 点块原地编辑（块起始行）
     NoteBlockAction(text_editor::Action),
-    NoteBlockCommit,           // 提交块编辑并即时重渲染
     NoteOutlineToggle,
     NoteOutlineJump(usize),    // 大纲点击：源码行号
     NoteOpenLink(String),      // 预览里点链接
@@ -2566,6 +2574,11 @@ enum Message {
     NoteTableOp(&'static str, usize, usize), // op, 表起始行, 列
     NoteInsertToggle,          // 1.0.23 ⊕插入下拉开关
     NoteInsert(&'static str),  // 插入菜单项（点后关菜单）
+    NoteBlockHover(Option<usize>), // 1.0.25 块悬浮显隐 +/把手
+    NoteBlockAddAfter(usize),      // 块后插入新块
+    NoteBlockMenuToggle(usize),    // 把手菜单开关
+    NoteBlockOp(&'static str, usize), // duplicate/delete/up/down
+    NoteSlash(&'static str),       // / 菜单项
     NoteImagePicked(Option<PathBuf>),
     // ---- 钥匙串（0.13.0） ----
     KeychainSearch(String),
@@ -2647,6 +2660,8 @@ impl App {
                 undo_stack: Vec::new(),
                 redo_stack: Vec::new(),
                 insert_open: false,
+                hover_block: None,
+                block_menu: None,
             },
             keychain: KeychainUi::default(),
             ext_browser: 0,
@@ -5440,6 +5455,13 @@ impl App {
                 // 打开时才响应。文本输入框有焦点时按键本来就被输入框
                 // 吃掉、到不了这里（和下面转发给终端同一套机制），所以
                 // 在搜索框 / 新建主机弹窗里按 Cmd+B 不会误触发。
+                // 1.0.26：笔记块编辑 Esc 提交（无「完成」按钮）。
+                if self.notes.editing.is_some()
+                    && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                {
+                    self.notes_commit_block();
+                    return Task::none();
+                }
                 // 0.16.8 操作下拉 Esc 关闭。
                 if self.task_menu.is_some()
                     && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
@@ -5685,6 +5707,35 @@ impl App {
                 self.sftp_maybe_open();
                 Task::none()
             }
+            Message::SftpStandaloneConnect => {
+                // 1.0.27：本地终端里敲 ssh 是外部进程，HapCD 拿不到
+                // 那条连接，SFTP 绑不上。面板内直接按表单连接：新开
+                // 一路 HapCD SSH 标签（凭据/提问/记主机全走原流程），
+                // 面板保持展开，连上后 became_connected 自动开 SFTP。
+                self.term.sftp_panel_open = true;
+                self.term.sftp.notice = "正在连接，连上后自动打开 SFTP…".to_string();
+                self.term_ssh_connect();
+                self.term_apply_size();
+                self.term_tabs_scroll_one_tab()
+            }
+            Message::SftpSavedConnect(i) => {
+                self.term.sftp_panel_open = true;
+                self.term.selected_host = Some(i);
+                if let Some(h) = self.term.hosts.get(i).cloned() {
+                    self.term.ssh_form.name = h.name;
+                    self.term.ssh_form.host = h.host;
+                    self.term.ssh_form.port = h.port.to_string();
+                    self.term.ssh_form.user = h.user;
+                    self.term.ssh_form.credential_id = h.credential_id;
+                    self.term.ssh_form.password.clear();
+                    self.term.sftp.notice = "正在连接，连上后自动打开 SFTP…".to_string();
+                    self.term_ssh_connect();
+                    self.term_apply_size();
+                    self.term_tabs_scroll_one_tab()
+                } else {
+                    Task::none()
+                }
+            }
             Message::SftpDisconnect => {
                 self.sftp_shutdown();
                 self.term.status_line = "已断开 SFTP。".to_string();
@@ -5923,9 +5974,27 @@ impl App {
                 }
                 Task::none()
             }
-            Message::NoteBlockCommit => {
-                self.notes_commit_block();
+            Message::NoteBlockHover(line) => {
+                self.notes.hover_block = line;
                 Task::none()
+            }
+            Message::NoteBlockAddAfter(line) => {
+                self.notes_block_add_after(line);
+                iced::widget::operation::focus(iced::widget::Id::new("note-block-editor"))
+            }
+            Message::NoteBlockMenuToggle(line) => {
+                self.notes.block_menu =
+                    if self.notes.block_menu == Some(line) { None } else { Some(line) };
+                Task::none()
+            }
+            Message::NoteBlockOp(op, line) => {
+                self.notes.block_menu = None;
+                self.notes_block_op(op, line);
+                Task::none()
+            }
+            Message::NoteSlash(act) => {
+                self.notes_slash(act);
+                iced::widget::operation::focus(iced::widget::Id::new("note-block-editor"))
             }
             Message::NoteOutlineToggle => {
                 let mut auth = self.store.auth.clone();
@@ -6300,6 +6369,76 @@ impl App {
             self.notes_apply(out);
             self.notes.status = "保存中…".to_string();
         }
+    }
+
+    /// 1.0.25 飞书式块左侧 +：在该块后插入一个新空块并原地编辑。
+    fn notes_block_add_after(&mut self, line: usize) {
+        self.notes_commit_block();
+        let src = self.notes.content.text();
+        let ranges = notes::block_ranges(&src);
+        let Some(&(_, end)) = ranges.iter().find(|(bs, _)| *bs == line) else { return };
+        let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+        lines.insert(end, String::new());
+        lines.insert(end, String::new());
+        self.notes_apply(lines.join("\n"));
+        self.notes.editing = Some(NoteBlockEdit {
+            start: end + 1,
+            end: end + 1,
+            content: text_editor::Content::new(),
+        });
+    }
+
+    /// 1.0.25 把手菜单：复制/删除/上移/下移整块。
+    fn notes_block_op(&mut self, op: &str, line: usize) {
+        self.notes_commit_block();
+        let src = self.notes.content.text();
+        let ranges = notes::block_ranges(&src);
+        let Some(idx) = ranges.iter().position(|(bs, _)| *bs == line) else { return };
+        let lines: Vec<&str> = src.lines().collect();
+        let (bs, be) = ranges[idx];
+        let cur = lines[bs..be].join("\n");
+        let out = match op {
+            "duplicate" => notes::replace_block(&src, bs, be, &format!("{cur}\n\n{cur}")),
+            "delete" => notes::replace_block(&src, bs, be, ""),
+            "up" if idx > 0 => {
+                let (ps, pe) = ranges[idx - 1];
+                let prev = lines[ps..pe].join("\n");
+                notes::replace_block(&src, ps, be, &format!("{cur}\n\n{prev}"))
+            }
+            "down" if idx + 1 < ranges.len() => {
+                let (ns, ne) = ranges[idx + 1];
+                let next = lines[ns..ne].join("\n");
+                notes::replace_block(&src, bs, ne, &format!("{next}\n\n{cur}"))
+            }
+            _ => return,
+        };
+        if out != src {
+            self.notes_apply(out);
+            self.notes.status = "保存中…".to_string();
+        }
+    }
+
+    /// 1.0.25 / 斜杠菜单：把当前块的 "/查询" 换成所选块模板。
+    fn notes_slash(&mut self, act: &str) {
+        let Some(e) = &mut self.notes.editing else { return };
+        let template = match act {
+            "h1" => "# 标题",
+            "h2" => "## 标题",
+            "h3" => "### 标题",
+            "ul" => "- 列表项",
+            "ol" => "1. 列表项",
+            "task" => "- [ ] 待办",
+            "quote" => "> 引用",
+            "table" => "| 列1 | 列2 | 列3 |\n| --- | :---: | ---: |\n|  |  |  |",
+            "codeblock" => "```\n代码\n```",
+            "hr" => "---",
+            "formula_block" => "$$\n公式\n$$",
+            "mermaid" => "```mermaid\ngraph TD\n  A --> B\n```",
+            _ => return,
+        };
+        e.content = text_editor::Content::with_text(template);
+        self.notes.last_edit = Some(Instant::now());
+        self.notes.status = "保存中…".to_string();
     }
 
     fn notes_line_prefix(&mut self, prefix: &str) {
@@ -7161,36 +7300,100 @@ impl App {
         }
     }
 
-    /// 1.0.24 合并面：块即时渲染，点块原地编辑其 Markdown，
-    /// 提交（回车单行/点别块/完成/停笔自动保存）后即时重渲染。
-    /// 表格点单元格编辑、任务勾选框可点（不进块编辑）。
+    /// 1.0.24 合并面 + 1.0.25 飞书式细化：干净文档面（居中窄栏、
+    /// 大留白），块悬浮时左侧出 + 与 ⋮⋮ 把手（把手开块菜单：
+    /// 复制/上移/下移/删除），点块原地编辑、提交即时重渲染，
+    /// 自动保存恒开。表格点单元格、任务勾选框保持原地可点。
     fn notes_preview(&self) -> Element<'_, Message> {
         let blocks = notes::parse_markdown(&self.notes.content.text());
         let mut col = column![].spacing(MD_BLOCK_SPACING);
         if blocks.is_empty() && self.notes.editing.is_none() {
             col = col.push(
-                mouse_area(text("点这里开始写…").size(13))
+                mouse_area(text("点这里开始写…（输入 / 插入块）").size(14))
                     .on_press(Message::NoteBlockEdit(0)),
             );
         }
         for block in &blocks {
             let line = block.line();
-            if let Some(e) = &self.notes.editing {
-                if e.start == line {
-                    col = col.push(self.note_block_editor(e));
-                    continue;
+            let editing_here = self.notes.editing.as_ref().map(|e| e.start) == Some(line);
+            let body: Element<'_, Message> = if editing_here {
+                self.note_block_editor(self.notes.editing.as_ref().unwrap())
+            } else {
+                let el = md_block_element(block, mono_font_named(&self.store.auth.notes_code_font), &self.notes.table_edit, &self.notes_dir_path());
+                match block {
+                    MdBlock::Table { .. } | MdBlock::Task { .. } => el,
+                    _ => mouse_area(el).on_press(Message::NoteBlockEdit(line)).into(),
                 }
-            }
-            let el = md_block_element(block, mono_font_named(&self.store.auth.notes_code_font), &self.notes.table_edit, &self.notes_dir_path());
-            // 表格/任务自带可点控件，整块点击会抢勾选与单元格，
-            // 故这两类不包点击层（单元格/勾选本身就是原地编辑）。
-            let el: Element<'_, Message> = match block {
-                MdBlock::Table { .. } | MdBlock::Task { .. } => el,
-                _ => mouse_area(el).on_press(Message::NoteBlockEdit(line)).into(),
             };
-            col = col.push(el);
+            // 飞书式左 gutter：悬浮（或把手菜单开着）才显 + 与 ⋮⋮，
+            // 静止留空占位，文档面保持干净。
+            let show = self.notes.hover_block == Some(line)
+                || self.notes.block_menu == Some(line);
+            let gutter: Element<'_, Message> = if show {
+                row![
+                    tip_text(
+                        button(text("+").size(15)).padding([1, 5]).style(button::text)
+                            .on_press(Message::NoteBlockAddAfter(line)),
+                        "在下方插入块",
+                    ),
+                    tip_text(
+                        button(text("⋮⋮").size(11)).padding([3, 3]).style(button::text)
+                            .on_press(Message::NoteBlockMenuToggle(line)),
+                        "块操作",
+                    ),
+                ].spacing(0).align_y(iced::alignment::Vertical::Center).into()
+            } else {
+                space::horizontal().width(Length::Fixed(44.0)).into()
+            };
+            let mut block_col = column![
+                row![
+                    // 1.0.26：gutter 定高 20，悬浮出 +/把手不撑高块
+                    // （规则线等矮块悬浮时曾整页跳动）。
+                    container(gutter).width(Length::Fixed(48.0))
+                        .height(Length::Fixed(20.0)),
+                    container(body).width(Fill),
+                ].spacing(2).align_y(iced::alignment::Vertical::Top),
+            ].spacing(2);
+            if self.notes.block_menu == Some(line) {
+                let item = |label: &'static str, op: &'static str| -> Element<'_, Message> {
+                    button(text(label).size(12.5)).padding([6, 14]).style(button::text)
+                        .on_press(Message::NoteBlockOp(op, line)).into()
+                };
+                block_col = block_col.push(
+                    container(row![
+                        space::horizontal().width(Length::Fixed(50.0)),
+                        container(row![
+                            item("复制块", "duplicate"),
+                            item("上移", "up"),
+                            item("下移", "down"),
+                            item("删除块", "delete"),
+                        ].spacing(0))
+                        .padding([4, 6])
+                        .style(|theme: &Theme| container::Style {
+                            background: Some(iced::Background::Color(
+                                theme.extended_palette().background.base.color,
+                            )),
+                            border: iced::Border {
+                                color: theme.extended_palette().background.strong.color,
+                                width: 1.0,
+                                radius: 8.0.into(),
+                            },
+                            shadow: iced::Shadow {
+                                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.18),
+                                offset: iced::Vector::new(0.0, 3.0),
+                                blur_radius: 10.0,
+                            },
+                            ..Default::default()
+                        }),
+                    ]).width(Fill),
+                );
+            }
+            col = col.push(
+                mouse_area(block_col)
+                    .on_enter(Message::NoteBlockHover(Some(line)))
+                    .on_exit(Message::NoteBlockHover(None)),
+            );
         }
-        // 空笔记编辑中的第一块
         if blocks.is_empty() {
             if let Some(e) = &self.notes.editing {
                 col = col.push(self.note_block_editor(e));
@@ -7198,33 +7401,134 @@ impl App {
         }
         // 文末点空白处追加新块
         col = col.push(
-            mouse_area(container(text("").size(13)).width(Fill).height(Length::Fixed(36.0)))
+            mouse_area(container(text("").size(13)).width(Fill).height(Length::Fixed(48.0)))
                 .on_press(Message::NoteBlockEdit(usize::MAX)),
         );
-        scrollable(container(col).width(Fill).padding([14, 18]))
-            .id(iced::widget::Id::new("notes-preview"))
+        // 干净文档面：居中窄栏（飞书式），上下大留白。
+        scrollable(
+            container(
+                container(col).width(Fill).max_width(780.0).padding([28, 36]),
+            )
             .width(Fill)
-            .height(Fill)
-            .into()
+            .align_x(iced::alignment::Horizontal::Center),
+        )
+        .id(iced::widget::Id::new("notes-preview"))
+        .width(Fill)
+        .height(Fill)
+        .into()
     }
 
+    /// 1.0.26 飞书式无感编辑：编辑器与渲染块同字体/字号/行高、
+    /// 零内边距、无框线无底色、高度随内容自适应（Shrink），
+    /// 进出编辑块高不变、不抖。无「完成」按钮、无选区浮动条
+    /// （浮动条在流内出现会撑高整块，是抖动源之一；格式化走
+    /// 顶部工具栏）。提交：单行回车 / Esc / 点其它块（失焦）。
     fn note_block_editor<'a>(&'a self, e: &'a NoteBlockEdit) -> Element<'a, Message> {
-        let lines = e.content.text().lines().count().max(1);
-        let h = (lines as f32 * 19.0 + 18.0).clamp(38.0, 320.0);
-        column![
-            text_editor(&e.content)
-                .id(iced::widget::Id::new("note-block-editor"))
-                .font(mono_font_named(&self.store.auth.notes_code_font))
-                .on_action(Message::NoteBlockAction)
-                .placeholder("用 Markdown 写…（# 标题、- 列表、- [ ] 任务）")
-                .height(Length::Fixed(h))
-                .padding([8, 10]),
-            row![
-                space::horizontal(),
-                button(text("完成").size(11.5)).padding([3, 10]).style(ghost_style)
-                    .on_press(Message::NoteBlockCommit),
-            ],
-        ].spacing(2).into()
+        let src = e.content.text();
+        let first = src.lines().next().unwrap_or("");
+        // 按块类型对齐渲染指标（md_block_element 同口径）。
+        let heading = {
+            let hashes = first.chars().take_while(|c| *c == '#').count();
+            if (1..=6).contains(&hashes) && first[hashes..].starts_with(' ') {
+                Some(hashes as u8)
+            } else { None }
+        };
+        let is_code = first.trim_start().starts_with("```");
+        let (size, line_height, font, padding): (f32, f32, iced::Font, [u16; 2]) =
+            if let Some(level) = heading {
+                (md_heading_size(level), 1.3, iced::Font {
+                    weight: iced::font::Weight::Bold,
+                    ..iced::Font::default()
+                }, [0, 0])
+            } else if is_code {
+                (12.5, 1.2, mono_font_named(&self.store.auth.notes_code_font), [8, 12])
+            } else {
+                (14.5, 1.65, iced::Font::default(), [0, 0])
+            };
+        let editor = text_editor(&e.content)
+            .id(iced::widget::Id::new("note-block-editor"))
+            .font(font)
+            .size(size)
+            .line_height(line_height)
+            .on_action(Message::NoteBlockAction)
+            .placeholder("输入 / 插入块，或直接写 Markdown…")
+            .height(Length::Shrink)
+            .padding(padding)
+            .style(move |theme: &Theme, _status| iced::widget::text_editor::Style {
+                // 无框线：底色透明（代码块保留渲染时的弱底+圆角，
+                // 与渲染卡片一致），边框宽度 0，进出编辑无跳变。
+                background: if is_code {
+                    iced::Background::Color(
+                        theme.extended_palette().background.weak.color,
+                    )
+                } else {
+                    iced::Background::Color(iced::Color::TRANSPARENT)
+                },
+                border: iced::Border {
+                    radius: if is_code { 6.0.into() } else { 0.0.into() },
+                    ..Default::default()
+                },
+                placeholder: theme.extended_palette().background.strong.color,
+                value: theme.extended_palette().background.base.text,
+                selection: theme.extended_palette().primary.weak.color,
+            });
+        let mut col = column![editor].spacing(4);
+        // 1.0.25 / 斜杠菜单：块首输入 / 出菜单，继续打字按名称过滤，
+        // 点项把整块换成该块模板。
+        if let Some(query) = src.trim_start().strip_prefix('/') {
+            if !query.contains('\n') {
+                let items: [(&str, &str, &str); 12] = [
+                    ("H1", "一级标题", "h1"),
+                    ("H2", "二级标题", "h2"),
+                    ("H3", "三级标题", "h3"),
+                    ("•≡", "无序列表", "ul"),
+                    ("1≡", "有序列表", "ol"),
+                    ("☑", "任务列表", "task"),
+                    ("❝", "引用", "quote"),
+                    ("▦", "表格", "table"),
+                    ("{}", "代码块", "codeblock"),
+                    ("—", "分隔线", "hr"),
+                    ("fx", "公式块", "formula_block"),
+                    ("◇", "Mermaid 图表", "mermaid"),
+                ];
+                let q = query.trim();
+                let mut menu = column![].spacing(0);
+                for (glyph, label, act) in items {
+                    if q.is_empty() || label.contains(q) || act.contains(q) {
+                        menu = menu.push(
+                            button(row![
+                                text(glyph).size(12.5).width(Length::Fixed(30.0)),
+                                text(label).size(12.5),
+                            ].spacing(6).align_y(iced::alignment::Vertical::Center))
+                            .width(Fill).padding([6, 12]).style(button::text)
+                            .on_press(Message::NoteSlash(act)),
+                        );
+                    }
+                }
+                col = col.push(
+                    container(menu)
+                        .width(Length::Fixed(240.0))
+                        .padding([6, 0])
+                        .style(|theme: &Theme| container::Style {
+                            background: Some(iced::Background::Color(
+                                theme.extended_palette().background.base.color,
+                            )),
+                            border: iced::Border {
+                                color: theme.extended_palette().background.strong.color,
+                                width: 1.0,
+                                radius: 10.0.into(),
+                            },
+                            shadow: iced::Shadow {
+                                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.20),
+                                offset: iced::Vector::new(0.0, 4.0),
+                                blur_radius: 14.0,
+                            },
+                            ..Default::default()
+                        }),
+                );
+            }
+        }
+        col.into()
     }
 
     /// 大纲面板（0.11.0）：标题按级别缩进，点一条跳过去；
@@ -13888,7 +14192,8 @@ impl App {
     // 否则只显示提示。open / 列目录 / 传输都在后台线程跑，进度经
     // SftpEvent 在 Tick 里显示；Conflict 等提问弹对话框。
 
-    /// SFTP 面板（终端页下半部）：没连 SSH 时只显示门提示；连上了显示双栏 + 进度 + 历史。
+    /// SFTP 面板（终端页下半部）：没绑上 SSH 时显示独立连接表单
+    /// （1.0.27，含已保存主机一键连）；连上了显示双栏 + 进度 + 历史。
     fn term_sftp_view(&self) -> Element<'_, Message> {
         let sftp = &self.term.sftp;
         let active = self
@@ -13900,37 +14205,152 @@ impl App {
             .filter(|s| s.kind == TermSessionKind::Ssh)
             .map(|s| s.name.clone());
         let usable = self.active_ssh_connection().is_some();
-        let hint: Element<'_, Message> = match (ssh_name, usable) {
-            (None, _) => text("先在 SSH 终端连上一台主机，再来这里传文件。")
-                .size(14)
-                .into(),
+        let hint = match (ssh_name, usable) {
+            (None, _) => "本地终端里敲 ssh 是外部进程，HapCD 拿不到那条连接，SFTP 绑不上。在下面直接连接（会新开一个 SSH 标签，连上自动打开 SFTP），或点已保存主机。".to_string(),
             (Some(name), false) => {
-                let msg = match active.map(|s| &s.status) {
+                match active.map(|s| &s.status) {
                     Some(SessionStatus::Error(_)) => {
-                        format!("{name} 连接失败，重新连上再来这里传文件。")
+                        format!("{name} 连接失败，在下面重新连接。")
                     }
                     Some(SessionStatus::Exited(_)) => {
-                        format!("{name} 已断开，重新连上再来这里传文件。")
+                        format!("{name} 已断开，在下面重新连接。")
                     }
-                    _ => format!("{name} 还在连接中，等它连上再来这里传文件。"),
-                };
-                text(msg).size(14).into()
+                    _ => format!("{name} 还在连接中，连上后自动打开 SFTP。"),
+                }
             }
-            (Some(_), true) => text("").size(14).into(),
+            (Some(_), true) => String::new(),
         };
         if !usable {
-            return container(
-                column![
-                    text("SFTP 文件传输").size(16),
-                    hint,
+            // 1.0.27 独立连接表单：复用新建主机同一份 ssh_form 与
+            // 消息（主机/端口/用户/凭据/认证方式/密码或密钥），
+            // 连接走 SftpStandaloneConnect。已保存主机一键连。
+            let f = &self.term.ssh_form;
+            let can_connect = !f.host.trim().is_empty()
+                && (!f.user.trim().is_empty() || !f.credential_id.is_empty());
+            let mut col = column![
+                text("SFTP 文件传输").size(16),
+                text(hint).size(13),
+            ]
+            .spacing(8);
+            if !self.term.hosts.is_empty() {
+                let mut saved = row![text("已保存主机：").size(13)].spacing(6)
+                    .align_y(iced::alignment::Vertical::Center);
+                for (i, h) in self.term.hosts.iter().enumerate() {
+                    saved = saved.push(
+                        button(text(h.display_name()).size(13))
+                            .on_press(Message::SftpSavedConnect(i)),
+                    );
+                }
+                col = col.push(scrollable(saved).direction(
+                    iced::widget::scrollable::Direction::Horizontal(
+                        iced::widget::scrollable::Scrollbar::hidden(),
+                    ),
+                ));
+            }
+            col = col.push(
+                row![
+                    text("主机：").size(13),
+                    text_input("example.com 或 IP", &f.host)
+                        .on_input(Message::TermSshHost)
+                        .padding(INPUT_PADDING)
+                        .width(Length::Fixed(220.0)),
+                    text("端口：").size(13),
+                    text_input("22", &f.port)
+                        .on_input(Message::TermSshPort)
+                        .padding(INPUT_PADDING)
+                        .width(Length::Fixed(64.0)),
+                    text("用户名：").size(13),
+                    text_input("root", &f.user)
+                        .on_input(Message::TermSshUser)
+                        .padding(INPUT_PADDING)
+                        .width(Length::Fixed(140.0)),
+                    text("凭据：").size(13),
+                    pick_list(
+                        self.cred_choice_labels(),
+                        Some(self.cred_choice_selected_label()),
+                        move |label: String| {
+                            let id = label
+                                .rsplit_once('·')
+                                .map(|(_, tail)| tail.trim().to_string())
+                                .filter(|t| t != "手动填写")
+                                .unwrap_or_default();
+                            Message::TermSshCredential(id)
+                        },
+                    )
+                    .width(Length::Fixed(200.0))
+                    .padding(INPUT_PADDING),
+                ]
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+            if f.credential_id.is_empty() {
+                let auth_row = match f.auth_kind {
+                    SshAuthKind::Password => row![
+                        text("认证：").size(13),
+                        pick_list(
+                            vec![SshAuthKind::Password, SshAuthKind::Key],
+                            Some(f.auth_kind),
+                            Message::TermSshAuthKind,
+                        )
+                        .width(Length::Fixed(130.0))
+                        .padding(INPUT_PADDING),
+                        text("密码：").size(13),
+                        text_input("留空则试 agent/默认密钥/弹窗", &f.password)
+                            .on_input(Message::TermSshPassword)
+                            .secure(true)
+                            .padding(INPUT_PADDING)
+                            .width(Length::Fixed(260.0)),
+                    ],
+                    SshAuthKind::Key => row![
+                        text("认证：").size(13),
+                        pick_list(
+                            vec![SshAuthKind::Password, SshAuthKind::Key],
+                            Some(f.auth_kind),
+                            Message::TermSshAuthKind,
+                        )
+                        .width(Length::Fixed(130.0))
+                        .padding(INPUT_PADDING),
+                        text("密钥文件：").size(13),
+                        text_input("~/.ssh/id_ed25519", &f.key_path)
+                            .on_input(Message::TermSshKeyPath)
+                            .padding(INPUT_PADDING)
+                            .width(Length::Fixed(220.0)),
+                        button(text("浏览…").size(13))
+                            .on_press(Message::TermSshPickKey),
+                        text("口令：").size(13),
+                        text_input("没有就留空", &f.password)
+                            .on_input(Message::TermSshPassword)
+                            .secure(true)
+                            .padding(INPUT_PADDING)
+                            .width(Length::Fixed(140.0)),
+                    ],
+                }
+                .spacing(6)
+                .align_y(iced::alignment::Vertical::Center);
+                col = col.push(auth_row);
+            } else {
+                col = col.push(
+                    text("将使用钥匙串凭据的用户名与密码/私钥连接，用户名留空则用凭据里的。")
+                        .size(12),
+                );
+            }
+            col = col.push(
+                row![
+                    button(text("连接并打开 SFTP"))
+                        .on_press_maybe(
+                            can_connect.then_some(Message::SftpStandaloneConnect),
+                        )
+                        .style(button::primary),
                     text(&sftp.notice).size(12),
                 ]
-                .spacing(10),
-            )
-            .padding(16)
-            .width(Fill)
-            .height(Fill)
-            .into();
+                .spacing(8)
+                .align_y(iced::alignment::Vertical::Center),
+            );
+            return container(scrollable(col.spacing(8)))
+                .padding(16)
+                .width(Fill)
+                .height(Fill)
+                .into();
         }
         let endpoint = self
             .active_ssh_connection()
@@ -16474,17 +16894,17 @@ fn installed_font_families() -> &'static std::collections::HashSet<String> {
 }
 
 /// 笔记预览块间距（大纲点击滚动的块高估算共用同一口径）。
-const MD_BLOCK_SPACING: f32 = 8.0;
+const MD_BLOCK_SPACING: f32 = 10.0;
 
 /// 标题字号（1–6 级）。
 fn md_heading_size(level: u8) -> f32 {
     match level {
-        1 => 24.0,
-        2 => 20.0,
-        3 => 17.0,
-        4 => 15.0,
-        5 => 14.0,
-        _ => 13.0,
+        1 => 28.0,
+        2 => 22.0,
+        3 => 18.0,
+        4 => 16.0,
+        5 => 15.0,
+        _ => 14.0,
     }
 }
 
@@ -16570,10 +16990,10 @@ fn md_block_element(block: &MdBlock, code_font: iced::Font, table_edit: &Option<
                     })
                 })
                 .collect();
-            rich_text(bold).on_link_click(Message::NoteOpenLink).into()
+            rich_text(bold).line_height(1.3).on_link_click(Message::NoteOpenLink).into()
         }
         MdBlock::Paragraph { spans, .. } => {
-            rich_text(md_spans(spans, 13.5, code_font))
+            rich_text(md_spans(spans, 14.5, code_font)).line_height(1.65)
                 .on_link_click(Message::NoteOpenLink)
                 .into()
         }
@@ -16607,7 +17027,7 @@ fn md_block_element(block: &MdBlock, code_font: iced::Font, table_edit: &Option<
                 "•".to_string()
             })
             .size(13.5),
-            rich_text(md_spans(spans, 13.5, code_font)).on_link_click(Message::NoteOpenLink),
+            rich_text(md_spans(spans, 14.5, code_font)).line_height(1.65).on_link_click(Message::NoteOpenLink),
         ]
         .spacing(6)
         .into(),
@@ -16621,14 +17041,14 @@ fn md_block_element(block: &MdBlock, code_font: iced::Font, table_edit: &Option<
                     )),
                     ..Default::default()
                 }),
-            rich_text(md_spans(spans, 13.5, code_font)).on_link_click(Message::NoteOpenLink),
+            rich_text(md_spans(spans, 14.5, code_font)).line_height(1.65).on_link_click(Message::NoteOpenLink),
         ]
         .spacing(8)
         .into(),
         MdBlock::Task { checked, depth, spans, line } => row![
             container(text("")).width(Length::Fixed(*depth as f32 * 16.0)),
             checkbox(*checked).on_toggle({ let l = *line; move |_| Message::NoteTaskToggle(l) }),
-            rich_text(md_spans(spans, 13.5, code_font)).on_link_click(Message::NoteOpenLink),
+            rich_text(md_spans(spans, 14.5, code_font)).line_height(1.65).on_link_click(Message::NoteOpenLink),
         ].spacing(6).align_y(iced::alignment::Vertical::Center).into(),
         MdBlock::Table { header, aligns, rows, line } => {
             let start = *line;
@@ -16965,13 +17385,56 @@ mod tests {
             );
             assert_eq!(tab_idle.border.width, 0.0);
             let tab_active = session_tab_style(true)(&theme);
+            // 1.0.25：选中标签弱底胶囊、无描边、无阴影块。
             assert_eq!(
                 tab_active.background,
                 Some(iced::Background::Color(
-                    theme.extended_palette().background.strong.color
+                    theme.extended_palette().background.weak.color
                 ))
             );
+            assert_eq!(tab_active.border.width, 0.0);
+            assert_eq!(tab_active.shadow, iced::Shadow::default());
+            assert_eq!(tab_idle.shadow, iced::Shadow::default());
+            for status in [button::Status::Active, button::Status::Hovered] {
+                assert_eq!(
+                    session_tab_button_style(true)(&theme, status).shadow,
+                    iced::Shadow::default()
+                );
+            }
+            // >_ 默认定位键阴影保留（1.0.22）。
+            assert!(top_add_style()(&theme, button::Status::Active).shadow.color.a > 0.0);
         }
+    }
+
+    #[test]
+    fn note_block_ops_and_slash() {
+        // 1.0.26 无感编辑：编辑器无框线/无「完成」/无浮动条，
+        // 指标与渲染块一致（源码级断言，防回归到抖动形态）。
+        {
+            let gui_src = include_str!("gui.rs");
+            let editor_fn = &gui_src[gui_src.find("fn note_block_editor").unwrap()
+                ..gui_src.find("fn notes_outline_panel").unwrap()];
+            assert!(!editor_fn.contains("text(\"完成\")"), "块编辑不应有完成按钮");
+            assert!(editor_fn.contains("Length::Shrink"), "编辑器高度应自适应");
+            assert!(editor_fn.contains("Color::TRANSPARENT"), "编辑器应无框线底色");
+            assert!(editor_fn.contains("md_heading_size"), "标题编辑应同字号");
+        }
+        // 1.0.25 飞书式：块复制/上移/删除、块后插入、/ 菜单换模板。
+        let mut app = App::new();
+        app.notes.content = text_editor::Content::with_text("# 标题\n\n第一段\n\n第二段");
+        app.notes_block_op("duplicate", 2);
+        assert_eq!(app.notes.content.text().matches("第一段").count(), 2);
+        app.notes_block_op("up", 2);
+        assert!(app.notes.content.text().starts_with("第一段"));
+        app.notes_block_op("delete", 0);
+        assert!(!app.notes.content.text().starts_with("第一段"));
+        let first = notes::block_ranges(&app.notes.content.text())[0].0;
+        app.notes_block_add_after(first);
+        assert!(app.notes.editing.is_some());
+        app.notes.editing.as_mut().unwrap().content =
+            text_editor::Content::with_text("/表格");
+        app.notes_slash("table");
+        assert!(app.notes.editing.as_ref().unwrap().content.text().contains("| 列1 |"));
     }
 
     #[test]
@@ -19003,6 +19466,41 @@ mod tests {
         *app.store.serve_ok.lock().unwrap() = true;
         let _ = app.update(Message::Tick);
         assert_eq!(app.status_line, "就绪");
+    }
+
+    #[test]
+    fn sftp_standalone_connect_opens_ssh_session_and_keeps_panel() {
+        // 1.0.27：本地终端里敲 ssh 绑不上 SFTP，面板内独立连接：
+        // 填表单点连接 -> 新开一路 HapCD SSH 会话、面板保持展开，
+        // 连上后自动开 SFTP（became_connected 路径）。连 127.0.0.1:1
+        // （没人听）只验会话建立，不等连接结果。临时 HOME 不碰真数据。
+        let _home_guard = crate::yt::lock_test_home();
+        let tmp = std::env::temp_dir().join(format!(
+            "hapcd-sftp-standalone-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::env::set_var("HOME", &tmp);
+        let mut app = App::new();
+        app.term.ssh_form.host = "127.0.0.1".to_string();
+        app.term.ssh_form.port = "1".to_string();
+        app.term.ssh_form.user = "root".to_string();
+        let _ = app.update(Message::SftpStandaloneConnect);
+        assert!(app.term.sftp_panel_open, "独立连接后面板应保持展开");
+        let id = app.term.sessions.active_id.expect("应新开 SSH 会话");
+        let session = app.term.sessions.get(id).unwrap();
+        assert_eq!(session.kind, TermSessionKind::Ssh);
+        assert!(app.term.sftp.notice.contains("自动打开 SFTP"));
+        // 源码钉住：旧门提示已删，独立表单与已保存主机入口在。
+        let src = include_str!("gui.rs");
+        assert!(!src.contains(concat!("先在 SSH 终端连上一台主机", "，再来这里传文件")));
+        assert!(src.contains("连接并打开 SFTP"));
+        assert!(src.contains("Message::SftpSavedConnect(i)"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
