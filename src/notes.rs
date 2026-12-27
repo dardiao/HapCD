@@ -1,6 +1,6 @@
 //! 笔记（0.11.0）：本地 Markdown 笔记的存储与解析。
 //!
-//! 设计参考 Navop 的 Notes 页（左列表 + 源码/预览 + 自动保存 +
+//! 设计参考云文档（左列表 + 合并即时编辑 + 自动保存 +
 //! 右侧大纲），代码全新自写。笔记就是 `~/.hapcd/notes/` 下的
 //! `.md` 文件，一篇一个文件，标题取首个 `#` 一级标题、没有就取
 //! 文件名（去扩展名）。用户可以直接拿别的编辑器改这些文件，
@@ -60,8 +60,8 @@ pub fn ensure_seed(dir: &Path) -> std::io::Result<bool> {
 
 ## 怎么用
 
-- 左边列表选笔记，顶部「所见即所得 / 源码」切换渲染与编辑，双击预览也能进源码
-- **自动保存**开着时，停笔约一秒自动落盘；关掉就按「保存」或 ⌘S
+- 左边列表选笔记，正文即时渲染，点任意一块就在原地改它的 Markdown，点别处或按完成即重新渲染
+- 停笔约一秒**自动保存**，页脚会显示保存状态
 - 右上角按钮打开**大纲**，点标题跳到对应位置
 
 ## Markdown 小抄
@@ -265,6 +265,7 @@ pub enum Span {
     Italic(String),
     Code(String),
     Strike(String),
+    Highlight(String),
     Link { text: String, url: String },
 }
 
@@ -297,7 +298,25 @@ pub enum Block {
         spans: Vec<Span>,
         line: usize,
     },
+    Task {
+        checked: bool,
+        depth: u8,
+        spans: Vec<Span>,
+        line: usize,
+    },
+    Table {
+        header: Vec<Vec<Span>>,
+        aligns: Vec<u8>, // 0 左 1 中 2 右
+        rows: Vec<Vec<Vec<Span>>>,
+        line: usize,
+    },
     Rule {
+        line: usize,
+    },
+    /// 1.0.23 独占一行的图片 ![alt](path)，预览真渲染。
+    Image {
+        alt: String,
+        path: String,
         line: usize,
     },
 }
@@ -310,6 +329,9 @@ impl Block {
             | Block::Code { line, .. }
             | Block::ListItem { line, .. }
             | Block::Quote { line, .. }
+            | Block::Task { line, .. }
+            | Block::Table { line, .. }
+            | Block::Image { line, .. }
             | Block::Rule { line } => *line,
         }
     }
@@ -370,7 +392,8 @@ pub fn plain_inline(src: &str) -> String {
             | Span::Bold(t)
             | Span::Italic(t)
             | Span::Code(t)
-            | Span::Strike(t) => t,
+            | Span::Strike(t)
+            | Span::Highlight(t) => t,
             Span::Link { text, .. } => text,
         })
         .collect()
@@ -428,6 +451,17 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
                 if end > i + 2 {
                     flush(&mut buf, &mut spans);
                     spans.push(Span::Strike(chars[i + 2..end].iter().collect()));
+                    i = end + 2;
+                    continue;
+                }
+            }
+        }
+        // 高亮 ==…==（1.0.23）
+        if c == '=' && chars.get(i + 1) == Some(&'=') {
+            if let Some(end) = find_pair(&chars, i + 2, '=') {
+                if end > i + 2 {
+                    flush(&mut buf, &mut spans);
+                    spans.push(Span::Highlight(chars[i + 2..end].iter().collect()));
                     i = end + 2;
                     continue;
                 }
@@ -525,6 +559,18 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
+        // 图片独占一行 ![alt](path)（1.0.23）
+        if let Some((alt, path)) = parse_image_line(t.trim()) {
+            blocks.push(Block::Image { alt, path, line: i });
+            i += 1;
+            continue;
+        }
+        // 图片独占一行 ![alt](path)（1.0.23）
+        if let Some((alt, path)) = parse_image_line(t.trim()) {
+            blocks.push(Block::Image { alt, path, line: i });
+            i += 1;
+            continue;
+        }
         if let Some((level, text)) = atx_heading(t) {
             blocks.push(Block::Heading {
                 level,
@@ -553,7 +599,39 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
             i += 1;
             continue;
         }
+        // 表格：| a | b | 下一行 |---|---| 
+        if t.starts_with('|') && i + 1 < lines.len() && is_table_sep(lines[i + 1]) {
+            let header = split_row(t).iter().map(|c| parse_inline(c)).collect();
+            let aligns = split_row(lines[i + 1].trim())
+                .iter()
+                .map(|c| {
+                    let c = c.trim();
+                    if c.starts_with(':') && c.ends_with(':') { 1 } else if c.ends_with(':') { 2 } else { 0 }
+                })
+                .collect();
+            let start = i;
+            i += 2;
+            let mut rows = Vec::new();
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                rows.push(split_row(lines[i].trim()).iter().map(|c| parse_inline(c)).collect());
+                i += 1;
+            }
+            blocks.push(Block::Table { header, aligns, rows, line: start });
+            continue;
+        }
         if let Some((ordered, index, depth, content)) = list_item(raw) {
+            if !ordered {
+                if let Some(rest) = content.strip_prefix("[ ] ").or_else(|| content.strip_prefix("[x] ")).or_else(|| content.strip_prefix("[X] ")) {
+                    blocks.push(Block::Task {
+                        checked: !content.starts_with("[ ]"),
+                        depth,
+                        spans: parse_inline(rest),
+                        line: i,
+                    });
+                    i += 1;
+                    continue;
+                }
+            }
             blocks.push(Block::ListItem {
                 ordered,
                 index,
@@ -577,6 +655,7 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
                 || nt.starts_with('>')
                 || atx_heading(nt).is_some()
                 || list_item(next).is_some()
+                || nt.starts_with('|')
             {
                 break;
             }
@@ -589,6 +668,168 @@ pub fn parse_markdown(src: &str) -> Vec<Block> {
         });
     }
     blocks
+}
+
+
+/// 图片行判定：整行就是 ![alt](path)。
+pub fn parse_image_line(t: &str) -> Option<(String, String)> {
+    let rest = t.strip_prefix("![")?;
+    let close = rest.find("](")?;
+    let alt = &rest[..close];
+    let tail = &rest[close + 2..];
+    let path = tail.strip_suffix(')')?;
+    if path.is_empty() || path.contains(char::is_whitespace) { return None; }
+    Some((alt.to_string(), path.to_string()))
+}
+
+/// 1.0.23 插入图片：复制到笔记目录 assets/（重名加序号），
+/// 返回要插入的 Markdown（相对路径，笔记目录可整体搬走）。
+pub fn import_image_asset(notes_dir: &Path, src: &Path) -> std::io::Result<String> {
+    let assets = notes_dir.join("assets");
+    fs::create_dir_all(&assets)?;
+    let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("png");
+    let clean: String = stem.chars().map(|c| if c.is_alphanumeric() || c=='-' || c=='_' { c } else { '-' }).collect();
+    let clean = if clean.trim_matches('-').is_empty() { "image".to_string() } else { clean };
+    let mut name = format!("{clean}.{ext}");
+    let mut n = 1;
+    while assets.join(&name).exists() {
+        n += 1;
+        name = format!("{clean}-{n}.{ext}");
+    }
+    fs::copy(src, assets.join(&name))?;
+    Ok(format!("\n![{clean}](assets/{name})\n"))
+}
+
+fn split_row(line: &str) -> Vec<String> {
+    let t = line.trim().trim_matches('|');
+    t.split('|').map(|c| c.trim().to_string()).collect()
+}
+fn is_table_sep(line: &str) -> bool {
+    let t = line.trim();
+    t.starts_with('|') && t.contains('-') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+}
+
+/// 1.0.21 编辑变换（纯函数，工具栏/勾选/表格共用）。
+pub fn toggle_task(src: &str, line: usize) -> String {
+    let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+    if let Some(l) = lines.get_mut(line) {
+        if l.contains("- [ ] ") { *l = l.replacen("- [ ] ", "- [x] ", 1); }
+        else if l.contains("- [x] ") { *l = l.replacen("- [x] ", "- [ ] ", 1); }
+        else if l.contains("- [X] ") { *l = l.replacen("- [X] ", "- [ ] ", 1); }
+    }
+    let mut out = lines.join("\n");
+    if src.ends_with('\n') { out.push('\n'); }
+    out
+}
+pub fn word_count(src: &str) -> (usize, usize) {
+    let chars = src.chars().filter(|c| !c.is_whitespace()).count();
+    let words = src.split_whitespace().count();
+    (chars, words)
+}
+pub fn set_heading_line(src: &str, line: usize, level: u8) -> String {
+    let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+    if lines.is_empty() { lines.push(String::new()); }
+    let idx = line.min(lines.len() - 1);
+    let body = lines[idx].trim_start_matches('#').trim_start().to_string();
+    lines[idx] = if level == 0 { body } else { format!("{} {}", "#".repeat(level as usize), body) };
+    lines.join("\n")
+}
+pub fn find_replace_all(src: &str, find: &str, repl: &str) -> (String, usize) {
+    if find.is_empty() { return (src.to_string(), 0); }
+    let n = src.matches(find).count();
+    (src.replace(find, repl), n)
+}
+fn table_lines(src: &str, start: usize) -> Vec<String> {
+    src.lines().skip(start).take_while(|l| l.trim_start().starts_with('|')).map(|l| l.to_string()).collect()
+}
+fn rebuild_table(src: &str, start: usize, rows: Vec<Vec<String>>, aligns: &[u8]) -> String {
+    let old = table_lines(src, start).len();
+    let mut out: Vec<String> = src.lines().take(start).map(|l| l.to_string()).collect();
+    for (ri, row) in rows.iter().enumerate() {
+        out.push(format!("| {} |", row.join(" | ")));
+        if ri == 0 {
+            let sep: Vec<String> = (0..row.len()).map(|c| match aligns.get(c) { Some(1) => ":---:".into(), Some(2) => "---:".into(), _ => "---".into() }).collect();
+            out.push(format!("| {} |", sep.join(" | ")));
+        }
+    }
+    out.extend(src.lines().skip(start + old).map(|l| l.to_string()));
+    out.join("\n")
+}
+fn parse_table_raw(src: &str, start: usize) -> (Vec<Vec<String>>, Vec<u8>) {
+    let ls = table_lines(src, start);
+    if ls.len() < 2 { return (vec![], vec![]); }
+    let aligns = split_row(&ls[1]).iter().map(|c| { let c=c.trim(); if c.starts_with(':')&&c.ends_with(':'){1}else if c.ends_with(':'){2}else{0} }).collect();
+    let mut rows = vec![split_row(&ls[0])];
+    rows.extend(ls[2..].iter().map(|l| split_row(l)));
+    (rows, aligns)
+}
+/// row 0=表头，1..=数据行。
+pub fn table_set_cell(src: &str, start: usize, row: usize, col: usize, val: &str) -> String {
+    let (mut rows, aligns) = parse_table_raw(src, start);
+    if let Some(r) = rows.get_mut(row) {
+        if col < r.len() { r[col] = val.replace('|', "\\|"); }
+    }
+    rebuild_table(src, start, rows, &aligns)
+}
+pub fn table_add_col(src: &str, start: usize) -> String {
+    let (mut rows, mut aligns) = parse_table_raw(src, start);
+    for (i, r) in rows.iter_mut().enumerate() { r.push(if i == 0 { "新列".into() } else { String::new() }); }
+    aligns.push(0);
+    rebuild_table(src, start, rows, &aligns)
+}
+pub fn table_del_col(src: &str, start: usize, col: usize) -> String {
+    let (mut rows, mut aligns) = parse_table_raw(src, start);
+    if rows.first().map(|r| r.len()).unwrap_or(0) <= 1 { return src.to_string(); }
+    for r in rows.iter_mut() { if col < r.len() { r.remove(col); } }
+    if col < aligns.len() { aligns.remove(col); }
+    rebuild_table(src, start, rows, &aligns)
+}
+pub fn table_cycle_align(src: &str, start: usize, col: usize) -> String {
+    let (rows, mut aligns) = parse_table_raw(src, start);
+    if col < aligns.len() { aligns[col] = (aligns[col] + 1) % 3; }
+    rebuild_table(src, start, rows, &aligns)
+}
+pub fn table_add_row(src: &str, start: usize) -> String {
+    let (mut rows, aligns) = parse_table_raw(src, start);
+    let n = rows.first().map(|r| r.len()).unwrap_or(0);
+    rows.push(vec![String::new(); n]);
+    rebuild_table(src, start, rows, &aligns)
+}
+
+
+/// 1.0.24 合并即时编辑：每块的源码行范围 (start, end)（end 不含，
+/// 已去掉块间空行），与 parse_markdown 的块一一对应。点块编辑时
+/// 取这段原文，提交时整段替换，块外内容原样保留。
+pub fn block_ranges(src: &str) -> Vec<(usize, usize)> {
+    let blocks = parse_markdown(src);
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::with_capacity(blocks.len());
+    for (i, b) in blocks.iter().enumerate() {
+        let start = b.line();
+        let mut end = blocks.get(i + 1).map(|n| n.line()).unwrap_or(lines.len());
+        while end > start + 1 && lines.get(end - 1).map(|l| l.trim().is_empty()).unwrap_or(false) {
+            end -= 1;
+        }
+        out.push((start, end.max(start + 1)));
+    }
+    out
+}
+
+/// 把 [start,end) 行替换成 new_text（可多行；空 = 删掉该块）。
+pub fn replace_block(src: &str, start: usize, end: usize, new_text: &str) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    let start = start.min(lines.len());
+    let end = end.clamp(start, lines.len());
+    let mut out: Vec<String> = lines[..start].iter().map(|l| l.to_string()).collect();
+    let trimmed = new_text.trim_end_matches('\n');
+    if !trimmed.is_empty() {
+        out.extend(trimmed.lines().map(|l| l.to_string()));
+    }
+    out.extend(lines[end..].iter().map(|l| l.to_string()));
+    let mut text = out.join("\n");
+    if src.ends_with('\n') && !text.is_empty() { text.push('\n'); }
+    text
 }
 
 #[cfg(test)]
@@ -683,6 +924,20 @@ mod tests {
         assert!(autosave_due(Some(t0), t0 + Duration::from_secs(5), delay));
     }
 
+
+    #[test]
+    fn block_ranges_and_replace_for_merged_edit() {
+        let src = "# 标题\n\n第一段\n第二行\n\n- [ ] 任务\n\n```\ncode\n\nmore\n```\n\n| a |\n| --- |\n| 1 |\n";
+        let ranges = block_ranges(src);
+        assert_eq!(ranges, vec![(0,1),(2,4),(5,6),(7,12),(13,16)]);
+        let out = replace_block(src, 2, 4, "改过的段落");
+        assert!(out.contains("# 标题\n\n改过的段落\n\n- [ ] 任务"));
+        assert!(out.ends_with("| 1 |\n"));
+        let out = replace_block(src, 0, 1, "");
+        assert!(out.starts_with("\n第一段"));
+        assert_eq!(block_ranges(""), Vec::<(usize,usize)>::new());
+    }
+
     #[test]
     fn outline_skips_fences_and_strips_markup() {
         let src = "# 一级 **粗**\n\n```\n# 不是标题\n```\n\n## 二级\n### 三级 ###\n#没有空格不是标题\n####### 七个井号不是\n";
@@ -726,4 +981,39 @@ mod tests {
         // snake_case 不误伤
         assert_eq!(parse_inline("a_b_c"), vec![Span::Text("a_b_c".into())]);
     }
+
+    #[test]
+    fn task_table_and_edit_helpers() {
+        let src = "- [ ] 甲\n- [x] 乙\n\n| 名 | 值 |\n| :--- | ---: |\n| a | 1 |\n";
+        let blocks = parse_markdown(src);
+        assert!(matches!(blocks[0], Block::Task { checked: false, .. }));
+        assert!(matches!(blocks[1], Block::Task { checked: true, .. }));
+        assert!(matches!(&blocks[2], Block::Table { aligns, rows, .. } if aligns == &vec![0,2] && rows.len()==1));
+        assert!(toggle_task(src, 0).starts_with("- [x] 甲"));
+        assert!(toggle_task(src, 1).contains("- [ ] 乙"));
+        assert_eq!(set_heading_line("标题\n正文", 0, 2), "## 标题\n正文");
+        assert_eq!(set_heading_line("## 标题", 0, 0), "标题");
+        assert_eq!(find_replace_all("a a b", "a", "x"), ("x x b".into(), 2));
+        assert!(table_set_cell(src, 3, 1, 1, "2").contains("| a | 2 |"));
+        assert!(table_add_col(src, 3).contains("新列"));
+        assert!(!table_del_col(src, 3, 0).contains("| 名"));
+        assert!(table_cycle_align(src, 3, 0).contains(":---:"));
+        assert_eq!(word_count("你好 world"), (7, 2));
+    }
+    #[test]
+    fn image_line_highlight_and_asset_import() {
+        let blocks = parse_markdown("![图](assets/a.png)\n\n==重点== 和正文");
+        assert!(matches!(&blocks[0], Block::Image { alt, path, .. } if alt == "图" && path == "assets/a.png"));
+        assert!(matches!(&blocks[1], Block::Paragraph { spans, .. } if spans.iter().any(|x| matches!(x, Span::Highlight(t) if t == "重点"))));
+        assert_eq!(parse_image_line("x ![a](b.png)"), None);
+        let dir = temp_dir("img");
+        let src = dir.join("my pic.png");
+        fs::write(&src, b"png").unwrap();
+        let md = import_image_asset(&dir, &src).unwrap();
+        assert_eq!(md, "\n![my-pic](assets/my-pic.png)\n");
+        assert!(dir.join("assets/my-pic.png").exists());
+        let md2 = import_image_asset(&dir, &src).unwrap();
+        assert!(md2.contains("my-pic-2.png"));
+    }
+
 }

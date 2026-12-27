@@ -573,6 +573,7 @@ fn tooltip_style(_theme: &Theme) -> container::Style {
             width: 1.0,
             radius: 6.0.into(),
         },
+        shadow: iced::Shadow::default(),
         ..container::Style::default()
     }
 }
@@ -1840,12 +1841,26 @@ struct NotesUi {
     content: text_editor::Content,
     saved_text: String, // 上次落盘/读入的全文，dirty 由它与编辑器比对
     last_edit: Option<Instant>, // 最后一次编辑时刻（自动保存防抖）
-    source_mode: bool,  // true=源码编辑，false=预览（默认预览）
+    editing: Option<NoteBlockEdit>, // 1.0.24 正在原地编辑的块
     search: String,
     rename_target: Option<String>, // 正在重命名的文件名（弹窗开着）
     rename_text: String,
     delete_target: Option<String>, // 待确认删除的文件名（弹窗开着）
     status: String,     // 已保存 / 未保存 / 保存失败：…
+    find_open: bool,
+    find_text: String,
+    replace_text: String,
+    table_edit: Option<(usize, usize, usize, String)>, // 表起始行/行/列/编辑中文本
+    undo_stack: Vec<String>,
+    redo_stack: Vec<String>,
+    insert_open: bool, // 1.0.23 ⊕插入下拉菜单
+}
+
+/// 1.0.24 原地编辑中的一块：源码行范围 + 该块自己的编辑器。
+struct NoteBlockEdit {
+    start: usize,
+    end: usize,
+    content: text_editor::Content,
 }
 
 impl NotesUi {
@@ -1969,7 +1984,40 @@ fn nav_style(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             text_color: if active { p.primary } else { p.text },
             border: iced::Border {
                 radius: 8.0.into(),
+                width: 0.0,
                 ..Default::default()
+            },
+            // 1.0.22：普通图标键无阴影（阴影只给顶栏 >_ 默认定位键）。
+            shadow: iced::Shadow::default(),
+            ..Default::default()
+        }
+    }
+}
+
+/// 1.0.22：顶栏 >_ 新建本地终端默认定位键带阴影层（用户标注：
+/// 打开程序默认定位在这里、原本无阴影，加上）。静止弱底+投影，
+/// 悬浮底色加深、投影保留。
+fn top_add_style() -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme: &Theme, status: button::Status| {
+        let ext = theme.extended_palette();
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => {
+                ext.background.strong.color
+            }
+            _ => ext.background.weak.color,
+        };
+        button::Style {
+            background: Some(iced::Background::Color(bg)),
+            text_color: theme.palette().text,
+            border: iced::Border {
+                radius: 8.0.into(),
+                width: 0.0,
+                ..Default::default()
+            },
+            shadow: iced::Shadow {
+                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.28),
+                offset: iced::Vector::new(0.0, 2.0),
+                blur_radius: 6.0,
             },
             ..Default::default()
         }
@@ -2492,10 +2540,9 @@ enum Message {
     NoteNew,                   // 新建笔记并切到源码编辑
     NoteRefresh,               // 重读目录（外部改过文件时）
     NoteSearch(String),
-    NoteEdit(text_editor::Action),
-    NoteToggleSource(bool),    // true=源码 false=预览
-    NoteSave,                  // 手动保存（按钮 / ⌘S）
-    NoteAutosaveToggle(bool),
+    NoteBlockEdit(usize),      // 1.0.24 点块原地编辑（块起始行）
+    NoteBlockAction(text_editor::Action),
+    NoteBlockCommit,           // 提交块编辑并即时重渲染
     NoteOutlineToggle,
     NoteOutlineJump(usize),    // 大纲点击：源码行号
     NoteOpenLink(String),      // 预览里点链接
@@ -2506,6 +2553,20 @@ enum Message {
     NoteDeleteOpen(String),    // 打开删除确认（文件名）
     NoteDeleteConfirm,
     NoteDeleteCancel,
+    NoteToolbar(&'static str), // 1.0.21 工具栏动作
+    NoteStyle(String),
+    NoteFindToggle,
+    NoteFindText(String),
+    NoteReplaceText(String),
+    NoteReplaceAll,
+    NoteTaskToggle(usize),
+    NoteTableCell(usize, usize, usize, String),
+    NoteTableCellText(String),
+    NoteTableCellCommit,
+    NoteTableOp(&'static str, usize, usize), // op, 表起始行, 列
+    NoteInsertToggle,          // 1.0.23 ⊕插入下拉开关
+    NoteInsert(&'static str),  // 插入菜单项（点后关菜单）
+    NoteImagePicked(Option<PathBuf>),
     // ---- 钥匙串（0.13.0） ----
     KeychainSearch(String),
     KeychainSetupPw(String),
@@ -2539,7 +2600,6 @@ enum Message {
     CredKeyPathPicked(Option<std::path::PathBuf>),
     TermSshCredential(String), // 新建主机弹窗选的凭据 id（空=手动填写）
     SetNotesDir(String),
-    SetNotesDefaultView(String),
     SetNotesCodeFont(String),
 }
 
@@ -2574,12 +2634,19 @@ impl App {
                 content: text_editor::Content::new(),
                 saved_text: String::new(),
                 last_edit: None,
-                source_mode: false,
+                editing: None,
                 search: String::new(),
                 rename_target: None,
                 rename_text: String::new(),
                 delete_target: None,
                 status: "已保存".to_string(),
+                find_open: false,
+                find_text: String::new(),
+                replace_text: String::new(),
+                table_edit: None,
+                undo_stack: Vec::new(),
+                redo_stack: Vec::new(),
+                insert_open: false,
             },
             keychain: KeychainUi::default(),
             ext_browser: 0,
@@ -3046,14 +3113,14 @@ impl App {
                 self.term_poll_prompts();
                 // 笔记自动保存（0.11.0）：停笔约 800ms 后落盘，
                 // Tick 300ms 节拍问一次防抖判定。
-                if self.store.auth.notes_autosave
-                    && self.notes.dirty()
+                if (self.notes.dirty() || self.notes.editing.is_some())
                     && notes::autosave_due(
                         self.notes.last_edit,
                         Instant::now(),
                         Duration::from_millis(800),
                     )
                 {
+                    self.notes_commit_block();
                     self.notes_save();
                 }
                 // 跟随系统外观时每秒复查系统明暗（0.10.5），变了
@@ -3914,11 +3981,6 @@ impl App {
             }
             Message::SetNotesDir(v) => {
                 self.settings_draft.notes_dir = v;
-                self.apply_settings();
-                Task::none()
-            }
-            Message::SetNotesDefaultView(v) => {
-                self.settings_draft.notes_default_view = v;
                 self.apply_settings();
                 Task::none()
             }
@@ -5572,6 +5634,7 @@ impl App {
                             // ⌘S 保存笔记（只在笔记页；终端里 Ctrl+S
                             // 是 XOFF 流控，画布已放行到这里也不能抢）。
                             if self.page == Page::Notes && !modal_open {
+                                self.notes_commit_block();
                                 self.notes_save();
                             }
                             return Task::none();
@@ -5809,7 +5872,7 @@ impl App {
                     Ok(file) => {
                         self.notes_reload();
                         self.notes_select(&file);
-                        self.notes.source_mode = true;
+                        self.notes_start_block(0);
                     }
                     Err(e) => self.notes.status = format!("新建失败：{e}"),
                 }
@@ -5840,35 +5903,28 @@ impl App {
                 self.notes.search = q;
                 Task::none()
             }
-            Message::NoteEdit(action) => {
-                let is_edit = matches!(action, text_editor::Action::Edit(_));
-                self.notes.content.perform(action);
-                if is_edit {
-                    self.notes.last_edit = Some(Instant::now());
-                    self.notes.status = if self.store.auth.notes_autosave {
-                        "未保存".to_string()
-                    } else {
-                        "未保存（点保存或 ⌘S）".to_string()
-                    };
+            Message::NoteBlockEdit(start) => {
+                self.notes_start_block(start);
+                iced::widget::operation::focus(iced::widget::Id::new("note-block-editor"))
+            }
+            Message::NoteBlockAction(action) => {
+                let enter = matches!(action, text_editor::Action::Edit(text_editor::Edit::Enter));
+                let single = self.notes.editing.as_ref()
+                    .map(|e| !e.content.text().contains('\n')).unwrap_or(false);
+                if enter && single {
+                    self.notes_commit_block();
+                } else if let Some(e) = &mut self.notes.editing {
+                    let is_edit = matches!(action, text_editor::Action::Edit(_));
+                    e.content.perform(action);
+                    if is_edit {
+                        self.notes.last_edit = Some(Instant::now());
+                        self.notes.status = "保存中…".to_string();
+                    }
                 }
                 Task::none()
             }
-            Message::NoteToggleSource(source) => {
-                self.notes.source_mode = source;
-                Task::none()
-            }
-            Message::NoteSave => {
-                self.notes_save();
-                Task::none()
-            }
-            Message::NoteAutosaveToggle(on) => {
-                let mut auth = self.store.auth.clone();
-                auth.notes_autosave = on;
-                self.store.set_auth(auth);
-                if on {
-                    // 打开自动保存时把手头未保存的立刻落盘。
-                    self.notes_flush();
-                }
+            Message::NoteBlockCommit => {
+                self.notes_commit_block();
                 Task::none()
             }
             Message::NoteOutlineToggle => {
@@ -5952,6 +6008,77 @@ impl App {
                 self.notes.delete_target = None;
                 Task::none()
             }
+            Message::NoteToolbar(act) => { self.notes_toolbar(act); Task::none() }
+            Message::NoteInsertToggle => { self.notes.insert_open = !self.notes.insert_open; Task::none() }
+            Message::NoteInsert(act) => {
+                self.notes.insert_open = false;
+                if act == "image" {
+                    Task::perform(
+                        rfd::AsyncFileDialog::new()
+                            .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+                            .pick_file(),
+                        |h| Message::NoteImagePicked(h.map(|h| h.path().to_path_buf())),
+                    )
+                } else {
+                    self.notes_toolbar(act);
+                    Task::none()
+                }
+            }
+            Message::NoteImagePicked(path) => {
+                if let Some(src) = path {
+                    match notes::import_image_asset(&self.notes_dir_path(), &src) {
+                        Ok(md) => self.notes_insert(&md),
+                        Err(e) => self.notes.status = format!("插入图片失败：{e}"),
+                    }
+                }
+                Task::none()
+            }
+            Message::NoteStyle(v) => {
+                let level = match v.as_str() { "H1"=>1,"H2"=>2,"H3"=>3,"H4"=>4,"H5"=>5,"H6"=>6,_=>0 };
+                let line = self.notes.editing.as_ref()
+                    .map(|e| e.start + e.content.cursor().position.line).unwrap_or(0);
+                self.notes_commit_block();
+                self.notes_apply(notes::set_heading_line(&self.notes.content.text(), line, level));
+                Task::none()
+            }
+            Message::NoteFindToggle => { self.notes.find_open = !self.notes.find_open; Task::none() }
+            Message::NoteFindText(v) => { self.notes.find_text = v; Task::none() }
+            Message::NoteReplaceText(v) => { self.notes.replace_text = v; Task::none() }
+            Message::NoteReplaceAll => {
+                let (out, n) = notes::find_replace_all(&self.notes.content.text(), &self.notes.find_text.clone(), &self.notes.replace_text.clone());
+                if n > 0 { self.notes_apply(out); }
+                self.notes.status = format!("已替换 {n} 处");
+                Task::none()
+            }
+            Message::NoteTaskToggle(line) => {
+                self.notes_apply(notes::toggle_task(&self.notes.content.text(), line));
+                Task::none()
+            }
+            Message::NoteTableCell(start, row, col, val) => {
+                self.notes.table_edit = Some((start, row, col, val));
+                Task::none()
+            }
+            Message::NoteTableCellText(v) => {
+                if let Some(e) = &mut self.notes.table_edit { e.3 = v; }
+                Task::none()
+            }
+            Message::NoteTableCellCommit => {
+                if let Some((start, row, col, val)) = self.notes.table_edit.take() {
+                    self.notes_apply(notes::table_set_cell(&self.notes.content.text(), start, row, col, &val));
+                }
+                Task::none()
+            }
+            Message::NoteTableOp(op, start, col) => {
+                let src = self.notes.content.text();
+                let out = match op {
+                    "add_col" => notes::table_add_col(&src, start),
+                    "del_col" => notes::table_del_col(&src, start, col),
+                    "align" => notes::table_cycle_align(&src, start, col),
+                    _ => notes::table_add_row(&src, start),
+                };
+                self.notes_apply(out);
+                Task::none()
+            }
         }
     }
 
@@ -5976,8 +6103,6 @@ impl App {
         }
         self.notes.loaded = true;
         self.notes.loaded_dir = dir;
-        // 首次打开（或换目录后）按设置里的默认视图。
-        self.notes.source_mode = self.store.auth.notes_default_view == "source";
         let _ = notes::ensure_seed(&self.notes_dir_path());
         self.notes_reload();
         if self.notes.selected.is_none() {
@@ -6036,35 +6161,180 @@ impl App {
 
     /// 有未保存改动就落盘（切笔记/新建/刷新/重命名前调用）。
     fn notes_flush(&mut self) {
+        self.notes_commit_block();
         if self.notes.dirty() {
             self.notes_save();
         }
     }
 
+    /// 1.0.21 工具栏/表格变换统一入口：入撤销栈、换内容、标脏。
+    fn notes_apply(&mut self, new_text: String) {
+        self.notes.editing = None;
+        let old = self.notes.content.text();
+        if old == new_text { return; }
+        self.notes.undo_stack.push(old);
+        if self.notes.undo_stack.len() > 100 { self.notes.undo_stack.remove(0); }
+        self.notes.redo_stack.clear();
+        self.notes.content = text_editor::Content::with_text(&new_text);
+        self.notes.last_edit = Some(Instant::now());
+        self.notes.status = "保存中…".to_string();
+    }
+
+    fn notes_toolbar(&mut self, act: &str) {
+        if matches!(act, "undo" | "redo") { self.notes_commit_block(); }
+        let src = self.notes.content.text();
+        match act {
+            "undo" => {
+                if let Some(prev) = self.notes.undo_stack.pop() {
+                    self.notes.redo_stack.push(src);
+                    self.notes.content = text_editor::Content::with_text(&prev);
+                    self.notes.last_edit = Some(Instant::now());
+                }
+            }
+            "redo" => {
+                if let Some(next) = self.notes.redo_stack.pop() {
+                    self.notes.undo_stack.push(src);
+                    self.notes.content = text_editor::Content::with_text(&next);
+                    self.notes.last_edit = Some(Instant::now());
+                }
+            }
+            "bold" => self.notes_wrap("**", "**", "粗体"),
+            "italic" => self.notes_wrap("*", "*", "斜体"),
+            "strike" => self.notes_wrap("~~", "~~", "删除线"),
+            "highlight" => self.notes_wrap("==", "==", "高亮"),
+            "code" => self.notes_wrap("`", "`", "代码"),
+            "link" => self.notes_wrap("[", "](https://)", "链接文字"),
+            "ul" => self.notes_line_prefix("- "),
+            "ol" => self.notes_line_prefix("1. "),
+            "task" => self.notes_line_prefix("- [ ] "),
+            "quote" => self.notes_line_prefix("> "),
+            "table" => self.notes_insert("\n| 列1 | 列2 | 列3 |\n| --- | :---: | ---: |\n|  |  |  |\n"),
+            "codeblock" => self.notes_insert("\n```\n代码\n```\n"),
+            "hr" => self.notes_insert("\n---\n"),
+            "formula" => self.notes_insert("$公式$"),
+            "formula_block" => self.notes_insert("\n$$\n公式\n$$\n"),
+            "mermaid" => self.notes_insert("\n```mermaid\ngraph TD\n  A --> B\n```\n"),
+            "flowchart" => self.notes_insert("\n```mermaid\nflowchart TD\n  开始 --> 判断{条件} --> 结束\n```\n"),
+            _ => {}
+        }
+    }
+
+    fn notes_wrap(&mut self, pre: &str, post: &str, placeholder: &str) {
+        if self.notes.editing.is_none() {
+            let first = notes::block_ranges(&self.notes.content.text()).first().map(|r| r.0).unwrap_or(0);
+            self.notes_start_block(first);
+        }
+        let Some(e) = &mut self.notes.editing else { return };
+        let sel = e.content.selection().unwrap_or_default();
+        let inner = if sel.is_empty() { placeholder.to_string() } else { sel };
+        e.content.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+            format!("{pre}{inner}{post}").into(),
+        )));
+        self.notes.last_edit = Some(Instant::now());
+        self.notes.status = "保存中…".to_string();
+    }
+
+    fn notes_insert(&mut self, snippet: &str) {
+        // 1.0.24：正在编辑块就插进块里；否则追加到文末并
+        // 直接打开那一块原地编辑（插入即见、即改）。
+        if let Some(e) = &mut self.notes.editing {
+            e.content.perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                snippet.to_string().into(),
+            )));
+            self.notes.last_edit = Some(Instant::now());
+            self.notes.status = "保存中…".to_string();
+            return;
+        }
+        let mut text = self.notes.content.text();
+        if !text.is_empty() && !text.ends_with("\n\n") {
+            text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+        }
+        let start = text.lines().count();
+        text.push_str(snippet.trim_start_matches('\n'));
+        self.notes_apply(text);
+        self.notes_start_block(start);
+    }
+
+    /// 1.0.24 点块原地编辑：先提交上一块，再把该块源码
+    /// 放进块编辑器（空笔记 start=0 建第一块）。
+    fn notes_start_block(&mut self, start: usize) {
+        self.notes_commit_block();
+        if start == usize::MAX {
+            let mut text = self.notes.content.text();
+            if !text.is_empty() && !text.ends_with("\n\n") {
+                text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+                self.notes_apply(text.clone());
+            }
+            let n = text.lines().count();
+            self.notes.editing = Some(NoteBlockEdit {
+                start: n, end: n, content: text_editor::Content::new(),
+            });
+            return;
+        }
+        let src = self.notes.content.text();
+        let ranges = notes::block_ranges(&src);
+        let lines: Vec<&str> = src.lines().collect();
+        if let Some(&(bs, be)) = ranges.iter().find(|(bs, _)| *bs == start) {
+            self.notes.editing = Some(NoteBlockEdit {
+                start: bs,
+                end: be,
+                content: text_editor::Content::with_text(&lines[bs..be].join("\n")),
+            });
+        } else if ranges.is_empty() {
+            self.notes.editing = Some(NoteBlockEdit {
+                start: 0,
+                end: 0,
+                content: text_editor::Content::new(),
+            });
+        }
+    }
+
+    /// 提交块编辑：整段替换回全文并即时重渲染；有改动标脏
+    /// 走自动保存防抖。没在编辑时空操作。
+    fn notes_commit_block(&mut self) {
+        let Some(e) = self.notes.editing.take() else { return };
+        let new_text = e.content.text();
+        let src = self.notes.content.text();
+        let out = notes::replace_block(&src, e.start, e.end, &new_text);
+        if out != src {
+            self.notes_apply(out);
+            self.notes.status = "保存中…".to_string();
+        }
+    }
+
+    fn notes_line_prefix(&mut self, prefix: &str) {
+        if self.notes.editing.is_none() {
+            let first = notes::block_ranges(&self.notes.content.text()).first().map(|r| r.0).unwrap_or(0);
+            self.notes_start_block(first);
+        }
+        let Some(e) = &self.notes.editing else { return };
+        let line = e.start + e.content.cursor().position.line;
+        self.notes_commit_block();
+        let src = self.notes.content.text();
+        let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+        if lines.is_empty() { lines.push(String::new()); }
+        let idx = line.min(lines.len() - 1);
+        if let Some(rest) = lines[idx].strip_prefix(prefix) {
+            lines[idx] = rest.to_string();
+        } else {
+            lines[idx] = format!("{prefix}{}", lines[idx]);
+        }
+        self.notes_apply(lines.join("\n"));
+    }
+
     /// 大纲点击：源码模式把光标移到标题行；预览模式按块高估算
     /// 滚动位置（标题块之前的块高累加，估算口径与渲染一致）。
     fn notes_outline_jump(&mut self, line: usize) -> Task<Message> {
-        if self.notes.source_mode {
-            self.notes.content.move_to(text_editor::Cursor {
-                position: text_editor::Position { line, column: 0 },
-                selection: None,
-            });
-            return Task::none();
-        }
+        self.notes_commit_block();
         let blocks = notes::parse_markdown(&self.notes.content.text());
         let mut y = 0.0f32;
         for block in &blocks {
-            if block.line() >= line {
-                break;
-            }
+            if block.line() >= line { break; }
             y += md_block_height(block);
         }
         iced::widget::operation::scroll_to(
             iced::widget::Id::new("notes-preview"),
-            scrollable::AbsoluteOffset {
-                x: Some(0.0),
-                y: Some(y),
-            },
+            scrollable::AbsoluteOffset { x: Some(0.0), y: Some(y) },
         )
     }
 
@@ -6462,7 +6732,7 @@ impl App {
         let tool = self.tool();
         let mut col = column![].spacing(0).height(Fill);
         // 终端工具的会话标签在标题栏里，工作区不再重复标签栏；
-        // 笔记页自带顶栏（源码/预览/自动保存/大纲），同样不重复。
+        // 笔记页自带工具栏，同样不重复。
         if tool != Tool::Terminal && tool != Tool::Notes && tool != Tool::Keychain {
             col = col.push(self.workspace_tabbar());
             col = col.push(self.workspace_toolbar());
@@ -6726,56 +6996,10 @@ impl App {
         .into()
     }
 
-    /// 笔记页（0.11.0）：顶栏（预览/源码分段 + 保存状态 +
-    /// 自动保存开关 + 保存 + 大纲键）+ 编辑/预览区 + 大纲面板。
+    /// 笔记页（1.0.24 合并即时编辑，照 WPS/飞书）：无顶栏
+    /// 分段/保存键，工具栏图标排 + 单一渲染面点块原地编辑，
+    /// 自动保存恒开，状态在页脚。
     fn notes_page(&self) -> Element<'_, Message> {
-        let dirty = self.notes.dirty();
-        let seg = |label: &'static str, active: bool, msg: Message| -> Element<'_, Message> {
-            let btn = button(text(label).size(12)).padding([5, 12]).on_press(msg);
-            if active {
-                btn.style(button::primary).into()
-            } else {
-                btn.style(ghost_style).into()
-            }
-        };
-        let header = container(
-            row![
-                seg("所见即所得", !self.notes.source_mode, Message::NoteToggleSource(false)),
-                seg("源码", self.notes.source_mode, Message::NoteToggleSource(true)),
-                text(&self.notes.status).size(12),
-                space::horizontal(),
-                toggler(self.store.auth.notes_autosave)
-                    .label("自动保存")
-                    .size(16)
-                    .text_size(12)
-                    .on_toggle(Message::NoteAutosaveToggle),
-                button(text("保存").size(12))
-                    .padding([5, 12])
-                    .style(ghost_style)
-                    .on_press_maybe(dirty.then_some(Message::NoteSave)),
-                tip_text(
-                    button(container(icon(Icon::Outline, 16.0)).padding(2))
-                        .padding([4, 6])
-                        .style(if self.store.auth.notes_outline_open {
-                            button::primary
-                        } else {
-                            button::text
-                        })
-                        .on_press(Message::NoteOutlineToggle),
-                    "大纲",
-                ),
-            ]
-            .spacing(8)
-            .align_y(iced::alignment::Vertical::Center),
-        )
-        .width(Fill)
-        .padding([8, 12])
-        .style(|theme: &Theme| container::Style {
-            background: Some(iced::Background::Color(
-                theme.extended_palette().background.weak.color,
-            )),
-            ..Default::default()
-        });
         let body: Element<'_, Message> = if self.notes.selected.is_none() {
             center(
                 column![
@@ -6795,19 +7019,6 @@ impl App {
             .width(Fill)
             .height(Fill)
             .into()
-        } else if self.notes.source_mode {
-            container(
-                text_editor(&self.notes.content)
-                    .font(mono_font_named(&self.store.auth.notes_code_font))
-                    .on_action(Message::NoteEdit)
-                    .placeholder("用 Markdown 写点什么…")
-                    .height(Fill)
-                    .padding([10, 12]),
-            )
-            .width(Fill)
-            .height(Fill)
-            .padding([8, 8])
-            .into()
         } else {
             self.notes_preview()
         };
@@ -6815,30 +7026,205 @@ impl App {
         if self.store.auth.notes_outline_open {
             main_row = main_row.push(self.notes_outline_panel());
         }
-        column![header, main_row].spacing(0).height(Fill).into()
+        // 1.0.23 工具栏照云文档截图：纯图标排（悬停出说明），
+        // 插入项收进 ⊕插入 下拉，点开才显示，不再一排铺开。
+        let tb = |glyph: &'static str, tip_s: &'static str, act: &'static str| -> Element<'_, Message> {
+            tip_text(
+                button(text(glyph).size(14)).padding([4, 7]).style(ghost_style)
+                    .on_press(Message::NoteToolbar(act)),
+                tip_s,
+            )
+        };
+        let sep = || -> Element<'_, Message> {
+            container(text(""))
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(18.0))
+                .style(|theme: &Theme| container::Style {
+                    background: Some(iced::Background::Color(
+                        theme.extended_palette().background.strong.color,
+                    )),
+                    ..Default::default()
+                })
+                .into()
+        };
+        let styles: Vec<String> = ["T 正文","H1","H2","H3","H4","H5","H6"].iter().map(|x| x.to_string()).collect();
+        let toolbar = container(row![
+            tb("↩", "撤销", "undo"), tb("↪", "重做", "redo"), sep(),
+            pick_list(styles, Some("T 正文".to_string()), Message::NoteStyle)
+                .text_size(12.5).padding([4, 8]).width(Length::Fixed(86.0)),
+            tb("B", "粗体", "bold"), tb("I", "斜体", "italic"),
+            tb("S̶", "删除线", "strike"),
+            tip_text(
+                button(container(text("A").size(13)).padding([0, 3]).style(|_t: &Theme| container::Style {
+                    background: Some(iced::Background::Color(iced::Color::from_rgb(1.0, 0.92, 0.45))),
+                    border: iced::Border { radius: 2.0.into(), ..Default::default() },
+                    ..Default::default()
+                })).padding([4, 6]).style(ghost_style).on_press(Message::NoteToolbar("highlight")),
+                "高亮",
+            ),
+            tb("</>", "行内代码", "code"),
+            tip_text(
+                button(container(icon(Icon::Link, 15.0)).padding(1)).padding([4, 7])
+                    .style(ghost_style).on_press(Message::NoteToolbar("link")),
+                "超链接",
+            ),
+            sep(),
+            tb("•≡", "无序列表", "ul"), tb("1≡", "有序列表", "ol"), tb("☑", "任务列表", "task"),
+            space::horizontal(),
+            button(row![text("⊕").size(14), text("插入").size(12.5)].spacing(4)
+                .align_y(iced::alignment::Vertical::Center))
+                .padding([4, 10])
+                .style(if self.notes.insert_open { button::primary } else { ghost_style })
+                .on_press(Message::NoteInsertToggle),
+            tip_text(
+                button(container(icon(Icon::Search, 15.0)).padding(1)).padding([4, 7])
+                    .style(if self.notes.find_open { button::primary } else { ghost_style })
+                    .on_press(Message::NoteFindToggle),
+                "查找/替换",
+            ),
+            tip_text(
+                button(container(icon(Icon::Outline, 15.0)).padding(1)).padding([4, 7])
+                    .style(if self.store.auth.notes_outline_open { button::primary } else { ghost_style })
+                    .on_press(Message::NoteOutlineToggle),
+                "大纲",
+            ),
+        ].spacing(3).align_y(iced::alignment::Vertical::Center))
+        .width(Fill).padding([6, 12]);
+        // ⊕插入 下拉菜单（浮层，点项插入并关闭；再点 ⊕ 关闭）
+        let insert_menu: Element<'_, Message> = if self.notes.insert_open {
+            let item = |glyph: &'static str, label: &'static str, act: &'static str| -> Element<'_, Message> {
+                button(row![text(glyph).size(13).width(Length::Fixed(22.0)), text(label).size(12.5)]
+                    .spacing(6).align_y(iced::alignment::Vertical::Center))
+                    .width(Fill).padding([7, 12]).style(button::text)
+                    .on_press(Message::NoteInsert(act)).into()
+            };
+            container(column![
+                item("▣", "图片", "image"),
+                item("▦", "表格", "table"),
+                item("{}", "代码块", "codeblock"),
+                item("❝", "引用", "quote"),
+                item("↗", "超链接", "link"),
+                item("—", "分隔线", "hr"),
+                item("fx", "行内公式", "formula"),
+                item("fx", "公式块", "formula_block"),
+                item("◇", "Mermaid 图表", "mermaid"),
+                item("⧉", "流程图", "flowchart"),
+            ].spacing(0))
+            .width(Length::Fixed(190.0))
+            .padding([6, 0])
+            .style(|theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(
+                    theme.extended_palette().background.base.color,
+                )),
+                border: iced::Border {
+                    color: theme.extended_palette().background.strong.color,
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                shadow: iced::Shadow {
+                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.22),
+                    offset: iced::Vector::new(0.0, 4.0),
+                    blur_radius: 14.0,
+                },
+                ..Default::default()
+            })
+            .into()
+        } else {
+            space::vertical().height(Length::Fixed(0.0)).into()
+        };
+        let find_bar: Element<'_, Message> = if self.notes.find_open {
+            let hits = if self.notes.find_text.is_empty() { 0 } else { self.notes.content.text().matches(&self.notes.find_text).count() };
+            container(row![
+                text_input("查找", &self.notes.find_text).on_input(Message::NoteFindText).padding(INPUT_PADDING).width(Length::Fixed(200.0)),
+                text(format!("{hits} 处")).size(12),
+                text_input("替换为", &self.notes.replace_text).on_input(Message::NoteReplaceText).padding(INPUT_PADDING).width(Length::Fixed(200.0)),
+                button(text("全部替换").size(12)).padding([5, 12]).style(button::primary).on_press(Message::NoteReplaceAll),
+            ].spacing(8).align_y(iced::alignment::Vertical::Center)).width(Fill).padding([6, 12]).into()
+        } else { space::vertical().height(Length::Fixed(0.0)).into() };
+        let (chars, words) = notes::word_count(&self.notes.content.text());
+        let footer = container(row![
+            text(format!("字数 {chars} · 词 {words}")).size(11),
+            space::horizontal(),
+            text(&self.notes.status).size(11),
+        ].align_y(iced::alignment::Vertical::Center))
+            .width(Fill).padding([4, 12]);
+        let page = column![toolbar, find_bar, main_row, footer].spacing(0).height(Fill);
+        if self.notes.insert_open {
+            stack![
+                page,
+                container(insert_menu).width(Fill).height(Fill)
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .padding(iced::Padding { top: 48.0, right: 52.0, bottom: 0.0, left: 0.0 }),
+            ].into()
+        } else {
+            page.into()
+        }
     }
 
-    /// 笔记预览：自写 Markdown 块渲染（标题/段落/列表/引用/
-    /// 代码块/分隔线 + 行内粗斜码链接）。
+    /// 1.0.24 合并面：块即时渲染，点块原地编辑其 Markdown，
+    /// 提交（回车单行/点别块/完成/停笔自动保存）后即时重渲染。
+    /// 表格点单元格编辑、任务勾选框可点（不进块编辑）。
     fn notes_preview(&self) -> Element<'_, Message> {
         let blocks = notes::parse_markdown(&self.notes.content.text());
         let mut col = column![].spacing(MD_BLOCK_SPACING);
-        if blocks.is_empty() {
-            col = col.push(text("（空笔记，点「源码」开始写）").size(13));
+        if blocks.is_empty() && self.notes.editing.is_none() {
+            col = col.push(
+                mouse_area(text("点这里开始写…").size(13))
+                    .on_press(Message::NoteBlockEdit(0)),
+            );
         }
         for block in &blocks {
-            col = col.push(md_block_element(block, mono_font_named(&self.store.auth.notes_code_font)));
+            let line = block.line();
+            if let Some(e) = &self.notes.editing {
+                if e.start == line {
+                    col = col.push(self.note_block_editor(e));
+                    continue;
+                }
+            }
+            let el = md_block_element(block, mono_font_named(&self.store.auth.notes_code_font), &self.notes.table_edit, &self.notes_dir_path());
+            // 表格/任务自带可点控件，整块点击会抢勾选与单元格，
+            // 故这两类不包点击层（单元格/勾选本身就是原地编辑）。
+            let el: Element<'_, Message> = match block {
+                MdBlock::Table { .. } | MdBlock::Task { .. } => el,
+                _ => mouse_area(el).on_press(Message::NoteBlockEdit(line)).into(),
+            };
+            col = col.push(el);
         }
-        // 双击预览切到源码编辑（所见即所得是渲染预览，
-        // 不是原地编辑；链接单击照常打开）。
-        mouse_area(
-            scrollable(container(col).width(Fill).padding([14, 18]))
-                .id(iced::widget::Id::new("notes-preview"))
-                .width(Fill)
-                .height(Fill),
-        )
-        .on_double_click(Message::NoteToggleSource(true))
-        .into()
+        // 空笔记编辑中的第一块
+        if blocks.is_empty() {
+            if let Some(e) = &self.notes.editing {
+                col = col.push(self.note_block_editor(e));
+            }
+        }
+        // 文末点空白处追加新块
+        col = col.push(
+            mouse_area(container(text("").size(13)).width(Fill).height(Length::Fixed(36.0)))
+                .on_press(Message::NoteBlockEdit(usize::MAX)),
+        );
+        scrollable(container(col).width(Fill).padding([14, 18]))
+            .id(iced::widget::Id::new("notes-preview"))
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    fn note_block_editor<'a>(&'a self, e: &'a NoteBlockEdit) -> Element<'a, Message> {
+        let lines = e.content.text().lines().count().max(1);
+        let h = (lines as f32 * 19.0 + 18.0).clamp(38.0, 320.0);
+        column![
+            text_editor(&e.content)
+                .id(iced::widget::Id::new("note-block-editor"))
+                .font(mono_font_named(&self.store.auth.notes_code_font))
+                .on_action(Message::NoteBlockAction)
+                .placeholder("用 Markdown 写…（# 标题、- 列表、- [ ] 任务）")
+                .height(Length::Fixed(h))
+                .padding([8, 10]),
+            row![
+                space::horizontal(),
+                button(text("完成").size(11.5)).padding([3, 10]).style(ghost_style)
+                    .on_press(Message::NoteBlockCommit),
+            ],
+        ].spacing(2).into()
     }
 
     /// 大纲面板（0.11.0）：标题按级别缩进，点一条跳过去；
@@ -12081,7 +12467,7 @@ impl App {
                 button(icon(Icon::Terminal, 14.0))
                     .on_press(Message::TermNewLocal)
                     .padding([4, 10])
-                    .style(nav_style(false)),
+                    .style(top_add_style()),
                 text(format!("新建本地终端 {}T", cmd_key_label())).size(12),
                 tooltip::Position::Bottom,
             )
@@ -12091,21 +12477,8 @@ impl App {
             // 右端：文件传输面板开关 + 断开（活动会话是 SSH 时）。
             // 开关纯图标（0.9.4 tooltip 规矩），展开态图标走强调色、
             // 按钮底色高亮，一眼看出面板开着。
-            let panel_open = self.term.sftp_panel_open;
-            let files_btn = tooltip(
-                button(if panel_open {
-                    icon_accent(Icon::FileTransfer, 16.0)
-                } else {
-                    icon(Icon::FileTransfer, 16.0)
-                })
-                .on_press(Message::TermSftpToggle)
-                .padding([4, 10])
-                .style(nav_style(panel_open)),
-                text(format!("文件传输 {}6", cmd_key_label())).size(12),
-                tooltip::Position::Bottom,
-            )
-            .style(tooltip_style);
-            let mut right = row![files_btn]
+            // 1.0.22：SFTP 键移到顶栏最右端（见下方，与右列对齐）。
+            let mut right = row![]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center);
             let active_is_ssh = self
@@ -12140,7 +12513,31 @@ impl App {
             bar = bar.push(right);
         }
         bar = bar.push(drag_spacer);
+        if self.page == Page::Terminal {
+            // 1.0.22：SFTP 键与隐藏键同行（顶栏行高）、右端与下方
+            // 右边缘图标列同 x 垂直并列；换双向传输图标（原文件夹）。
+            let panel_open = self.term.sftp_panel_open;
+            bar = bar.push(
+                tooltip(
+                    button(if panel_open {
+                        icon_accent(Icon::Transfer, 15.0)
+                    } else {
+                        icon(Icon::Transfer, 15.0)
+                    })
+                    .padding(5)
+                    .style(nav_style(panel_open))
+                    .on_press(Message::TermSftpToggle),
+                    text(format!("SFTP 文件传输 {}6", cmd_key_label())).size(12),
+                    tooltip::Position::Bottom,
+                )
+                .style(tooltip_style),
+            );
+        }
         container(bar)
+            .padding(iced::Padding {
+                right: 6.0,
+                ..iced::Padding::ZERO
+            })
             .width(Fill)
             .height(Length::Fixed(TITLE_BAR_H))
             .into()
@@ -14915,22 +15312,10 @@ impl App {
             .find(|o| o.trim_end_matches("（未安装）") == draft.notes_code_font)
             .cloned()
             .unwrap_or_else(|| draft.notes_code_font.clone());
-        let view_seg = self.settings_segmented(vec![
-            (
-                "所见即所得".to_string(),
-                draft.notes_default_view != "source",
-                Message::SetNotesDefaultView("preview".to_string()),
-            ),
-            (
-                "Markdown 源码".to_string(),
-                draft.notes_default_view == "source",
-                Message::SetNotesDefaultView("source".to_string()),
-            ),
-        ]);
         column![
             self.settings_card(
                 "笔记路径",
-                Some("笔记以 .md 文件存在这个目录，一篇一个文件。留空 = ~/.hapcd/notes。改完下次打开笔记页生效（未保存的先落盘再切换）。"),
+                Some("笔记以 .md 文件存在这个目录，一篇一个文件。留空 = ~/.hapcd/notes。改完下次打开笔记页生效（自动保存先落盘再切换）。"),
                 row![
                     text_input("~/.hapcd/notes", &draft.notes_dir)
                         .on_input(Message::SetNotesDir)
@@ -14947,13 +15332,8 @@ impl App {
                 .into(),
             ),
             self.settings_card(
-                "笔记默认视图",
-                Some("打开笔记页时先用哪种视图；页内切换不影响这个设置。所见即所得是渲染预览，双击预览切到源码编辑。"),
-                view_seg,
-            ),
-            self.settings_card(
                 "Markdown 代码字体",
-                Some("预览里的行内代码、代码块和源码编辑器用这个字体。标「未安装」的选了也会回退到系统字体。"),
+                Some("正文里的行内代码、代码块和块编辑器用这个字体。标「未安装」的选了也会回退到系统字体。"),
                 column![
                     pick_list(font_options, Some(font_selected), |v: String| {
                         Message::SetNotesCodeFont(
@@ -16122,7 +16502,8 @@ fn md_block_height(block: &MdBlock) -> f32 {
                     | MdSpan::Bold(t)
                     | MdSpan::Italic(t)
                     | MdSpan::Code(t)
-                    | MdSpan::Strike(t) => t.chars().count(),
+                    | MdSpan::Strike(t)
+                    | MdSpan::Highlight(t) => t.chars().count(),
                     MdSpan::Link { text, .. } => text.chars().count(),
                 })
                 .sum();
@@ -16130,7 +16511,10 @@ fn md_block_height(block: &MdBlock) -> f32 {
         }
         MdBlock::Code { text, .. } => (text.lines().count().max(1) as f32) * 18.0 + 16.0,
         MdBlock::ListItem { .. } | MdBlock::Quote { .. } => 20.0,
+        MdBlock::Task { .. } => 20.0,
+        MdBlock::Table { rows, .. } => (rows.len() as f32 + 1.0) * 28.0 + 30.0,
         MdBlock::Rule { .. } => 9.0,
+        MdBlock::Image { .. } => 240.0,
     };
     body + MD_BLOCK_SPACING
 }
@@ -16160,6 +16544,9 @@ fn md_spans(spans: &[MdSpan], size: f32, code_font: iced::Font) -> Vec<iced::wid
             MdSpan::Strike(t) => iced::widget::text::Span::new(t.clone())
                 .size(size)
                 .strikethrough(true),
+            MdSpan::Highlight(t) => iced::widget::text::Span::new(t.clone())
+                .size(size)
+                .background(iced::Color::from_rgb(1.0, 0.92, 0.45)),
             MdSpan::Link { text, url } => iced::widget::text::Span::new(text.clone())
                 .size(size)
                 .color(iced::Color::from_rgb(0.05, 0.45, 0.75))
@@ -16170,7 +16557,7 @@ fn md_spans(spans: &[MdSpan], size: f32, code_font: iced::Font) -> Vec<iced::wid
 }
 
 /// 一块 Markdown 的预览元素。
-fn md_block_element(block: &MdBlock, code_font: iced::Font) -> Element<'static, Message> {
+fn md_block_element(block: &MdBlock, code_font: iced::Font, table_edit: &Option<(usize, usize, usize, String)>, notes_dir: &std::path::Path) -> Element<'static, Message> {
     match block {
         MdBlock::Heading { level, spans, .. } => {
             let size = md_heading_size(*level);
@@ -16238,6 +16625,74 @@ fn md_block_element(block: &MdBlock, code_font: iced::Font) -> Element<'static, 
         ]
         .spacing(8)
         .into(),
+        MdBlock::Task { checked, depth, spans, line } => row![
+            container(text("")).width(Length::Fixed(*depth as f32 * 16.0)),
+            checkbox(*checked).on_toggle({ let l = *line; move |_| Message::NoteTaskToggle(l) }),
+            rich_text(md_spans(spans, 13.5, code_font)).on_link_click(Message::NoteOpenLink),
+        ].spacing(6).align_y(iced::alignment::Vertical::Center).into(),
+        MdBlock::Table { header, aligns, rows, line } => {
+            let start = *line;
+            let cell = |spans: &Vec<MdSpan>, r: usize, c: usize, _bold: bool| -> Element<'static, Message> {
+                if let Some((s0, r0, c0, val)) = table_edit {
+                    if *s0 == start && *r0 == r && *c0 == c {
+                        return text_input("", val).on_input(Message::NoteTableCellText)
+                            .on_submit(Message::NoteTableCellCommit).padding([4, 6])
+                            .width(Length::Fixed(140.0)).into();
+                    }
+                }
+                let plain: String = spans.iter().map(|x| match x {
+                    MdSpan::Text(t)|MdSpan::Bold(t)|MdSpan::Italic(t)|MdSpan::Code(t)|MdSpan::Strike(t)|MdSpan::Highlight(t) => t.clone(),
+                    MdSpan::Link { text, .. } => text.clone(),
+                }).collect();
+                button(rich_text(md_spans(spans, 13.0, code_font)).on_link_click(Message::NoteOpenLink))
+                    .padding([4, 6]).style(button::text)
+                    .on_press(Message::NoteTableCell(start, r, c, plain)).into()
+            };
+            let mut tcol = column![].spacing(0);
+            let mut hrow = row![].spacing(0);
+            for (c, h) in header.iter().enumerate() { hrow = hrow.push(cell(h, 0, c, true)); }
+            tcol = tcol.push(container(hrow).width(Fill).style(|theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(theme.extended_palette().background.weak.color)),
+                ..Default::default()
+            }));
+            for (ri, r) in rows.iter().enumerate() {
+                let mut rr = row![].spacing(0);
+                for (c, cell_spans) in r.iter().enumerate() { rr = rr.push(cell(cell_spans, ri + 1, c, false)); }
+                tcol = tcol.push(rr);
+            }
+            // 列操作：每列 对齐/删列 + 加列/加行
+            let mut ops = row![].spacing(4);
+            for c in 0..header.len() {
+                let al = match aligns.get(c) { Some(1) => "居中", Some(2) => "右", _ => "左" };
+                ops = ops.push(button(text(format!("列{} {al}", c + 1)).size(11)).padding([3, 6]).style(ghost_style)
+                    .on_press(Message::NoteTableOp("align", start, c)));
+                ops = ops.push(button(text(format!("删列{}", c + 1)).size(11)).padding([3, 6]).style(ghost_style)
+                    .on_press(Message::NoteTableOp("del_col", start, c)));
+            }
+            ops = ops.push(button(text("+列").size(11)).padding([3, 6]).style(ghost_style)
+                .on_press(Message::NoteTableOp("add_col", start, 0)));
+            ops = ops.push(button(text("+行").size(11)).padding([3, 6]).style(ghost_style)
+                .on_press(Message::NoteTableOp("add_row", start, 0)));
+            column![tcol, ops].spacing(4).into()
+        }
+        MdBlock::Image { alt, path, .. } => {
+            let full = if std::path::Path::new(path).is_absolute() {
+                std::path::PathBuf::from(path)
+            } else {
+                notes_dir.join(path)
+            };
+            if full.exists() {
+                column![
+                    iced::widget::image(iced::widget::image::Handle::from_path(&full))
+                        .width(Length::FillPortion(1))
+                        .height(Length::Fixed(240.0))
+                        .content_fit(iced::ContentFit::Contain),
+                    text(alt.clone()).size(11.5),
+                ].spacing(4).align_x(iced::alignment::Horizontal::Center).into()
+            } else {
+                text(format!("（图片找不到：{path}）")).size(12.5).into()
+            }
+        }
         MdBlock::Rule { .. } => container(text(""))
             .width(Fill)
             .height(Length::Fixed(1.0))
@@ -16450,6 +16905,7 @@ mod tests {
                 Some(iced::Background::Color(iced::Color::TRANSPARENT))
             );
             assert_eq!(idle.border.width, 0.0);
+            assert_eq!(idle.shadow, iced::Shadow::default());
             for status in [button::Status::Hovered, button::Status::Pressed] {
                 let hover = menu_item_style(&theme, status);
                 assert_eq!(
