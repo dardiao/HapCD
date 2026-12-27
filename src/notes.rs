@@ -480,6 +480,7 @@ pub fn import_image_asset(notes_dir: &Path, src: &Path) -> std::io::Result<Strin
     Ok(format!("\n![{clean}](assets/{name})\n"))
 }
 
+#[allow(dead_code)]
 pub fn word_count(src: &str) -> (usize, usize) {
     let chars = src.chars().filter(|c| !c.is_whitespace()).count();
     let words = src.split_whitespace().count();
@@ -729,4 +730,40 @@ mod tests {
         assert!(md2.contains("my-pic-2.png"));
     }
 
+    #[test]
+    fn wps_word_stats_task_replace() {
+        assert_eq!(word_stats("你好 world"), (3, 7, 8));
+        assert_eq!(toggle_task_line("- [ ] a\n- [x] b", 0), "- [x] a\n- [x] b");
+        assert_eq!(replace_next("aa aa", "aa", "b"), ("b aa".to_string(), true));
+    }
+}
+/// 1.0.30 WPS 字数弹窗三数：字数（汉字+英文词）、字符数
+/// （不计空格）、字符数（计空格）。
+pub fn word_stats(src: &str) -> (usize, usize, usize) {
+    let han = src.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count();
+    let words = src.split(|c: char| !c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(&c))
+        .filter(|w| !w.is_empty()).count();
+    (han + words,
+     src.chars().filter(|c| !c.is_whitespace()).count(),
+     src.chars().count())
+}
+
+/// 1.0.30 渲染面任务勾选：翻转第 line 行的 [ ]/[x]。
+pub fn toggle_task_line(src: &str, line: usize) -> String {
+    let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
+    if let Some(l) = lines.get_mut(line) {
+        if l.contains("- [ ]") { *l = l.replacen("- [ ]", "- [x]", 1); }
+        else if l.contains("- [x]") { *l = l.replacen("- [x]", "- [ ]", 1); }
+        else if l.contains("- [X]") { *l = l.replacen("- [X]", "- [ ]", 1); }
+    }
+    lines.join("\n")
+}
+
+/// 1.0.30 查找替换「替换下一个」：替换第一处。
+pub fn replace_next(src: &str, find: &str, repl: &str) -> (String, bool) {
+    if find.is_empty() { return (src.to_string(), false); }
+    match src.find(find) {
+        Some(i) => (format!("{}{}{}", &src[..i], repl, &src[i + find.len()..]), true),
+        None => (src.to_string(), false),
+    }
 }
