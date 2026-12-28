@@ -29,6 +29,7 @@ mod icons;
 mod keychain;
 mod limiter;
 // 笔记（0.11.0）：本地 Markdown 笔记存储与解析，GUI 在 gui.rs。
+mod note_canvas;
 mod notes;
 mod progress;
 mod queue;

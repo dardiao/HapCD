@@ -571,6 +571,251 @@ pub fn md_highlight_ranges(line: &str) -> Vec<(std::ops::Range<usize>, u8)> {
     clean
 }
 
+/// 1.0.37 全文语法高亮区间（逐行返回）：行内标记按全文配对，
+/// 跨行/跨段的 ==高亮==、**粗** 等在每一行都着色（此前逐行
+/// 无状态着色，跨行标记所在行与中间行都不上色/错配）。块级
+/// 区间仍来自 md_highlight_ranges，合并去重叠（长区间优先，
+/// 标题整行/链接不被内部标记区间切碎）。
+pub fn md_highlight_ranges_doc(
+    src: &str,
+) -> Vec<Vec<(std::ops::Range<usize>, u8)>> {
+    use crate::note_canvas::SpanKind;
+    let spans = crate::note_canvas::inline_spans(src);
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    for line in src.split('\n') {
+        let line_start = offset;
+        let line_end = offset + line.len();
+        offset = line_end + 1;
+        let mut ranges = md_highlight_ranges(line);
+        for sp in &spans {
+            let a = sp.open.start.max(line_start);
+            let b = sp.close.end.min(line_end);
+            if a < b {
+                let kind = match sp.kind {
+                    SpanKind::Bold | SpanKind::Highlight => 2,
+                    SpanKind::Italic => 3,
+                    SpanKind::Code => 4,
+                    SpanKind::Strike => 6,
+                };
+                ranges.push((a - line_start..b - line_start, kind));
+            }
+        }
+        ranges.sort_by(|x, y| {
+            x.0.start
+                .cmp(&y.0.start)
+                .then((y.0.end - y.0.start).cmp(&(x.0.end - x.0.start)))
+        });
+        let mut clean: Vec<(std::ops::Range<usize>, u8)> = Vec::new();
+        for item in ranges {
+            if clean
+                .last()
+                .map(|(r, _)| item.0.start < r.end)
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            clean.push(item);
+        }
+        out.push(clean);
+    }
+    out
+}
+
+/// 1.0.36 WPS「清除样式」：剥掉选区内的行内标记（粗/斜/删除线/
+/// 高亮/行内代码/链接/图片保留替代文字/HTML 标签）与行首块标记
+/// （标题/引用/无序·有序·任务列表），只留纯文本。嵌套标记递归
+/// 剥净；表格行保留 `|` 结构只清单元格内标记；代码围栏行原样
+/// （清样式不动代码块本身）；不闭合的标记按字面保留、不吞字。
+pub fn clear_style(src: &str) -> String {
+    // 1.0.37 跨行标记（==第一行\n第二行== 等）先按全文配对
+    // 剥掉开/闭标记，否则逐行清会把不闭合标记当字面留下。
+    // 只剥跨行配对：同行标记仍走逐行逻辑（行内代码内容里
+    // 的标记要原样保留）。
+    let spans = crate::note_canvas::inline_spans(src);
+    let mut marks: Vec<(usize, usize)> = spans
+        .iter()
+        .filter(|sp| src[sp.open.start..sp.close.end].contains('\n'))
+        .flat_map(|sp| {
+            [
+                (sp.open.start, sp.open.end),
+                (sp.close.start, sp.close.end),
+            ]
+        })
+        .collect();
+    marks.sort_unstable();
+    let mut stripped = String::with_capacity(src.len());
+    let mut last = 0usize;
+    for (a, b) in marks {
+        if a >= last {
+            stripped.push_str(&src[last..a]);
+            last = b;
+        }
+    }
+    stripped.push_str(&src[last..]);
+    let src = &stripped;
+    let mut in_fence = false;
+    src.split('\n')
+        .map(|line| {
+            let t = line.trim_start();
+            if t.starts_with("```") || t.starts_with("~~~") {
+                in_fence = !in_fence;
+                return line.to_string();
+            }
+            if in_fence {
+                return line.to_string();
+            }
+            clear_style_line(line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn clear_style_line(line: &str) -> String {
+    let indent_len = line.len() - line.trim_start_matches(' ').len();
+    let (indent, mut rest) = line.split_at(indent_len.min(4));
+    // 表格行：保留管道结构，逐单元格清行内标记；分隔行原样。
+    let trimmed = rest.trim();
+    if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() > 1 {
+        let cells: Vec<&str> = trimmed.trim_matches('|').split('|').collect();
+        if cells.iter().all(|c| {
+            let c = c.trim();
+            !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')
+        }) {
+            return line.to_string();
+        }
+        let cleared: Vec<String> = cells
+            .iter()
+            .map(|c| format!(" {} ", clear_style_inline(c.trim())))
+            .collect();
+        return format!("{indent}|{}|", cleared.join("|"));
+    }
+    // 块标记可叠加（引用里套列表、标题等），循环剥到没有为止。
+    loop {
+        let t = rest.trim_start();
+        if let Some(r) = t.strip_prefix('>') {
+            rest = r.strip_prefix(' ').unwrap_or(r);
+            continue;
+        }
+        if let Some((_, body)) = atx_heading(t) {
+            rest = body;
+            continue;
+        }
+        // 任务列表先于无序列表判（- [ ] / - [x]）。
+        let task = ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "+ [ ] ", "+ [x] "]
+            .iter()
+            .find_map(|m| t.strip_prefix(m));
+        if let Some(r) = task {
+            rest = r;
+            continue;
+        }
+        if let Some((_, _, _, content)) = list_item(t) {
+            rest = content;
+            continue;
+        }
+        rest = t;
+        break;
+    }
+    format!("{indent}{}", clear_style_inline(rest))
+}
+
+/// 行内清样式：递归剥嵌套（粗体里套斜体等），未闭合标记保留字面。
+fn clear_style_inline(src: &str) -> String {
+    // 先处理 parse_inline 不认的：__粗__、***粗斜***、![图](url)、
+    // <u>HTML</u>，再走 parse_inline 递归。
+    let pre = strip_extra_inline(src);
+    parse_inline(&pre)
+        .into_iter()
+        .map(|s| match s {
+            Span::Text(t) => t,
+            // 行内代码内容原样留（只去掉反引号，不再解析内部）。
+            Span::Code(t) => t,
+            Span::Bold(t)
+            | Span::Italic(t)
+            | Span::Strike(t)
+            | Span::Highlight(t) => clear_style_inline(&t),
+            Span::Link { text, .. } => clear_style_inline(&text),
+        })
+        .collect()
+}
+
+fn strip_extra_inline(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        // 图片 ![替代](url) → 替代文字
+        if chars[i] == '!' && chars.get(i + 1) == Some(&'[') {
+            if let Some(close) = chars[i + 2..].iter().position(|&x| x == ']') {
+                let after = i + 2 + close;
+                if chars.get(after + 1) == Some(&'(') {
+                    if let Some(paren) = chars[after + 2..].iter().position(|&x| x == ')') {
+                        out.extend(&chars[i + 2..after]);
+                        i = after + 2 + paren + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // ***粗斜*** / ___粗斜___
+        let triple = ['*', '_'].iter().copied().find(|&mark| {
+            chars[i] == mark
+                && chars.get(i + 1) == Some(&mark)
+                && chars.get(i + 2) == Some(&mark)
+        });
+        if let Some(mark) = triple {
+            let mut j = i + 3;
+            let mut found = None;
+            while j + 2 < chars.len() {
+                if chars[j] == mark && chars[j + 1] == mark && chars[j + 2] == mark {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                if end > i + 3 {
+                    out.extend(&chars[i + 3..end]);
+                    i = end + 3;
+                    continue;
+                }
+            }
+        }
+        // __粗体__（parse_inline 只认 **）
+        if chars[i] == '_' && chars.get(i + 1) == Some(&'_') {
+            let mut j = i + 2;
+            let mut found = None;
+            while j + 1 < chars.len() {
+                if chars[j] == '_' && chars[j + 1] == '_' {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                if end > i + 2 {
+                    out.extend(&chars[i + 2..end]);
+                    i = end + 2;
+                    continue;
+                }
+            }
+        }
+        // HTML 标签 <u>…</u> 等：剥标签留内容（自闭合/注释同样剥）。
+        if chars[i] == '<'
+            && chars.get(i + 1).map(|c| c.is_ascii_alphabetic() || *c == '/' || *c == '!')
+                .unwrap_or(false)
+        {
+            if let Some(end) = chars[i + 1..].iter().position(|&x| x == '>') {
+                i += end + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -728,6 +973,63 @@ mod tests {
         assert!(dir.join("assets/my-pic.png").exists());
         let md2 = import_image_asset(&dir, &src).unwrap();
         assert!(md2.contains("my-pic-2.png"));
+    }
+
+    #[test]
+    fn clear_style_strips_all_markers() {
+        // 行内全套 + 嵌套
+        assert_eq!(
+            clear_style("**粗** *斜* ~~删~~ ==亮== `码` [文](https://x) __粗2__ ***粗斜***"),
+            "粗 斜 删 亮 码 文 粗2 粗斜"
+        );
+        assert_eq!(clear_style("**外 *内* 外**"), "外 内 外");
+        assert_eq!(clear_style("![图注](assets/a.png) <u>下划</u>"), "图注 下划");
+        // 块标记：标题/引用/列表/任务/有序，可叠加
+        assert_eq!(clear_style("## 标题 **粗**"), "标题 粗");
+        assert_eq!(clear_style("> 引用 *斜*"), "引用 斜");
+        assert_eq!(clear_style("> - 引用里列表"), "引用里列表");
+        assert_eq!(clear_style("- [x] 任务 **粗**"), "任务 粗");
+        assert_eq!(clear_style("3. 有序 [文](u)"), "有序 文");
+        assert_eq!(clear_style("  - 缩进列表"), "  缩进列表");
+        // 多行选区逐行清，空行保留
+        assert_eq!(clear_style("# 一\n\n- 二\n正文"), "一\n\n二\n正文");
+        // 表格保留结构、分隔行原样；围栏内不动
+        assert_eq!(
+            clear_style("| **列** | 列2 |\n| --- | --- |\n| *a* | b |"),
+            "| 列 | 列2 |\n| --- | --- |\n| a | b |"
+        );
+        assert_eq!(clear_style("```\n**代码**\n```"), "```\n**代码**\n```");
+        // 未闭合/普通文本不吞字，snake_case 不误伤
+        assert_eq!(clear_style("**未闭合 与 a_b_c"), "**未闭合 与 a_b_c");
+        assert_eq!(clear_style("普通正文"), "普通正文");
+        // 1.0.37 跨行标记整段清除（开/闭在不同行）
+        assert_eq!(
+            clear_style("==甲\n乙== **粗\n体** *斜\n体*"),
+            "甲\n乙 粗\n体 斜\n体"
+        );
+        assert_eq!(clear_style("前==甲\n\n乙==后"), "前甲\n\n乙后");
+        // 行内代码内容里的标记原样保留
+        assert_eq!(clear_style("`**粗**` 与 ==亮\n续=="), "**粗** 与 亮\n续");
+    }
+
+    #[test]
+    fn md_highlight_ranges_doc_multiline_spans() {
+        let src = "前==第一行\n第二行\n第三行==后\n普通";
+        let doc = md_highlight_ranges_doc(src);
+        assert_eq!(doc.len(), 4);
+        // 开标记行：==第一行 着色（kind 2）
+        assert!(doc[0].iter().any(|(r, k)| *k == 2 && r.end == "前==第一行".len()));
+        // 中间整行着色
+        assert_eq!(doc[1], vec![(0.."第二行".len(), 2)]);
+        // 闭标记行：第三行== 着色，后 不着色
+        assert!(doc[2].iter().any(|(r, k)| *k == 2 && r.start == 0));
+        assert!(doc[3].is_empty());
+        // 区间不重叠
+        for line in &doc {
+            for w in line.windows(2) {
+                assert!(w[0].0.end <= w[1].0.start);
+            }
+        }
     }
 
     #[test]

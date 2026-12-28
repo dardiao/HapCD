@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "hapcd"
-version = "1.0.33"
+version = "1.0.38"
 edition = "2021"
 description = "HapCD：下载、浏览器嗅探、Telegram、终端、SSH/SFTP、笔记与钥匙串一体化的 Rust 桌面工具"
 license = "MIT"
@@ -52,6 +52,8 @@ jiff = "0.2"
 # V4：GUI 里“浏览…”选保存目录（rfd 0.18 异步对话框，Task::perform 接）
 rfd = "0.18"
 fontdb = "0.23"
+# 1.0.36 笔记自研文本画布真排版（与 iced 0.14 同版，已在 lock）
+cosmic-text = "0.15"
 encoding_rs = "0.8"  # 终端编码转码（已在依赖树）
 # 0.7.2：GUI 里下载完成时间显示本地时钟（完成 14:32），只用 clock，不用 serde 等
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -87,10 +89,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
-[dev-dependencies]
-# Shaping-level regression test for the embedded icon font (1.0.4);
-# same version iced 0.14 uses, already in Cargo.lock.
-cosmic-text = "0.15"
 
 [build-dependencies]
 # Windows 上把 assets/icon.ico 嵌进 exe（build.rs 用）
