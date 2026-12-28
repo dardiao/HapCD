@@ -1866,6 +1866,20 @@ struct NotesUi {
     drag_point: Option<iced::Point>,
     drag_edge_dir: i32,
     mouse_y: f32,
+    // 1.0.33 渲染面拖选翻页：视口在窗口中的 y（on_scroll 回报）、
+    // 左键按下位置/是否已拖动、拖选松手后短时抑制段点击切换
+    // （scrollable 里 mouse_area on_press 在松手时才触发，拖选跨段
+    // 松手会误切编辑段、选区丢失且布局跳变/重影）。
+    viewport_y: f32,
+    press_y: Option<f32>,
+    press_dragged: bool,
+    suppress_rendered_click_until: Option<Instant>,
+    // 1.0.33 渲染面跨段选区层：(锚点行, 当前行)。段编辑器只能选
+    // 当前段，拖选起点不在编辑段时走选区层：全局按下/移动按渲染
+    // 行高映射到行、整行高亮（只加底色不改布局，无抖动/重影），
+    // ⌘C 复制选中行原文，边缘自动滚动时选区随之延伸。
+    rendered_sel: Option<(usize, usize)>,
+    sel_dragging: bool,
     middle_anchor: Option<f32>,
     middle_vel: f32,
     // 1.0.32 渲染面原地编辑：点哪段就在渲染面改哪段（不进源码），
@@ -1893,6 +1907,43 @@ fn note_edge_dir(mouse_y: f32, scroll_y: f32, viewport_h: f32) -> i32 {
     if mouse_y < scroll_y + NOTE_EDGE_MARGIN { -1 }
     else if mouse_y > scroll_y + viewport_h - NOTE_EDGE_MARGIN { 1 }
     else { 0 }
+}
+
+/// 1.0.33 渲染行估高（与 notes_rendered 同口径：字号×1.65+内边距，
+/// 段间距 6；长段按约 52 字/行估折行）。选区层行映射用。
+fn note_rendered_line_height(raw: &str) -> f32 {
+    let t = raw.trim();
+    if t.is_empty() { return 8.0 + 6.0; }
+    if t.starts_with("```") || t.starts_with("~~~") { return 6.0; }
+    let hashes = t.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+        let size = [28.0, 22.0, 18.0, 16.0, 15.0, 14.0][hashes - 1];
+        return size * 1.65 + 12.0 + 6.0;
+    }
+    if t.starts_with('|') && t.ends_with('|') {
+        let cells: Vec<&str> = t.trim_matches('|').split('|').map(|c| c.trim()).collect();
+        if cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')) {
+            return 0.0;
+        }
+        return 13.0 * 1.65 + 14.0 + 6.0;
+    }
+    if t.starts_with("![") { return 240.0 + 6.0; }
+    let chars = t.chars().count() as f32;
+    let wrapped = (chars / 52.0).ceil().max(1.0);
+    wrapped * NOTE_LINE_H + 4.0 + 6.0
+}
+
+/// 1.0.33 内容坐标 y（已扣顶部内边距 28）映射到渲染行号。
+fn note_rendered_line_at(text: &str, content_y: f32) -> usize {
+    let mut acc = 0.0f32;
+    let mut last = 0usize;
+    for (i, raw) in text.lines().enumerate() {
+        last = i;
+        let h = note_rendered_line_height(raw);
+        if content_y < acc + h { return i; }
+        acc += h;
+    }
+    last
 }
 
 /// 1.0.31 中键自动滚动速度（px/tick）：离锚点越远越快，
@@ -2721,6 +2772,12 @@ impl App {
                 content_h: 0.0,
                 drag_point: None,
                 drag_edge_dir: 0,
+                viewport_y: 0.0,
+                press_y: None,
+                press_dragged: false,
+                suppress_rendered_click_until: None,
+                rendered_sel: None,
+                sel_dragging: false,
                 mouse_y: 0.0,
                 middle_anchor: None,
                 middle_vel: 0.0,
@@ -5664,6 +5721,12 @@ impl App {
                                     return iced::clipboard::write(text);
                                 }
                             }
+                            // 1.0.33 笔记渲染面跨段选区 ⌘C 复制。
+                            if self.page == Page::Notes && !self.notes.source_mode {
+                                if let Some(text) = self.notes_rendered_sel_text() {
+                                    return iced::clipboard::write(text);
+                                }
+                            }
                             return Task::none();
                         }
                         Some(Code::KeyV) => {
@@ -6087,12 +6150,33 @@ impl App {
             }
             Message::NoteScrollViewport(viewport) => {
                 self.notes.scroll_y = viewport.absolute_offset().y;
+                self.notes.viewport_y = viewport.bounds().y;
                 self.notes.viewport_h = viewport.bounds().height;
                 self.notes.content_h = viewport.content_bounds().height;
                 Task::none()
             }
             Message::NoteMouseMove(y) => {
                 self.notes.mouse_y = y;
+                if let Some(py) = self.notes.press_y {
+                    if (y - py).abs() > 6.0 { self.notes.press_dragged = true; }
+                }
+                // 1.0.33 渲染面拖选：鼠标进视口上下边缘带挂自动滚动。
+                if self.notes.sel_dragging && self.notes.press_dragged {
+                    let line = self.notes_line_at_mouse(y);
+                    if let Some((anchor, _)) = self.notes.rendered_sel {
+                        self.notes.rendered_sel = Some((anchor, line));
+                    }
+                }
+                if !self.notes.source_mode
+                    && self.notes.press_y.is_some()
+                    && (self.notes.rendered_edit.is_some() || self.notes.sel_dragging)
+                    && self.notes.viewport_h > 0.0
+                {
+                    let top = self.notes.viewport_y;
+                    let bottom = top + self.notes.viewport_h;
+                    self.notes.drag_edge_dir = if y < top + NOTE_EDGE_MARGIN { -1 }
+                        else if y > bottom - NOTE_EDGE_MARGIN { 1 } else { 0 };
+                }
                 if let Some(anchor) = self.notes.middle_anchor {
                     self.notes.middle_vel = note_middle_velocity(y, anchor);
                 }
@@ -6112,15 +6196,75 @@ impl App {
             Message::NoteMouseLeftPress => {
                 self.notes.middle_anchor = None;
                 self.notes.middle_vel = 0.0;
+                self.notes.press_y = Some(self.notes.mouse_y);
+                self.notes.press_dragged = false;
+                // 1.0.33 渲染面按下（非编辑段内）：起跨段选区层；
+                // 单击未拖动时松手清除、照常点段进编辑。
+                if self.page == Page::Notes && !self.notes.source_mode
+                    && self.notes.viewport_h > 0.0
+                    && self.notes.mouse_y >= self.notes.viewport_y
+                    && self.notes.mouse_y <= self.notes.viewport_y + self.notes.viewport_h
+                {
+                    let line = self.notes_line_at_mouse(self.notes.mouse_y);
+                    let in_edit = self.notes.rendered_edit.as_ref()
+                        .map(|e| line >= e.line && line < e.line + e.span)
+                        .unwrap_or(false);
+                    if !in_edit {
+                        self.notes.sel_dragging = true;
+                        self.notes.rendered_sel = Some((line, line));
+                    }
+                }
                 Task::none()
             }
             Message::NoteMouseLeftRelease => {
                 self.notes.drag_point = None;
                 self.notes.drag_edge_dir = 0;
+                if self.notes.press_dragged && !self.notes.source_mode {
+                    self.notes.suppress_rendered_click_until =
+                        Some(Instant::now() + Duration::from_millis(400));
+                }
+                if self.notes.sel_dragging && !self.notes.press_dragged {
+                    self.notes.rendered_sel = None;
+                }
+                self.notes.sel_dragging = false;
+                self.notes.press_y = None;
+                self.notes.press_dragged = false;
                 Task::none()
             }
             Message::NoteAutoScrollTick => {
                 let id = if self.notes.source_mode { "note-scroll" } else { "note-scroll-rendered" };
+                if self.notes.drag_edge_dir != 0 && !self.notes.source_mode {
+                    // 1.0.33 渲染面拖选翻页（此前只源码面有，渲染面
+                    // 拖到边缘不翻页、松手还误切段）：平滑滚动渲染
+                    // 面，段选区随之延伸，选到段尾/段首自动扩段
+                    // 跨段继续选。
+                    let dir = self.notes.drag_edge_dir;
+                    let at_top = dir < 0 && self.notes.scroll_y <= 0.0;
+                    let at_bottom = dir > 0 && self.notes.content_h > 0.0
+                        && self.notes.scroll_y + self.notes.viewport_h >= self.notes.content_h - 1.0;
+                    if at_top || at_bottom {
+                        self.notes.drag_edge_dir = 0;
+                        return Task::none();
+                    }
+                    let dy = dir as f32 * 18.0;
+                    if let Some(point) = &mut self.notes.drag_point {
+                        point.y += dy;
+                    }
+                    if self.notes.sel_dragging {
+                        // 滚动后鼠标下内容行变了，选区当前行随之延伸。
+                        self.notes.scroll_y = (self.notes.scroll_y + dy).max(0.0);
+                        let line = self.notes_line_at_mouse(self.notes.mouse_y);
+                        if let Some((anchor, _)) = self.notes.rendered_sel {
+                            self.notes.rendered_sel = Some((anchor, line));
+                        }
+                    } else {
+                        self.notes_extend_rendered_drag(dir);
+                    }
+                    return iced::widget::operation::scroll_by(
+                        id,
+                        iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: dy },
+                    );
+                }
                 if self.notes.drag_edge_dir != 0 && self.notes.source_mode {
                     let dir = self.notes.drag_edge_dir;
                     // 到顶/到底停（content_h 未知时不判底）。
@@ -6300,7 +6444,15 @@ impl App {
                 self.notes.status = if ok { "已替换 1 处".into() } else { "未找到".into() };
                 Task::none()
             }
-            Message::NoteRenderedClick(line) => self.notes_start_rendered_edit(line),
+            Message::NoteRenderedClick(line) => {
+                if self.notes.suppress_rendered_click_until
+                    .map(|t| Instant::now() < t).unwrap_or(false)
+                {
+                    Task::none()
+                } else {
+                    self.notes_start_rendered_edit(line)
+                }
+            }
             Message::NoteTaskToggle(line) => {
                 self.notes.rendered_edit = None;
                 let out = notes::toggle_task_line(&self.notes.content.text(), line);
@@ -6420,6 +6572,22 @@ impl App {
 
     /// 1.0.32 渲染面点段原地编辑（不进源码）：段 = 一行，
     /// 代码围栏段 = 整块围栏。入撤销快照一次，编辑实时同步全文。
+    /// 1.0.33 鼠标窗口 y 映射到渲染行（内容坐标扣顶部内边距 28）。
+    fn notes_line_at_mouse(&self, mouse_y: f32) -> usize {
+        let content_y = self.notes.scroll_y + (mouse_y - self.notes.viewport_y) - 28.0;
+        note_rendered_line_at(&self.notes.content.text(), content_y.max(0.0))
+    }
+
+    /// 1.0.33 跨段选区原文（整行，含 Markdown 标记）。
+    fn notes_rendered_sel_text(&self) -> Option<String> {
+        let (a, b) = self.notes.rendered_sel?;
+        let (lo, hi) = (a.min(b), a.max(b));
+        let text = self.notes.content.text();
+        let lines: Vec<&str> = text.lines().collect();
+        if lo >= lines.len() { return None; }
+        Some(lines[lo..=hi.min(lines.len() - 1)].join("\n"))
+    }
+
     fn notes_start_rendered_edit(&mut self, line: usize) -> Task<Message> {
         if self.notes.rendered_edit.as_ref().map(|e| e.line) == Some(line) {
             return iced::widget::operation::focus(iced::widget::Id::new("note-rendered-editor"));
@@ -6493,11 +6661,93 @@ impl App {
                 },
             );
         }
+        let is_edit = matches!(action, text_editor::Action::Edit(_));
+        match &action {
+            text_editor::Action::Drag(point) => {
+                self.notes.drag_point = Some(*point);
+                // 拖出段编辑器上下界：扩段跨段选（不切段）。
+                let est_h = self.notes.rendered_edit.as_ref()
+                    .map(|e| e.content.line_count() as f32 * NOTE_LINE_H)
+                    .unwrap_or(0.0);
+                if point.y > est_h + 30.0 {
+                    self.notes_expand_rendered_edit(1);
+                } else if point.y < -30.0 {
+                    self.notes_expand_rendered_edit(-1);
+                }
+            }
+            text_editor::Action::Click(_) => {
+                self.notes.drag_point = None;
+                self.notes.drag_edge_dir = 0;
+            }
+            _ => {}
+        }
         if let Some(edit) = &mut self.notes.rendered_edit {
             edit.content.perform(action);
         }
-        self.notes_sync_rendered_edit();
+        // 1.0.33 只有真编辑才同步全文；拖选/点击不再重建全文
+        // Content（此前每次 Drag 都走同步、布局抖动/重影）。
+        if is_edit {
+            self.notes_sync_rendered_edit();
+        }
         Task::none()
+    }
+
+    /// 1.0.33 渲染段扩段：拖选跨出当前段时把相邻行并入段编辑器，
+    /// 保留选区锚点、光标落到扩入方向的段端，选区跨段延续。
+    /// 返回是否扩了。
+    fn notes_expand_rendered_edit(&mut self, dir: i32) -> bool {
+        let Some(edit) = &self.notes.rendered_edit else { return false };
+        let (line, span) = (edit.line, edit.span);
+        let cursor = edit.content.cursor();
+        let text = self.notes.content.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let (new_line, new_span) = if dir > 0 {
+            if line + span >= lines.len() { return false; }
+            (line, span + 1)
+        } else {
+            if line == 0 { return false; }
+            (line - 1, span + 1)
+        };
+        let block = lines[new_line..(new_line + new_span).min(lines.len())].join("\n");
+        let mut content = text_editor::Content::with_text(&block);
+        let anchor = cursor.selection.map(|sel| {
+            if dir < 0 {
+                text_editor::Position { line: sel.line + 1, column: sel.column }
+            } else { sel }
+        });
+        let position = if dir > 0 {
+            let last = block.split('\n').count() - 1;
+            let col = block.split('\n').last().map(|l| l.chars().count()).unwrap_or(0);
+            text_editor::Position { line: last, column: col }
+        } else {
+            text_editor::Position { line: 0, column: 0 }
+        };
+        content.move_to(text_editor::Cursor { position, selection: anchor });
+        self.notes.rendered_edit = Some(RenderedEdit {
+            line: new_line, span: new_span, content,
+        });
+        true
+    }
+
+    /// 1.0.33 边缘自动滚动时延伸渲染段选区：选区已到段端先扩段，
+    /// 再把拖动点重发给段编辑器，选区随滚动翻页。
+    fn notes_extend_rendered_drag(&mut self, dir: i32) {
+        let at_end = self.notes.rendered_edit.as_ref().map(|e| {
+            let cur = e.content.cursor();
+            if dir > 0 {
+                cur.position.line + 1 >= e.content.line_count()
+            } else {
+                cur.position.line == 0
+            }
+        }).unwrap_or(false);
+        if at_end {
+            self.notes_expand_rendered_edit(dir);
+        }
+        if let Some(point) = self.notes.drag_point {
+            if let Some(edit) = &mut self.notes.rendered_edit {
+                edit.content.perform(text_editor::Action::Drag(point));
+            }
+        }
     }
 
     /// 全文被工具栏/样式改动后，刷新段编辑器内容。
@@ -7608,6 +7858,12 @@ impl App {
         let cursor_line = self.notes.content.cursor().position.line;
         let theme_colors = self.notes_theme_colors();
         let mut col = column![].spacing(6).width(Fill);
+        // 1.0.33 跨段选区高亮（只加底色，不改布局）。
+        let sel_range = self.notes.rendered_sel.map(|(a, b)| (a.min(b), a.max(b)));
+        let sel_bg = move |line: usize| -> Option<iced::Color> {
+            sel_range.filter(|(lo, hi)| line >= *lo && line <= *hi)
+                .map(|_| iced::Color::from_rgba(0.25, 0.50, 0.95, 0.28))
+        };
         let mut in_fence = false;
         let mut fence_buf: Vec<String> = Vec::new();
         let mut fence_start = 0usize;
@@ -7695,7 +7951,11 @@ impl App {
                             ..Default::default()
                         }));
                 }
-                col = col.push(mouse_area(r).on_press(Message::NoteRenderedClick(i)));
+                let bg = sel_bg(i);
+                col = col.push(mouse_area(container(r).width(Fill)
+                    .style(move |_t: &Theme| container::Style {
+                        background: bg.map(iced::Background::Color), ..Default::default()
+                    })).on_press(Message::NoteRenderedClick(i)));
                 continue;
             }
             // 标题
@@ -7703,17 +7963,25 @@ impl App {
             if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
                 let size = [28.0, 22.0, 18.0, 16.0, 15.0, 14.0][hashes - 1];
                 let body = t[hashes..].trim();
-                col = col.push(mouse_area(container(note_rich_bold(body, size, alpha)).padding([6, 0]))
+                let bg = sel_bg(i);
+                col = col.push(mouse_area(container(note_rich_bold(body, size, alpha)).width(Fill).padding([6, 0])
+                    .style(move |_t: &Theme| container::Style {
+                        background: bg.map(iced::Background::Color), ..Default::default()
+                    }))
                     .on_press(Message::NoteRenderedClick(i)));
                 continue;
             }
             // 任务
             if let Some(rest) = t.strip_prefix("- [ ] ").or_else(|| t.strip_prefix("- [x] ")).or_else(|| t.strip_prefix("- [X] ")) {
                 let done = !t.starts_with("- [ ]");
-                col = col.push(row![
+                let bg = sel_bg(i);
+                col = col.push(container(row![
                     checkbox(done).on_toggle(move |_| Message::NoteTaskToggle(i)),
                     mouse_area(note_rich(rest, 14.5, alpha)).on_press(Message::NoteRenderedClick(i)),
-                ].spacing(8).align_y(iced::alignment::Vertical::Center));
+                ].spacing(8).align_y(iced::alignment::Vertical::Center)).width(Fill)
+                    .style(move |_t: &Theme| container::Style {
+                        background: bg.map(iced::Background::Color), ..Default::default()
+                    }));
                 continue;
             }
             // 图片独占行真渲染
@@ -7740,7 +8008,11 @@ impl App {
                 ("▎ ", r)
             } else { ("", t) };
             let line_text = format!("{prefix}{body}");
-            col = col.push(mouse_area(container(note_rich(&line_text, 14.5, alpha)).width(Fill).padding([2, 0]))
+            let bg = sel_bg(i);
+            col = col.push(mouse_area(container(note_rich(&line_text, 14.5, alpha)).width(Fill).padding([2, 0])
+                .style(move |_t: &Theme| container::Style {
+                    background: bg.map(iced::Background::Color), ..Default::default()
+                }))
                 .on_press(Message::NoteRenderedClick(i)));
         }
         if in_fence && !fence_buf.is_empty() {
@@ -17587,6 +17859,39 @@ mod tests {
         let gui_src = include_str!("gui.rs");
         assert!(gui_src.contains(concat!("note-", "scroll")));
         assert!(gui_src.contains(concat!("Action::Scroll", " { lines }")));
+    }
+
+    #[test]
+    fn notes_rendered_drag_expand_and_click_suppress() {
+        // 1.0.33：渲染面拖选跨段扩段、选区延续；拖选松手后
+        // 段点击被抑制（不误切段丢选区）。
+        let mut app = App::new();
+        app.notes.content = text_editor::Content::with_text("第一段\n第二段\n第三段");
+        let _ = app.update(Message::NoteRenderedClick(0));
+        assert!(app.notes_expand_rendered_edit(1));
+        let edit = app.notes.rendered_edit.as_ref().unwrap();
+        assert_eq!((edit.line, edit.span), (0, 2));
+        assert!(edit.content.text().contains("第二段"));
+        assert!(app.notes_expand_rendered_edit(1));
+        assert!(!app.notes_expand_rendered_edit(1), "到底不再扩");
+        // 向上扩：从第二段起选往上并入第一段。
+        let _ = app.update(Message::NoteRenderedClick(1));
+        assert!(app.notes_expand_rendered_edit(-1));
+        let edit = app.notes.rendered_edit.as_ref().unwrap();
+        assert_eq!((edit.line, edit.span), (0, 2));
+        // 选区层行映射与选区原文。
+        assert_eq!(note_rendered_line_at("第一段\n第二段\n第三段", 0.0), 0);
+        assert_eq!(note_rendered_line_at("第一段\n第二段\n第三段", 40.0), 1);
+        assert_eq!(note_rendered_line_at("第一段\n第二段\n第三段", 9999.0), 2);
+        app.notes.rendered_sel = Some((2, 0));
+        assert_eq!(app.notes_rendered_sel_text().unwrap(), "第一段\n第二段\n第三段");
+        app.notes.rendered_sel = None;
+        // 拖选松手抑制点击切换。
+        app.notes.suppress_rendered_click_until =
+            Some(Instant::now() + Duration::from_millis(400));
+        let _ = app.update(Message::NoteRenderedClick(2));
+        assert_eq!(app.notes.rendered_edit.as_ref().unwrap().line, 0,
+            "拖选后点击不应切段");
     }
 
     #[test]
