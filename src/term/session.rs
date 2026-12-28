@@ -43,6 +43,10 @@ pub enum TermEvent {
 pub enum SessionControl {
     /// Resize the PTY / SSH channel to cols x rows.
     Resize { cols: u32, rows: u32 },
+    /// 1.0.39: recover a stuck tty (arrows echo as ^[[A): interrupt a
+    /// hung foreground program and restore sane termios locally;
+    /// SSH sends Ctrl-C + stty sane instead.
+    ResetTerminal,
     /// Terminate the session (close PTY / channel).
     Close,
 }

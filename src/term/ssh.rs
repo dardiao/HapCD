@@ -556,6 +556,7 @@ async fn run(
                 Some(SessionControl::Resize { cols, rows }) => {
                     pending_resize = Some((cols.max(1), rows.max(1)));
                 }
+                Some(SessionControl::ResetTerminal) => {}
             },
             input = input_rx.recv() => {
                 if input.is_none() {
@@ -662,6 +663,7 @@ async fn run(
                             latest_resize = Some((cols.max(1), rows.max(1)));
                         }
                         Ok(SessionControl::Close) => close = true,
+                        Ok(SessionControl::ResetTerminal) => {}
                         Err(_) => break,
                     }
                 }
@@ -701,6 +703,7 @@ async fn run(
                                     latest = (cols.max(1), rows.max(1));
                                 }
                                 SessionControl::Close => close = true,
+                                SessionControl::ResetTerminal => {}
                             }
                         }
                         if let Err(e) =
@@ -721,6 +724,7 @@ async fn run(
                         let _ = write_half.close().await;
                         return;
                     }
+                    Some(SessionControl::ResetTerminal) => {}
                 },
                 bytes = writer_input_rx.recv() => match bytes {
                     Some(bytes) => pending.extend(split_input_chunks(bytes)),
@@ -911,6 +915,7 @@ async fn open_shell<H: client::Handler>(
                     Some(SessionControl::Resize { cols, rows }) => {
                         *pending_resize = Some((cols.max(1), rows.max(1)));
                     }
+                    Some(SessionControl::ResetTerminal) => {}
                 },
                 input = input_rx.recv() => {
                     if input.is_none() {
@@ -984,6 +989,7 @@ async fn open_shell<H: client::Handler>(
                 Some(SessionControl::Resize { cols, rows }) => {
                     *pending_resize = Some((cols.max(1), rows.max(1)));
                 }
+                Some(SessionControl::ResetTerminal) => {}
             },
             input = input_rx.recv() => {
                 if input.is_none() {

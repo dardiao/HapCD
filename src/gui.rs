@@ -4822,6 +4822,17 @@ impl App {
                         }
                     }
                     "clear" => self.term_clear_screen(),
+                    "reset_term" => {
+                        if let Some(session) = self.term.sessions.active() {
+                            let _ = session.handle.control.send(
+                                crate::term::session::SessionControl::ResetTerminal,
+                            );
+                            // SSH 无本地 tty 可恢复：Ctrl-C 打断前台 + stty sane。
+                            if session.kind == crate::term::sessions::TermSessionKind::Ssh {
+                                let _ = session.handle.input.send(b"\x03stty sane\r".to_vec());
+                            }
+                        }
+                    }
                     "find" => return self.update(Message::TermFindOpen),
                     _ => {}
                 }
@@ -14653,6 +14664,7 @@ impl App {
                     sep(),
                     item("查找…".into(), format!("{cmd}F"), "find"),
                     item("清屏".into(), format!("⇧{cmd}K"), "clear"),
+                    item("恢复终端（方向键异常）".into(), "".into(), "reset_term"),
                 ]
                 .spacing(2);
                 layers = layers.push(

@@ -173,9 +173,17 @@ impl LocalSession {
             }
         } else {
             #[cfg(unix)]
-            cmd.arg("-i");
+            cmd.args(["-i", "-l"]);
         }
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        // 1.0.39: start from sane termios so a fresh shell always gets
+        // canonical+echo+ISIG and ZLE/readline can take over raw mode
+        // itself; arrows then recall history instead of echoing ^[[A.
+        #[cfg(unix)]
+        if let Some(fd) = pair.master.as_raw_fd() {
+            restore_sane_termios(fd);
+        }
         // Explicit cwd: portable-pty otherwise defaults to $HOME, which is
         // a process-global env var that other code (tests) may mutate; the
         // process working directory always exists and is the sane default
@@ -209,6 +217,7 @@ impl LocalSession {
         drop(pair.slave);
 
         let mut killer = child.clone_killer();
+        let shell_pid = child.process_id();
 
         // Clone the reader and take the writer synchronously, before
         // the MasterPty goes into the takeable slot: teardown may take
@@ -369,6 +378,7 @@ impl LocalSession {
         let control_thread = {
             let master = Arc::clone(&master);
             let mut killer = killer.clone_killer();
+            let shell_pid = shell_pid;
             std::thread::spawn(move || {
                 while let Ok(control) = control_rx.recv() {
                     match control {
@@ -400,6 +410,27 @@ impl LocalSession {
                                     pixel_width: 0,
                                     pixel_height: 0,
                                 });
+                            }
+                        }
+                        SessionControl::ResetTerminal => {
+                            // 1.0.39 方向键回显 ^[[A 恢复：前台程序卡住
+                            // （如 cf logs 挂起）时 tty 停在 canonical+echo，
+                            // 方向键被行规程回显。打断非 shell 前台进程组，
+                            // 再恢复 sane termios，shell 提示符回来后 ZLE
+                            // 重新接管，方向键恢复历史/光标。
+                            #[cfg(unix)]
+                            {
+                                let guard = master.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(master_pty) = guard.as_ref() {
+                                    if let Some(fd) = master_pty.as_raw_fd() {
+                                        let fg = unsafe { libc::tcgetpgrp(fd) };
+                                        let shell = shell_pid.map(|p| p as libc::pid_t);
+                                        if fg > 0 && Some(fg) != shell {
+                                            unsafe { libc::kill(-fg, libc::SIGINT); }
+                                        }
+                                        restore_sane_termios(fd);
+                                    }
+                                }
                             }
                         }
                         SessionControl::Close => {
@@ -699,6 +730,39 @@ fn join_bounded(handle: JoinHandle<()>, timeout: Duration) -> bool {
     done_rx.recv_timeout(timeout).is_ok()
 }
 
+
+/// 1.0.39: `stty sane` equivalent flag transform (pure, testable).
+#[cfg(unix)]
+fn sane_termios(mut t: libc::termios) -> libc::termios {
+    t.c_iflag |= libc::BRKINT | libc::ICRNL | libc::IXON;
+    t.c_iflag &= !(libc::IGNBRK | libc::INLCR | libc::IGNCR | libc::IXOFF | libc::IXANY);
+    t.c_oflag |= libc::OPOST | libc::ONLCR;
+    t.c_oflag &= !(libc::OCRNL | libc::ONOCR | libc::ONLRET);
+    t.c_lflag |= libc::ISIG | libc::ICANON | libc::IEXTEN | libc::ECHO
+        | libc::ECHOE | libc::ECHOK | libc::ECHOCTL | libc::ECHOKE;
+    t.c_lflag &= !(libc::ECHONL | libc::NOFLSH | libc::TOSTOP);
+    t.c_cflag |= libc::CREAD | libc::CS8;
+    t.c_cc[libc::VERASE as usize] = 0x7f;
+    t.c_cc[libc::VINTR as usize] = 3;
+    t.c_cc[libc::VQUIT as usize] = 0x1c;
+    t.c_cc[libc::VSUSP as usize] = 26;
+    t.c_cc[libc::VEOF as usize] = 4;
+    t.c_cc[libc::VMIN as usize] = 1;
+    t.c_cc[libc::VTIME as usize] = 0;
+    t
+}
+
+#[cfg(unix)]
+fn restore_sane_termios(fd: std::os::unix::io::RawFd) {
+    unsafe {
+        let mut t: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut t) == 0 {
+            let t = sane_termios(t);
+            libc::tcsetattr(fd, libc::TCSANOW, &t);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn shell_program() -> &'static str {
     "/bin/zsh"
@@ -849,5 +913,20 @@ mod tests {
         assert!(!is_emfile(&io_error(
             "无法启动 shell（/bin/zsh）：No such file or directory".to_string()
         )));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn sane_termios_restores_canonical_echo_isig() {
+        // 1.0.39: a program leaving tty raw/noecho/noisig (or the
+        // reverse stuck canonical echo) must come back sane.
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        t.c_lflag = libc::ECHONL | libc::TOSTOP;
+        let t = sane_termios(t);
+        assert!(t.c_lflag & libc::ICANON != 0);
+        assert!(t.c_lflag & libc::ECHO != 0);
+        assert!(t.c_lflag & libc::ISIG != 0);
+        assert!(t.c_lflag & libc::TOSTOP == 0);
+        assert_eq!(t.c_cc[libc::VERASE as usize], 0x7f);
+        assert_eq!(t.c_cc[libc::VINTR as usize], 3);
     }
 }
