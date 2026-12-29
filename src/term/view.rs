@@ -1097,8 +1097,14 @@ pub fn key_to_bytes(
                     b"\r".to_vec()
                 }),
                 Named::Backspace => Some(if ctrl {
-                    // Ctrl+Backspace is BS, distinct from plain DEL.
-                    vec![0x08]
+                    // 1.0.40: Ctrl+Backspace = delete word. BS (0x08)
+                    // only deletes one char in ZLE/readline and echoes
+                    // ^H in canonical programs. ^W (0x17) is
+                    // backward-kill-word in ZLE/readline AND the tty
+                    // WERASE char, so canonical-mode programs get word
+                    // erase from the line discipline itself. (Kitty
+                    // protocol programs still get CSI 127;5u above.)
+                    vec![0x17]
                 } else if alt {
                     b"\x1b\x7f".to_vec()
                 } else {
@@ -1410,6 +1416,42 @@ mod tests {
     }
 
     #[test]
+    fn key_ctrl_backspace_deletes_word_and_ctrl_arrows() {
+        // 1.0.40: Ctrl+Backspace -> ^W (word erase everywhere),
+        // Alt+Backspace -> ESC DEL, Ctrl+arrows/Home/End/Delete
+        // carry xterm modifier param 5. Local and SSH share this
+        // encoder, so both surfaces get the same bytes.
+        assert_eq!(
+            key_to_bytes(&Key::Named(Named::Backspace), Modifiers::CTRL, None, TermMode::empty()),
+            Some(vec![0x17])
+        );
+        assert_eq!(
+            key_to_bytes(&Key::Named(Named::Backspace), Modifiers::ALT, None, TermMode::empty()),
+            Some(b"\x1b\x7f".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(&Key::Named(Named::ArrowLeft), Modifiers::CTRL, None, TermMode::empty()),
+            Some(b"\x1b[1;5D".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(&Key::Named(Named::ArrowRight), Modifiers::CTRL, None, TermMode::empty()),
+            Some(b"\x1b[1;5C".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(&Key::Named(Named::Home), Modifiers::CTRL, None, TermMode::empty()),
+            Some(b"\x1b[1;5H".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(&Key::Named(Named::End), Modifiers::CTRL, None, TermMode::empty()),
+            Some(b"\x1b[1;5F".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(&Key::Named(Named::Delete), Modifiers::CTRL, None, TermMode::empty()),
+            Some(b"\x1b[3;5~".to_vec())
+        );
+    }
+
+    #[test]
     fn key_arrows_home_end_delete_page() {
         assert_eq!(
             key_to_bytes(&Key::Named(Named::ArrowUp), Modifiers::empty(), None, TermMode::empty()),
@@ -1570,10 +1612,10 @@ mod tests {
                 "Ctrl+{c}"
             );
         }
-        // Ctrl+Backspace is BS, plain Backspace stays DEL.
+        // 1.0.40: Ctrl+Backspace is ^W (delete word), plain stays DEL.
         assert_eq!(
             key_to_bytes(&Key::Named(Named::Backspace), Modifiers::CTRL, None, TermMode::empty()),
-            Some(vec![0x08])
+            Some(vec![0x17])
         );
     }
 

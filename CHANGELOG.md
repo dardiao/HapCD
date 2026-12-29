@@ -1,3 +1,7 @@
+## 1.0.40
+
+- 终端方向键回显根治（预防而非右键恢复）：前台程序挂起/长跑（如 cf logs 卡住）时 tty 停在 canonical+echo，方向键此前被内核行规程回显成 ^[[A 并污染后续命令行。现在输入层预防：非 shell 前台进程占用 canonical tty 时，方向键/Home/End 等转义序列根本不进 PTY，不再出现字面回显；普通打字、Ctrl-C 照常，vim/less/readline/ZLE 等 raw 模式（ICANON 关）方向键正常放行，shell 提示符下调历史/移光标不受影响。另加 termios 看门狗：前台回到 shell 且 termios 残缺（canonical 但 echo/ISIG 被剥）时自动恢复 sane，不碰 raw 模式、不打断任何合法长命令。右键「恢复终端」保留为兜底，不再是主要手段。Ctrl+Backspace 改发 ^W 删词（此前 BS 只删一字、canonical 程序里回显 ^H；^W 在 ZLE/readline 是 backward-kill-word、又是 tty 的 WERASE，普通程序也删词），Alt+Backspace ESC DEL、Ctrl+方向/Home/End/Delete 的 xterm 修饰参数审计无误，本地与 SSH 共用同一编码。
+
 ## 1.0.39
 
 - 终端方向键回显修复：前台程序卡住（如 cf logs 挂起）或把 tty 模式改乱时，tty 停在 canonical+echo，方向键被行规程回显成 ^[[A 而不是调历史/移光标。本地终端启动即恢复 sane termios（canonical/echo/ISIG/退格 DEL）、shell 改登录+交互启动（ZLE/readline 正常接管）；右键菜单新增「恢复终端（方向键异常）」：打断卡住的非 shell 前台进程组并恢复 sane termios（SSH 发 Ctrl-C + stty sane），提示符回来后方向键即恢复。方向键编码本身（CSI/DECCKM SS3）审计无误。

@@ -255,6 +255,14 @@ impl LocalSession {
             }
         };
 
+        // 1.0.40: dup the master fd for input gating + termios watchdog
+        // (query tcgetpgrp/tcgetattr without holding the slot lock).
+        #[cfg(unix)]
+        let gate_fd: Option<std::os::unix::io::RawFd> = pair
+            .master
+            .as_raw_fd()
+            .map(|fd| unsafe { libc::dup(fd) })
+            .filter(|&fd| fd >= 0);
         let master: MasterSlot = Arc::new(Mutex::new(Some(pair.master)));
 
         let (event_tx, events) = mpsc::channel::<TermEvent>();
@@ -353,11 +361,34 @@ impl LocalSession {
         // was closed first (the 0.8.12/0.8.13 Windows failure).
         let writer = {
             let mut writer = writer_io;
+            #[cfg(unix)]
+            let gate_fd = gate_fd;
+            #[cfg(unix)]
+            let gate_shell = shell_pid;
             std::thread::spawn(move || {
                 while let Ok(bytes) = input_rx.recv() {
+                    // 1.0.40 prevention: while a non-shell foreground
+                    // program owns the tty in canonical+echo mode (hung
+                    // `cf logs`, `sleep`, pipeline), arrow/Home/End escape
+                    // sequences would be echoed literally as ^[[A by the
+                    // line discipline and later pollute the command line.
+                    // Never let them reach the PTY in that state. Plain
+                    // typing, Ctrl-C (ISIG) etc. pass untouched; raw-mode
+                    // apps (vim/less/readline/ZLE, ICANON off) get arrows
+                    // normally. This prevents the garbage instead of
+                    // recovering after it appears.
+                    #[cfg(unix)]
+                    let bytes = gate_canonical_input(bytes, gate_fd, gate_shell);
+                    if bytes.is_empty() {
+                        continue;
+                    }
                     if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
                         break;
                     }
+                }
+                #[cfg(unix)]
+                if let Some(fd) = gate_fd {
+                    unsafe { libc::close(fd) };
                 }
                 // input channel closed (teardown dropped its
                 // keepalive sender after the pseudoconsole close):
@@ -438,6 +469,52 @@ impl LocalSession {
                             break;
                         }
                     }
+                }
+            })
+        };
+
+        // ---- 1.0.40 termios watchdog (Unix) ----
+        // Poll foreground pgrp + termios; when foreground returns to
+        // the shell but termios is left broken-canonical (ICANON on yet
+        // ECHO/ISIG off — an app that died mid-mode-change), restore
+        // sane automatically so the prompt types/echoes normally and
+        // ZLE/readline can take over. Never touches raw mode (ICANON
+        // off = ZLE/vim/readline active) and never signals any
+        // foreground program, so legit long commands are untouched.
+        #[cfg(unix)]
+        let watchdog_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        let watchdog = {
+            let stop = Arc::clone(&watchdog_stop);
+            let shell = shell_pid;
+            // second dup: writer owns gate_fd
+            let fd = gate_fd.and_then(|f| {
+                let d = unsafe { libc::dup(f) };
+                if d >= 0 { Some(d) } else { None }
+            });
+            std::thread::spawn(move || {
+                if let Some(fd) = fd {
+                    let mut was_app = false;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(200));
+                        let fg = unsafe { libc::tcgetpgrp(fd) };
+                        if fg <= 0 { continue; }
+                        let is_shell = shell.map(|p| p as libc::pid_t) == Some(fg);
+                        if !is_shell {
+                            was_app = true;
+                            continue;
+                        }
+                        if was_app {
+                            was_app = false;
+                            let mut t: libc::termios = unsafe { std::mem::zeroed() };
+                            if unsafe { libc::tcgetattr(fd, &mut t) } == 0
+                                && should_restore_on_shell_return(t.c_lflag)
+                            {
+                                restore_sane_termios(fd);
+                            }
+                        }
+                    }
+                    unsafe { libc::close(fd) };
                 }
             })
         };
@@ -574,10 +651,21 @@ impl LocalSession {
             let mut control_thread = Some(control_thread);
             let mut closer = Some(closer);
             let input_keepalive = input_tx.clone();
+            #[cfg(unix)]
+            let watchdog_stop = Arc::clone(&watchdog_stop);
+            #[cfg(unix)]
+            let mut watchdog = Some(watchdog);
             let teardown_report = Arc::clone(&report);
             #[cfg(windows)]
             let conhost = conhost;
             Box::new(move || {
+                #[cfg(unix)]
+                {
+                    watchdog_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(w) = watchdog.take() {
+                        join_bounded(w, Duration::from_secs(2));
+                    }
+                }
                 let _ = killer.kill();
                 let _ = close_trigger_tx.send(());
                 // Fast path: the pseudoconsole close normally
@@ -730,6 +818,81 @@ fn join_bounded(handle: JoinHandle<()>, timeout: Duration) -> bool {
     done_rx.recv_timeout(timeout).is_ok()
 }
 
+
+/// 1.0.40: gate decision (pure). Gate only when a non-shell
+/// foreground program owns a canonical-mode tty.
+#[cfg(unix)]
+fn should_gate_canonical(fg: libc::pid_t, shell: Option<u32>, lflag: libc::tcflag_t) -> bool {
+    fg > 0
+        && shell.map(|p| p as libc::pid_t) != Some(fg)
+        && lflag & libc::ICANON != 0
+}
+
+/// 1.0.40: auto-restore decision on foreground returning to shell
+/// (pure). Only broken-canonical (echo/isig stripped); raw mode
+/// (ZLE/readline) and healthy canonical are left alone.
+#[cfg(unix)]
+fn should_restore_on_shell_return(lflag: libc::tcflag_t) -> bool {
+    lflag & libc::ICANON != 0 && (lflag & libc::ECHO == 0 || lflag & libc::ISIG == 0)
+}
+
+/// 1.0.40: strip escape sequences (CSI/SS3/Alt-char) from input
+/// destined for a canonical tty, keeping plain bytes and control
+/// chars like Ctrl-C/Tab/Backspace/Enter (pure, testable).
+#[cfg(unix)]
+fn strip_escape_sequences(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            match bytes.get(i + 1) {
+                Some(b'[') => {
+                    // CSI: params/intermediates until final 0x40..=0x7e
+                    let mut j = i + 2;
+                    while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    i = (j + 1).min(bytes.len());
+                }
+                Some(b'O') => {
+                    i = (i + 3).min(bytes.len()); // SS3 + final
+                }
+                Some(_) => {
+                    i += 2; // Alt+char
+                }
+                None => {
+                    i += 1; // lone ESC
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn gate_canonical_input(
+    bytes: Vec<u8>,
+    fd: Option<std::os::unix::io::RawFd>,
+    shell: Option<u32>,
+) -> Vec<u8> {
+    let Some(fd) = fd else { return bytes };
+    if !bytes.contains(&0x1b) {
+        return bytes; // fast path: nothing to gate
+    }
+    let fg = unsafe { libc::tcgetpgrp(fd) };
+    let mut t: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut t) } != 0 {
+        return bytes;
+    }
+    if should_gate_canonical(fg, shell, t.c_lflag) {
+        strip_escape_sequences(&bytes)
+    } else {
+        bytes
+    }
+}
 
 /// 1.0.39: `stty sane` equivalent flag transform (pure, testable).
 #[cfg(unix)]
@@ -914,6 +1077,35 @@ mod tests {
             "无法启动 shell（/bin/zsh）：No such file or directory".to_string()
         )));
     }
+    #[cfg(unix)]
+    #[test]
+    fn canonical_gate_prevents_arrow_echo() {
+        // Hung foreground app (fg != shell) + canonical: gate.
+        assert!(should_gate_canonical(999, Some(111), libc::ICANON | libc::ECHO));
+        // Shell foreground (ZLE prompt): never gate.
+        assert!(!should_gate_canonical(111, Some(111), libc::ICANON | libc::ECHO));
+        // Raw-mode app (vim/less/readline, ICANON off): arrows pass.
+        assert!(!should_gate_canonical(999, Some(111), libc::ECHO));
+        // Arrows/Home/SS3 stripped, typing + Ctrl-C preserved.
+        assert_eq!(strip_escape_sequences(b"\x1b[A\x1b[B"), b"");
+        assert_eq!(strip_escape_sequences(b"\x1bOA"), b"");
+        assert_eq!(strip_escape_sequences(b"ab\x1b[Hc\x03\r"), b"abc\x03\r");
+        assert_eq!(strip_escape_sequences(b"\x1b[1;2D"), b"");
+        assert_eq!(strip_escape_sequences(b"plain"), b"plain");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watchdog_restores_only_broken_canonical() {
+        assert!(should_restore_on_shell_return(libc::ICANON));
+        assert!(should_restore_on_shell_return(libc::ICANON | libc::ECHO));
+        assert!(!should_restore_on_shell_return(
+            libc::ICANON | libc::ECHO | libc::ISIG
+        ));
+        // Raw ZLE/readline: never touch.
+        assert!(!should_restore_on_shell_return(0));
+    }
+
     #[cfg(unix)]
     #[test]
     fn sane_termios_restores_canonical_echo_isig() {
