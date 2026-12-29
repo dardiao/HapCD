@@ -1792,6 +1792,10 @@ struct App {
     last_system_check: Instant,
     /// 1.0.20 后台查 GitHub 最新 Release tag（如 v1.0.21），状态栏版本号变绿+↑。
     latest_release: Arc<std::sync::Mutex<Option<String>>>,
+    /// 1.0.45 在线更新状态机（下载先行、校验、确认才装）。
+    update_state: crate::update::Shared,
+    show_update: bool,
+    update_confirm_install: bool,
 }
 
 /// 0.9.0 下载侧栏状态筛选。
@@ -2839,7 +2843,12 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
-    OpenReleases, // 状态栏版本号点击：打开 GitHub Releases（不自动下载/安装）
+    OpenReleases, // 状态栏版本号点击：打开在线更新弹窗
+    UpdateClose,
+    UpdateDownload,
+    UpdateInstallAsk,
+    UpdateInstallConfirm,
+    UpdateOpenReleasesPage,
     // ---- 0.9.0 新 UI 外壳 ----
     ToggleSidebar,              // 折叠/展开工具侧栏（⌘B / 顶栏按钮，四工具统一）
     SidebarDragStart,           // 按下侧栏右边缘拖动手柄
@@ -3323,14 +3332,21 @@ impl App {
             system_dark: system_is_dark(),
             last_system_check: Instant::now(),
             latest_release: Arc::new(std::sync::Mutex::new(None)),
+            update_state: crate::update::new_shared(),
+            show_update: false,
+            update_confirm_install: false,
         };
         spawn_release_check(app.latest_release.clone());
+        crate::update::spawn_check(app.update_state.clone(), |tag| {
+            version_newer(tag, env!("CARGO_PKG_VERSION"))
+        });
         app
     }
 
     /// 任一弹窗开着（新建/设置/SSH 提问/新建主机/SFTP 提问）。
     fn modal_open(&self) -> bool {
         self.show_create
+            || self.show_update
             || self.show_settings
             || self.term.prompt.is_some()
             || self.term.show_new_host
@@ -3739,6 +3755,43 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::OpenReleases => {
+                self.show_update = true;
+                self.update_confirm_install = false;
+                crate::update::spawn_check(self.update_state.clone(), |tag| {
+                    version_newer(tag, env!("CARGO_PKG_VERSION"))
+                });
+                Task::none()
+            }
+            Message::UpdateClose => {
+                self.show_update = false;
+                self.update_confirm_install = false;
+                Task::none()
+            }
+            Message::UpdateDownload => {
+                crate::update::spawn_download(self.update_state.clone());
+                Task::none()
+            }
+            Message::UpdateInstallAsk => {
+                self.update_confirm_install = true;
+                Task::none()
+            }
+            Message::UpdateInstallConfirm => {
+                let file = match &*self.update_state.lock().unwrap() {
+                    crate::update::UpdateState::Ready { file, .. } => Some(file.clone()),
+                    _ => None,
+                };
+                if let Some(file) = file {
+                    match crate::update::install(&file) {
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => {
+                            *self.update_state.lock().unwrap() =
+                                crate::update::UpdateState::Failed(format!("安装启动失败：{e}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::UpdateOpenReleasesPage => {
                 open_url("https://github.com/dardiao/HapCD/releases");
                 Task::none()
             }
@@ -8013,6 +8066,8 @@ impl App {
             && self.store.auth.sftp_editor_display == "floating"
         {
             modal(base, self.sftp_editor_view(), Message::SftpEditorClose)
+        } else if self.show_update {
+            modal(base, self.update_dialog(), Message::UpdateClose)
         } else if self.palette_open {
             modal(base, self.palette_dialog(), Message::PaletteClose)
         } else if self.show_shortcuts {
@@ -9985,6 +10040,75 @@ impl App {
     /// ⌘K 命令面板：动词（dl/ssh/sftp/tg）+ 动作搜索。
     /// 0.9.2 快捷键速查弹窗（? 打开，Esc/再按 ?/点关闭关掉）。
     /// 内容来自 SHORTCUT_ROWS，与代码里真实存在的键逐项对齐。
+    /// 1.0.45 在线更新弹窗：检查→（点下载）竞速下载+校验→就绪停住
+    /// →「重启并安装」二次确认。后台绝不自动下载/安装。
+    fn update_dialog(&self) -> Element<'_, Message> {
+        use crate::update::UpdateState as U;
+        let state = self.update_state.lock().unwrap().clone();
+        let (status, mut actions): (String, Vec<Element<'_, Message>>) = match &state {
+            U::Idle => (
+                format!("当前 v{}。点「检查更新」或打开 Releases 页。", env!("CARGO_PKG_VERSION")),
+                vec![button(text("检查更新").size(12)).padding([4, 12]).on_press(Message::OpenReleases).into()],
+            ),
+            U::Checking => ("正在检查…".into(), vec![]),
+            U::Available { tag } => (
+                format!("有新版 {tag}（当前 v{}）。下载在后台进行，装不装你说了算。", env!("CARGO_PKG_VERSION")),
+                vec![button(text("下载更新").size(12)).padding([4, 12]).on_press(Message::UpdateDownload).into()],
+            ),
+            U::Downloading { tag, done, total, route } => {
+                let pct = if *total > 0 { done * 100 / total } else { 0 };
+                (format!("下载 {tag}：{pct}%（{done}/{total} 字节 · {route}）"), vec![])
+            }
+            U::Ready { tag, .. } => {
+                if self.update_confirm_install {
+                    (
+                        format!("{tag} 已下载并校验通过。重启并安装会退出当前 HapCD，确认？"),
+                        vec![button(text("确认重启并安装").size(12)).padding([4, 12]).on_press(Message::UpdateInstallConfirm).into()],
+                    )
+                } else {
+                    (
+                        format!("{tag} 已下载并校验通过，尚未安装。"),
+                        vec![button(text("重启并安装").size(12)).padding([4, 12]).on_press(Message::UpdateInstallAsk).into()],
+                    )
+                }
+            }
+            U::Failed(e) => (
+                format!("更新失败：{e}"),
+                vec![button(text("重试下载").size(12)).padding([4, 12]).on_press(Message::UpdateDownload).into()],
+            ),
+        };
+        actions.push(
+            button(text("打开 Releases").size(12))
+                .padding([4, 12])
+                .style(ghost_style)
+                .on_press(Message::UpdateOpenReleasesPage)
+                .into(),
+        );
+        actions.push(
+            button(text("关闭").size(12))
+                .padding([4, 12])
+                .style(ghost_style)
+                .on_press(Message::UpdateClose)
+                .into(),
+        );
+        let mut btn_row = row![].spacing(8);
+        for a in actions {
+            btn_row = btn_row.push(a);
+        }
+        container(
+            column![
+                text("在线更新").size(14),
+                text(status).size(12.5),
+                btn_row,
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fixed(460.0))
+        .padding(14)
+        .style(container::rounded_box)
+        .into()
+    }
+
     fn shortcuts_dialog(&self) -> Element<'_, Message> {
         let mut col = column![
             row![

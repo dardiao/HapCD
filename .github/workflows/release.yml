@@ -207,10 +207,12 @@ jobs:
 
           视频解析与流媒体合并需要系统装有 yt-dlp 与 ffmpeg。用法见仓库 README，历史记录见 CHANGELOG.md。
           EOF
+          (cd dist && sha256sum HapCD-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
           gh release create "${{ github.ref_name }}" \
             --title "HapCD ${{ github.ref_name }}" \
             --notes-file release-notes.md \
             dist/HapCD-*-macos-aarch64.dmg \
             dist/HapCD-*-macos-aarch64.zip \
             dist/HapCD-*-windows-x86_64-setup.exe \
-            dist/HapCD-*-windows-x86_64.zip
+            dist/HapCD-*-windows-x86_64.zip \
+            dist/SHA256SUMS.txt

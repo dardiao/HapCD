@@ -41,6 +41,7 @@ mod term;
 mod term_logic;
 // 终端 UX 纯逻辑（0.14.0）：右键菜单状态机/查找/撰写/文件面板/录制。
 mod term_panel;
+mod update;
 mod yt;
 
 use anyhow::{anyhow, Context, Result};
