@@ -1,3 +1,7 @@
+## 1.0.51
+
+- 仓库老文件审计：删除 icon-options 图标草稿、egui 时代 7.4MB NotoSansSC 子集字体（现用系统字体栈）；.gitignore 补 .DS_Store/*.part/.hapcd。保留 .cargo（Windows 免 NASM）、build.rs（exe 图标）、rust-toolchain（版本锁定）、run-serve.command（嗅探服务双击启动，CI 随包）、assets 图标/字体/plist。补丁包改为自包含形态，纳入上述文件。
+
 ## 1.0.50
 
 - 文件面板行右键菜单做成正规菜单：每项全宽行、左对齐、统一内边距，悬停才出胶囊底（此前按钮按文字宽收缩，参差不齐），删除红字；菜单为悬浮弹窗（照终端右键菜单，定位在右键点击处、点外/Esc 关闭），不在列表内嵌展开。

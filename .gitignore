@@ -1,3 +1,6 @@
 /target/
 /test-out/
 .haprdl/
+.hapcd/
+.DS_Store
+*.part

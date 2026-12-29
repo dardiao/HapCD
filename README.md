@@ -1,6 +1,6 @@
 # HapCD
 
-**当前最新版：v1.0.50**
+**当前最新版：v1.0.51**
 
 HapCD 是一个用 Rust 写的桌面工具，把日常下载和终端工作收进同一个程序：多线程下载、视频页面解析、浏览器嗅探、Telegram 下载、本地/SSH 终端、SFTP 文件传输、笔记和加密钥匙串。图形界面与命令行共用同一套引擎和数据目录。
 
@@ -113,6 +113,6 @@ cargo build --release
 
 HapCD 本体（自有代码，含浏览器扩展与图标）为 [MIT 许可](LICENSE)，Copyright (c) 2026 Hap Series Inc.。终端与 SSH/SFTP 的设计参考过 Navop、ShellRS 等同类软件的行为与信息架构，代码为全新自写，未复制或改编其源码。
 
-第三方组件保留各自许可，不在本体的 MIT 授权范围内：Rust 依赖均为宽松许可（MIT / Apache-2.0 / BSD / Zlib / ISC / Unicode 等，双许可的取宽松项），SSH/SFTP 协议层建在上游 russh / russh-sftp 之上；内嵌字体 Symbols Nerd Font Mono 与 Noto Sans SC（子集）为 SIL Open Font License 1.1，许可文本见 `assets/fonts/LICENSE-NerdFonts.txt`，随包分发时保留。视频解析调用系统安装的 yt-dlp / ffmpeg（不随包分发），其许可归各自项目。
+第三方组件保留各自许可，不在本体的 MIT 授权范围内：Rust 依赖均为宽松许可（MIT / Apache-2.0 / BSD / Zlib / ISC / Unicode 等，双许可的取宽松项），SSH/SFTP 协议层建在上游 russh / russh-sftp 之上；内嵌字体 Symbols Nerd Font Mono 为 SIL Open Font License 1.1，许可文本见 `assets/fonts/LICENSE-NerdFonts.txt`，随包分发时保留。视频解析调用系统安装的 yt-dlp / ffmpeg（不随包分发），其许可归各自项目。
 
 下载内容请遵守目标站点的服务条款与当地法律。
