@@ -148,6 +148,8 @@ const STATUS_BAR_H: f32 = 27.0;
 /// 窗口级标题栏的固定高度（0.8.0：36px 全宽一行，横跨 dock + 内容区；
 /// 终端页的会话标签栏搬进这里；`term_area_size` 高度公式用它扣顶）。
 const TITLE_BAR_H: f32 = 42.0;
+/// 1.0.46：顶排所有图标键/标签/文字键统一高度（用户标注调一致）。
+const TITLE_BAR_ITEM_H: f32 = 28.0;
 /// 撰写窗格高 / 查找条高（0.14.0，渲染与 term_area_size 共用）。
 const COMPOSE_PANE_H: f32 = 132.0;
 /// 片段区展开时撰写窗格多出的高度（片段名输入行 + 片段列表 +
@@ -1465,6 +1467,7 @@ struct TermUi {
     sftp: SftpUi,
     status_line: String,
     window_size: Size, // 窗口 resize 事件更新；算 PTY 尺寸的基准
+    focus_redraw_frames: u8, // 1.0.47 焦点恢复后剩余强制重绘帧数
     // 0.10.6 鼠标/滚轮/闪烁状态。
     wheel_remainder: f32, // 像素滚轮分数行余数（触控板小幅滑动累积）
     selecting: bool,      // 左键拖选进行中
@@ -1528,6 +1531,7 @@ impl Default for TermUi {
             // 和 run_gui() 的 window_size(1024x768) 一致，收到第一个
             // resize 事件前就用它算 PTY 尺寸。
             window_size: Size::new(1024.0, 768.0),
+            focus_redraw_frames: 0,
             wheel_remainder: 0.0,
             selecting: false,
             mouse_reported: false,
@@ -3430,7 +3434,9 @@ impl App {
             // 主窗口只有一个，Id 不用分）；收到后更新 window_size 并重算 PTY。
             iced::window::events().filter_map(|(_id, event)| match event {
                 iced::window::Event::Resized(size) => Some(Message::TermResize(size)),
-                iced::window::Event::Focused | iced::window::Event::Rescaled(_) => {
+                iced::window::Event::Focused
+                | iced::window::Event::Moved(_)
+                | iced::window::Event::Rescaled(_) => {
                     Some(Message::WindowFocusRegained)
                 }
                 _ => None,
@@ -3884,6 +3890,12 @@ impl App {
             Message::TermTick => {
                 // 终端快速排空：只排终端事件（带单帧预算），其余维护
                 // 仍归 300ms Tick。OSC 52 复制请求顺带写剪贴板。
+                if self.term.focus_redraw_frames > 0 {
+                    self.term.focus_redraw_frames -= 1;
+                    for session in self.term.sessions.sessions.iter_mut() {
+                        session.term.force_redraw();
+                    }
+                }
                 if self.page == Page::Terminal {
                     if let Some(text) = self.term_poll_events() {
                         return iced::clipboard::write(text);
@@ -6425,6 +6437,13 @@ impl App {
                 Task::none()
             }
             Message::TermResize(size) => {
+                // 1.0.47: Windows 最小化/遮挡恢复时可能先报异常小尺寸，
+                // 照单全收会把网格缩到几列、提示符 reflow 只剩尾段
+                // ('ams\HapCD>')，恢复后也回不来。异常小尺寸直接忽略，
+                // 等真尺寸事件。
+                if size.width < 320.0 || size.height < 240.0 {
+                    return Task::none();
+                }
                 if self.term.window_size != size {
                     self.term.window_size = size;
                     // 窗口尺寸一变就重算 PTY（TermState::resize 尺寸没变时
@@ -6440,11 +6459,16 @@ impl App {
                 // ConPTY/shell 收到 resize 会按当前宽度重画提示符，
                 // 截断的尾段和错位游标随之恢复。新开标签正常、
                 // 旧标签白屏正是缓存失效而非会话坏了。
+                // 1.0.47 深修：1.0.42 在焦点恢复时清 last_sent_size
+                // 重发同尺寸 PTY resize，ConPTY 收到同尺寸 resize 会
+                // 整屏重绘/清屏，cmd 只重画提示符尾段——切回变异
+                // 反而被这一步触发/放大。焦点恢复只重绘画布，绝不
+                // 碰 PTY 尺寸；且 wgpu surface 刚恢复时首帧可能被丢，
+                // 连排 12 帧（TermTick 16ms）强制重绘兜底。
                 for session in self.term.sessions.sessions.iter_mut() {
                     session.term.force_redraw();
-                    session.last_sent_size = None;
                 }
-                self.term_apply_size();
+                self.term.focus_redraw_frames = 12;
                 Task::none()
             }
             // ---- SFTP 双栏 ----
@@ -14633,9 +14657,10 @@ impl App {
             .height(Length::Fixed(TITLE_BAR_H))
             .align_y(iced::alignment::Vertical::Center);
         let collapse = tooltip(
-            button(icon(Icon::SidebarCollapse, 16.0))
+            button(container(icon(Icon::SidebarCollapse, 16.0)).height(Fill).align_y(iced::alignment::Vertical::Center))
                 .on_press(Message::ToggleSidebar)
-                .padding([4, 8])
+                .height(Length::Fixed(TITLE_BAR_ITEM_H))
+                .padding([0, 8])
                 // 0.15.5：与右端文件夹键同口径，静止纯图标、悬浮才胶囊
                 .style(nav_style(false)),
             text(sidebar_toggle_tooltip(self.sidebar_collapsed)).size(12),
@@ -14649,9 +14674,10 @@ impl App {
             // 0.9.9：>_ 新建本地终端移到隐藏键后面（用户标注），
             // 然后才是会话标签；纯图标 tooltip 带快捷键（⌘T）。
             let add = tooltip(
-                button(icon(Icon::Terminal, 14.0))
+                button(container(icon(Icon::Terminal, 14.0)).height(Fill).align_y(iced::alignment::Vertical::Center))
                     .on_press(Message::TermNewLocal)
-                    .padding([4, 10])
+                    .height(Length::Fixed(TITLE_BAR_ITEM_H))
+                    .padding([0, 10])
                     .style(top_add_style()),
                 text(format!("新建本地终端 {}T", cmd_key_label())).size(12),
                 tooltip::Position::Bottom,
@@ -14682,16 +14708,18 @@ impl App {
                     .is_some_and(|s| matches!(s.status, SessionStatus::Error(_)));
                 if active_failed {
                     right = right.push(
-                        button(text("重试"))
+                        button(container(text("重试")).height(Fill).align_y(iced::alignment::Vertical::Center))
                         .on_press(Message::TermSshRetry)
-                        .padding([4, 10])
+                        .height(Length::Fixed(TITLE_BAR_ITEM_H))
+                        .padding([0, 10])
                         .style(button::primary),
                     );
                 }
                 right = right.push(
-                    button(text("断开"))
+                    button(container(text("断开")).height(Fill).align_y(iced::alignment::Vertical::Center))
                     .on_press(Message::TermSshDisconnect)
-                    .padding([4, 10])
+                    .height(Length::Fixed(TITLE_BAR_ITEM_H))
+                    .padding([0, 10])
                     .style(button::secondary),
                 );
             }
@@ -14704,12 +14732,13 @@ impl App {
             let panel_open = self.term.sftp_panel_open;
             bar = bar.push(
                 tooltip(
-                    button(if panel_open {
+                    button(container(if panel_open {
                         icon_accent(Icon::Transfer, 15.0)
                     } else {
                         icon(Icon::Transfer, 15.0)
-                    })
-                    .padding(5)
+                    }).height(Fill).align_y(iced::alignment::Vertical::Center))
+                    .height(Length::Fixed(TITLE_BAR_ITEM_H))
+                    .padding([0, 6])
                     .style(nav_style(panel_open))
                     .on_press(Message::TermSftpToggle),
                     text(format!("SFTP 文件传输 {}6", cmd_key_label())).size(12),
@@ -15592,13 +15621,15 @@ impl App {
             if !status.is_empty() {
                 label_row = label_row.push(text(status).size(11));
             }
-            let label = button(label_row)
+            let label = button(container(label_row).height(Fill).align_y(iced::alignment::Vertical::Center))
             .on_press(Message::TermSessionSwitch(session.id))
-            .padding(iced::Padding { top: 4.0, right: 4.0, bottom: 4.0, left: 8.0 })
+            .height(Length::Fixed(TITLE_BAR_ITEM_H))
+            .padding(iced::Padding { top: 0.0, right: 4.0, bottom: 0.0, left: 8.0 })
             .style(session_tab_button_style(active));
-            let close = button(icon(Icon::Close, 12.0))
+            let close = button(container(icon(Icon::Close, 12.0)).height(Fill).align_y(iced::alignment::Vertical::Center))
                 .on_press(Message::TermSessionClose(session.id))
-                .padding(iced::Padding { top: 4.0, right: 6.0, bottom: 4.0, left: 2.0 })
+                .height(Length::Fixed(TITLE_BAR_ITEM_H))
+                .padding(iced::Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 2.0 })
                 .style(session_tab_button_style(active));
             tabs = tabs.push(
                 // 标签带文字不弹提示；× 关闭谁都懂，也不弹
@@ -15609,8 +15640,9 @@ impl App {
                         .align_y(iced::alignment::Vertical::Center),
                 )
                 .style(session_tab_style(active))
+                .height(Length::Fixed(TITLE_BAR_ITEM_H))
                 .align_y(iced::alignment::Vertical::Center)
-                .padding([2, 4]),
+                .padding([0, 4]),
             );
         }
         scrollable(tabs)
@@ -20025,6 +20057,22 @@ mod tests {
         wide.term.window_size = Size::new(1600.0, 900.0);
         assert_eq!(wide.term_area_size(), Size::new(1284.0, 807.0));
         assert_eq!(wide.term_size(), (140, 37));
+    }
+
+    #[test]
+    fn bogus_tiny_resize_ignored_and_focus_schedules_redraw_frames() {
+        // 1.0.47: Windows minimize/occlusion restore can report a
+        // bogus tiny size first; accepting it shrinks the grid to a
+        // few cols and reflows the prompt to its tail. Focus regain
+        // must schedule repaint frames without touching PTY size.
+        let mut app = App::new();
+        let before = app.term.window_size;
+        let _ = app.update(Message::TermResize(Size::new(160.0, 28.0)));
+        assert_eq!(app.term.window_size, before);
+        let _ = app.update(Message::WindowFocusRegained);
+        assert_eq!(app.term.focus_redraw_frames, 12);
+        let _ = app.update(Message::TermTick);
+        assert_eq!(app.term.focus_redraw_frames, 11);
     }
 
     #[test]

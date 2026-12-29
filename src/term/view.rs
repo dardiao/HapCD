@@ -409,7 +409,7 @@ pub struct TermCanvasState {
     /// layout churn — sidebar/compose toggles, session switch —
     /// must repaint at the new geometry, never reuse a frame
     /// painted for another size/session).
-    painted_size_bits: Cell<(u32, u32)>,
+    painted_size_bits: Cell<(u32, u32, u32, u32)>,
     painted_grid: Cell<(u16, u16)>,
 }
 
@@ -429,7 +429,7 @@ impl Default for TermCanvasState {
             line_height_bits: Cell::new(0),
             suggestion: std::cell::RefCell::new(None),
             suggestion_opacity_bits: Cell::new(0),
-            painted_size_bits: Cell::new((0, 0)),
+            painted_size_bits: Cell::new((0, 0, 0, 0)),
             painted_grid: Cell::new((0, 0)),
         }
     }
@@ -682,7 +682,12 @@ impl<'a> Program<TermCanvasEvent> for TermCanvas<'a> {
             || state.suggestion.borrow().as_deref() != self.suggestion.as_deref()
             || state.suggestion_opacity_bits.get() != self.suggestion_opacity.to_bits()
             || state.painted_size_bits.get()
-                != (bounds.width.to_bits(), bounds.height.to_bits())
+                != (
+                    bounds.x.to_bits(),
+                    bounds.y.to_bits(),
+                    bounds.width.to_bits(),
+                    bounds.height.to_bits(),
+                )
             || state.painted_grid.get() != (self.term.cols(), self.term.rows())
         {
             state.cache.clear();
@@ -696,9 +701,12 @@ impl<'a> Program<TermCanvasEvent> for TermCanvas<'a> {
                 .set(self.suggestion_opacity.to_bits());
             *state.suggestion.borrow_mut() = self.suggestion.clone();
             *state.font_family.borrow_mut() = self.font_family.to_string();
-            state
-                .painted_size_bits
-                .set((bounds.width.to_bits(), bounds.height.to_bits()));
+            state.painted_size_bits.set((
+                bounds.x.to_bits(),
+                bounds.y.to_bits(),
+                bounds.width.to_bits(),
+                bounds.height.to_bits(),
+            ));
             state
                 .painted_grid
                 .set((self.term.cols(), self.term.rows()));

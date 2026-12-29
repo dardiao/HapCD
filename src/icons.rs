@@ -257,15 +257,17 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
             },
         ],
         Icon::Download => vec![
-            // HapDNS ArrowDownIcon 原路径：M12 5v14 / m5.5 12.5 6.5 6.5 6.5-6.5。
-            Segment::Line(p(12.0, 5.0), p(12.0, 19.0)),
+            // 1.0.46 重设计（细线统一系）：短箭杆 + 小箭头落入开口托盘，
+            // 光学边界 4.5–19.5 与终端窗框同宽，rail/顶栏小尺寸也清晰。
+            Segment::Line(p(12.0, 3.8), p(12.0, 14.8)),
             Segment::Polyline {
-                points: vec![p(5.5, 12.5), p(12.0, 19.0), p(18.5, 12.5)],
+                points: vec![p(7.2, 10.6), p(12.0, 15.4), p(16.8, 10.6)],
                 closed: false,
             },
-            // 0.9.8 特色母题：托盘改光盘盘底弧（圆心 (12,12.5) r8.5，
-            // 35°→145° 的下弧），箭头落入盘心，与 V2 logo 同构图。
-            Segment::Arc { center: p(12.0, 12.5), radius: 8.5, start_deg: 35.0, end_deg: 145.0 },
+            Segment::Polyline {
+                points: vec![p(4.5, 16.2), p(4.5, 19.4), p(19.5, 19.4), p(19.5, 16.2)],
+                closed: false,
+            },
         ],
         Icon::Telegram => vec![
             // 新画：纸飞机轮廓（Lucide `send` 式：m22 2-7 20-4-9-9-4Z）。
@@ -305,9 +307,15 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
             },
         ],
         Icon::Terminal => vec![
-            // 新画：`>_` 提示符。`>` 用折线，`_` 用横线。
+            // 1.0.46 重设计（细线统一系）：圆角窗框 + 内置 > 提示符，
+            // 下划线走强调色（accent_segments）；与下载托盘同光学宽。
+            Segment::RoundedRect {
+                top_left: p(3.5, 5.0),
+                size: Size::new(17.0, 14.0),
+                radius: 2.5,
+            },
             Segment::Polyline {
-                points: vec![p(7.0, 7.0), p(12.0, 12.0), p(7.0, 17.0)],
+                points: vec![p(7.0, 9.3), p(10.6, 12.0), p(7.0, 14.7)],
                 closed: false,
             },
         ],
@@ -543,7 +551,9 @@ pub fn accent_segments(icon: Icon) -> Vec<Segment> {
         // 盘心点：脉搏峰值。
         Icon::Activity => vec![Segment::Dot { center: p(9.5, 5.5), radius: 1.2 }],
         // 终端下划线（logo 左下 >_ 的下划线）。
-        Icon::Terminal => vec![Segment::Line(p(13.5, 17.0), p(19.0, 17.0))],
+        Icon::Terminal => vec![Segment::Line(p(12.6, 15.0), p(16.6, 15.0))],
+        // 下载托盘盘心点（光盘细线系）。
+        Icon::Download => vec![Segment::Dot { center: p(12.0, 19.4), radius: 1.0 }],
         // 笔记装订孔盘心点。
         Icon::Note => vec![Segment::Dot { center: p(7.25, 12.0), radius: 1.1 }],
         _ => Vec::new(),
@@ -1277,23 +1287,11 @@ mod tests {
                 Segment::Line(Point::new(15.5, 15.5), Point::new(20.0, 20.0)),
             ]
         );
-        // Download 必须以 ArrowDownIcon 的两条原路径开头。
+        // 1.0.46 Download/Terminal 细线重设计：托盘/窗框同光学宽。
         let download = segments(Icon::Download);
-        assert_eq!(
-            download[0],
-            Segment::Line(Point::new(12.0, 5.0), Point::new(12.0, 19.0))
-        );
-        assert_eq!(
-            download[1],
-            Segment::Polyline {
-                points: vec![
-                    Point::new(5.5, 12.5),
-                    Point::new(12.0, 19.0),
-                    Point::new(18.5, 12.5),
-                ],
-                closed: false,
-            }
-        );
+        assert_eq!(download.len(), 3);
+        assert_eq!(download[0], Segment::Line(Point::new(12.0, 3.8), Point::new(12.0, 14.8)));
+        assert!(matches!(segments(Icon::Terminal)[0], Segment::RoundedRect { .. }));
         // SunIcon：中心圆 cx12 cy12 r4 + 4 条竖/横射线 + 4 条斜射线。
         assert_eq!(
             segments(Icon::Sun),
