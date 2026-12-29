@@ -1444,7 +1444,10 @@ pub async fn download_yt(
                 g.push_str(&line);
                 g.push('\n');
                 if g.len() > 4096 {
-                    let cut = g.len() - 4096;
+                    // 1.0.44：cut 可能落在多字节字符中间，drain 会 panic
+                    // 杀掉读 stderr 的任务，管道塞满后 yt-dlp 永久挂住。
+                    let mut cut = g.len() - 4096;
+                    while !g.is_char_boundary(cut) { cut += 1; }
                     g.drain(..cut);
                 }
             }

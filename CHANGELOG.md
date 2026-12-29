@@ -1,3 +1,19 @@
+## 1.0.44
+
+- 全盘审计优化：HF_TOKEN 只发给真 huggingface.co 域名（此前子串匹配，仿冒域名能骗到令牌）；yt-dlp 中文报错不再因 UTF-8 边界 panic 挂死下载；限速拒绝 inf/NaN/超大值、补令牌防溢出；任务锁中毒不再连锁 panic（55 处）；SFTP 文件名拒反斜杠/冒号防 Windows 目录穿越；CI 先签名再打包（zip 里此前是未签名 app）；扩展发送加 5 秒超时、页面按钮被 SPA 移除后能重建；命令面板去终端/笔记/钥匙串提示改对快捷键；删死代码 word_count；Windows 唯一编译 warning 清零。
+
+## 1.0.43
+
+- 终端反向拖选（右下→左上）不再漏掉最后一个字符：选区两端都含，复制完整。
+
+## 1.0.42
+
+- Windows 切回 HapCD 窗口后终端白屏修复：此前从其他窗口切回来，旧终端标签可能整面空白、提示符只剩尾段（如 `ams\HapCD>`）、游标错位到屏幕中间，新开标签却正常——画布缓存几何在焦点/DPI 变化后失效，而网格与尺寸没变、没有重绘触发。现在订阅窗口 Focused/Rescaled 事件，切回窗口或缩放变化时强制全量重绘（清画布缓存，网格/回滚不动）并重发 PTY 尺寸让 ConPTY/shell 按当前宽度重画提示符（同 1.0.8 切会话修法）。
+
+## 1.0.41
+
+- 快捷键标签符号化统一：Ctrl 用 ^ 表示（如 ^1、^C、^B），Shift 用 ⇧（撰写窗格 ⇧^E、清屏 ⇧^K、⇧Enter 换行）；速查表、命令面板、状态栏、侧栏提示、右键菜单、撰写窗格、笔记提示与 README 全部同口径，macOS 仍 ⌘。
+
 ## 1.0.40
 
 - 终端方向键回显根治（预防而非右键恢复）：前台程序挂起/长跑（如 cf logs 卡住）时 tty 停在 canonical+echo，方向键此前被内核行规程回显成 ^[[A 并污染后续命令行。现在输入层预防：非 shell 前台进程占用 canonical tty 时，方向键/Home/End 等转义序列根本不进 PTY，不再出现字面回显；普通打字、Ctrl-C 照常，vim/less/readline/ZLE 等 raw 模式（ICANON 关）方向键正常放行，shell 提示符下调历史/移光标不受影响。另加 termios 看门狗：前台回到 shell 且 termios 残缺（canonical 但 echo/ISIG 被剥）时自动恢复 sane，不碰 raw 模式、不打断任何合法长命令。右键「恢复终端」保留为兜底，不再是主要手段。Ctrl+Backspace 改发 ^W 删词（此前 BS 只删一字、canonical 程序里回显 ^H；^W 在 ZLE/readline 是 backward-kill-word、又是 tty 的 WERASE，普通程序也删词），Alt+Backspace ESC DEL、Ctrl+方向/Home/End/Delete 的 xterm 修饰参数审计无误，本地与 SSH 共用同一编码。

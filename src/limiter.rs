@@ -46,7 +46,7 @@ impl RateLimiter {
                 let add = l.rate_per_sec / 10;
                 l.tokens
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                        Some((t + add).min(l.capacity))
+                        Some(t.saturating_add(add).min(l.capacity))
                     })
                     .ok();
             }
@@ -64,7 +64,7 @@ impl RateLimiter {
             }
             let add = l.rate_per_sec / 10;
             let _ = l.tokens.try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                Some((t + add).min(l.capacity))
+                Some(t.saturating_add(add).min(l.capacity))
             });
         });
     }
@@ -113,7 +113,8 @@ pub fn make_limiter(limit: &Option<String>) -> Result<(Option<Arc<RateLimiter>>,
 /// 解析限速字符串：500、500K、500KB、1M、1MB、2.5M、1MB/s（不分大小写）
 /// 返回每秒字节数，最小 1KB/s
 pub fn parse_limit(s: &str) -> Result<u64> {
-    let t = s.trim().trim_end_matches("/s").trim().to_ascii_uppercase();
+    let t = s.trim().to_ascii_uppercase();
+    let t = t.trim_end_matches("/S").trim().to_string();
     let (num_part, mult) = if let Some(x) = t.strip_suffix("KB") {
         (x, 1024u64)
     } else if let Some(x) = t.strip_suffix("MB") {
@@ -134,10 +135,15 @@ pub fn parse_limit(s: &str) -> Result<u64> {
     let v: f64 = num_part
         .parse()
         .map_err(|_| anyhow!("限速格式不对：{}（例：500K、1M、5MB）", s))?;
-    if v <= 0.0 {
+    // 1.0.44：inf/NaN/天文数字此前能过，补令牌溢出后限速失效甚至挂死。
+    if !v.is_finite() || v <= 0.0 {
         return Err(anyhow!("限速必须大于 0"));
     }
-    Ok(((v * mult as f64) as u64).max(1024))
+    let bps = v * mult as f64;
+    if bps > 10.0 * 1024.0 * 1024.0 * 1024.0 {
+        return Err(anyhow!("限速过大（上限 10GB/s）"));
+    }
+    Ok((bps as u64).max(1024))
 }
 
 #[cfg(test)]
@@ -197,5 +203,13 @@ mod tests {
         let t0 = std::time::Instant::now();
         l.acquire(10 * 1024).await;
         assert!(t0.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    #[test]
+    fn parse_limit_rejects_non_finite_and_huge() {
+        assert!(parse_limit("inf").is_err());
+        assert!(parse_limit("NaN").is_err());
+        assert!(parse_limit("100G").is_err());
+        assert_eq!(parse_limit("1MB/S").unwrap(), 1024 * 1024);
     }
 }

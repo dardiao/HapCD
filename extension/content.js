@@ -46,7 +46,7 @@ function targetFor(v) {
 }
 
 function ensureBtn() {
-  if (btn) return btn;
+  if (btn && btn.isConnected) return btn;
   btn = document.createElement("button");
   btn.id = BTN_ID;
   btn.type = "button";

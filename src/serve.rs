@@ -524,7 +524,7 @@ pub async fn run_serve_shutdown(
     let addr = format!("127.0.0.1:{}", port);
     println!("嗅探服务：http://{}（只绑本机，浏览器扩展用）", addr);
     println!("文件存到：{}", downloads_dir().display());
-    println!("按 Ctrl+C 停止。");
+    println!("按 ^C 停止。");
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)

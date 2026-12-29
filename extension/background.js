@@ -71,6 +71,7 @@ async function sendToRdl(url, title, kind, source) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
   });
   const j = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(j.status || `本地服务拒绝（HTTP ${res.status}）`);

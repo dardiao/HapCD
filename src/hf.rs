@@ -40,7 +40,13 @@ struct LfsInfo {
 }
 
 pub fn is_hf_url(url: &str) -> bool {
-    url.contains("huggingface.co")
+    // 1.0.44 审计：此前子串匹配，evilhuggingface.co / evil.com/?huggingface.co
+    // 都能骗到 HF_TOKEN 的 Authorization 头。只认 https + 真域名/子域名。
+    let Ok(u) = url::Url::parse(url) else { return false };
+    u.scheme() == "https"
+        && u.host_str().is_some_and(|h| {
+            h == "huggingface.co" || h.ends_with(".huggingface.co")
+        })
 }
 
 /// 和 huggingface_hub 同名的环境变量，私有/受限模型用
@@ -141,5 +147,18 @@ pub fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<()> {
             got,
             expected
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_hf_url;
+    #[test]
+    fn hf_url_host_must_be_real() {
+        assert!(is_hf_url("https://huggingface.co/a/b"));
+        assert!(is_hf_url("https://cdn-lfs.huggingface.co/x"));
+        assert!(!is_hf_url("https://evilhuggingface.co/x"));
+        assert!(!is_hf_url("https://evil.com/?huggingface.co"));
+        assert!(!is_hf_url("http://huggingface.co/x"));
     }
 }

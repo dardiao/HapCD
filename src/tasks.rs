@@ -260,7 +260,7 @@ impl TaskStore {
                 }) {
                     if let Some(boot) = root.get("boot").and_then(|b| b.as_u64()) {
                         if last_boot.is_some_and(|b| b != boot) {
-                            dismissed_poll.lock().unwrap().clear();
+                            dismissed_poll.lock().unwrap_or_else(|e| e.into_inner()).clear();
                         }
                         last_boot = Some(boot);
                     }
@@ -275,8 +275,8 @@ impl TaskStore {
                 });
                 match res {
                     Ok(list) => {
-                        *ok_poll.lock().unwrap() = true;
-                        let mut tasks = tasks_poll.lock().unwrap();
+                        *ok_poll.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        let mut tasks = tasks_poll.lock().unwrap_or_else(|e| e.into_inner());
                         for s in list {
                             // 0.16.7 跨路去重：同一视频已通过候选点击建了
                             // GUI 任务时，serve 那条不再合并出第二行
@@ -333,7 +333,7 @@ impl TaskStore {
                                 t.yt_page = s.yt_page || crate::serve::is_video_page(&s.url);
                                 // 0.16.3：删掉的嗅探任务不复活（原来轮询把
                                 // deleted 清掉，点了删除两秒后又冒出来）
-                            } else if !dismissed_poll.lock().unwrap().contains(&(s.id as usize)) {
+                            } else if !dismissed_poll.lock().unwrap_or_else(|e| e.into_inner()).contains(&(s.id as usize)) {
                                 let fake = is_fake_complete(&s.status, s.downloaded, s.total, &s.output);
                                 let yt = s.yt_page || crate::serve::is_video_page(&s.url);
                                 let mut t = GuiTask::new(
@@ -360,7 +360,7 @@ impl TaskStore {
                         }
                     }
                     Err(_) => {
-                        *ok_poll.lock().unwrap() = false;
+                        *ok_poll.lock().unwrap_or_else(|e| e.into_inner()) = false;
                     }
                 }
                 std::thread::sleep(Duration::from_secs(2));
@@ -384,7 +384,7 @@ impl TaskStore {
         let mut next_id = 1usize;
         if let Ok(data) = std::fs::read(gui_tasks_path()) {
             if let Ok(saved) = serde_json::from_slice::<Vec<GuiTaskSave>>(&data) {
-                let mut tasks = tasks.lock().unwrap();
+                let mut tasks = tasks.lock().unwrap_or_else(|e| e.into_inner());
                 for s in saved {
                     next_id = next_id.max(s.id + 1);
                     // 下着的下次打开变“排队”（自动开始开着才接着下；关着就变“已暂停”，手动再续）；
@@ -480,7 +480,7 @@ impl TaskStore {
 
     pub fn start_serve(&mut self) {
         {
-            let mut started = self.serve_local.lock().unwrap();
+            let mut started = self.serve_local.lock().unwrap_or_else(|e| e.into_inner());
             if *started {
                 return;
             }
@@ -495,8 +495,8 @@ impl TaskStore {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(r) => r,
                 Err(e) => {
-                    log.lock().unwrap().push(format!("嗅探服务启动失败：{}", e));
-                    *local.lock().unwrap() = false;
+                    log.lock().unwrap_or_else(|e| e.into_inner()).push(format!("嗅探服务启动失败：{}", e));
+                    *local.lock().unwrap_or_else(|e| e.into_inner()) = false;
                     return;
                 }
             };
@@ -507,18 +507,18 @@ impl TaskStore {
                 .await
                 {
                     Ok(()) => {
-                        log.lock().unwrap().push("嗅探服务已停止。".to_string());
-                        *local.lock().unwrap() = false;
+                        log.lock().unwrap_or_else(|e| e.into_inner()).push("嗅探服务已停止。".to_string());
+                        *local.lock().unwrap_or_else(|e| e.into_inner()) = false;
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        let mut log = log.lock().unwrap();
+                        let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
                         if msg.contains("Address already in use") {
                             log.push("8472 端口已被占用：可能已经跑了一个 hapcd serve，直接用现成的就行。".to_string());
                         } else {
                             log.push(format!("嗅探服务启动失败：{}", e));
                         }
-                        *local.lock().unwrap() = false;
+                        *local.lock().unwrap_or_else(|e| e.into_inner()) = false;
                     }
                 }
             });
@@ -529,7 +529,7 @@ impl TaskStore {
         if let Some(tx) = self.serve_shutdown.take() {
             let _ = tx.send(());
             self.log("正在停止嗅探服务…".to_string());
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             for t in tasks.iter_mut().filter(|t| t.sniffed && t.status == "下载中") {
                 t.status = "失败".to_string();
                 t.error = "嗅探服务已停止，未完成。".to_string();
@@ -577,7 +577,7 @@ impl TaskStore {
     }
 
     pub fn log(&self, line: String) {
-        let mut log = self.log.lock().unwrap();
+        let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         log.push(line);
         if log.len() > 100 {
             log.remove(0);
@@ -586,7 +586,7 @@ impl TaskStore {
 
     pub fn maybe_save_gui_tasks(&mut self) {
         let fp: Vec<(usize, String, u64, u64, bool)> = {
-            let tasks = self.tasks.lock().unwrap();
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks
                 .iter()
                 .filter(|t| !t.sniffed)
@@ -602,7 +602,7 @@ impl TaskStore {
         self.tasks_fingerprint = fp;
         self.last_tasks_save = Instant::now();
         let saved: Vec<GuiTaskSave> = {
-            let tasks = self.tasks.lock().unwrap();
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks
                 .iter()
                 .filter(|t| !t.sniffed)
@@ -644,7 +644,7 @@ impl TaskStore {
             return;
         }
         {
-            let tasks = self.tasks.lock().unwrap();
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             // 按 canonical 视频 ID 去重（含嗅探合并进来的任务）：
             // watch?v=X&t=3 与 youtu.be/X 是同一个视频，不重复下
             let key = crate::serve::canonical_key(&url);
@@ -699,7 +699,7 @@ impl TaskStore {
         t.yt_out = yt_out;
         t.checksum = checksum;
         t.skip_probe = direct;
-        self.tasks.lock().unwrap().push(t);
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).push(t);
         self.log(format!("开始：{} -> {}", url, dir));
         self.maybe_start(id, true);
     }
@@ -708,7 +708,7 @@ impl TaskStore {
     pub fn maybe_start(&mut self, id: usize, first: bool) {
         let max = self.auth.max_concurrent.max(1);
         let active = {
-            let tasks = self.tasks.lock().unwrap();
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             // 1.0.18：嗅探任务由 serve 在下、已删任务不占位，
             // 计数把它们算进去会让 GUI 排队任务永远等不到空位
             tasks.iter().filter(|t| !t.sniffed && !t.deleted && t.status == "下载中").count()
@@ -717,7 +717,7 @@ impl TaskStore {
             return;
         }
         let queued = {
-            let tasks = self.tasks.lock().unwrap();
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks.iter().any(|t| t.id == id && !t.deleted && t.status == "排队")
         };
         if queued {
@@ -729,7 +729,7 @@ impl TaskStore {
     pub fn pump_queued(&mut self) {
         let max = self.auth.max_concurrent.max(1);
         let ids: Vec<usize> = {
-            let tasks = self.tasks.lock().unwrap();
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             let active = tasks.iter().filter(|t| !t.sniffed && !t.deleted && t.status == "下载中").count();
             if active >= max {
                 return;
@@ -751,7 +751,7 @@ impl TaskStore {
     /// 无限重试开着就一直重试；没开就按“每连接最大重试次数”算次数。
     pub fn pump_auto_retry(&mut self) {
         let ids: Vec<usize> = {
-            let tasks = self.tasks.lock().unwrap();
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             tasks
                 .iter()
                 .filter(|t| !t.deleted && !t.sniffed && !t.no_auto_retry && t.status == "失败")
@@ -768,7 +768,7 @@ impl TaskStore {
         };
         for id in ids {
             {
-                let mut tasks = self.tasks.lock().unwrap();
+                let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
                     t.auto_retries += 1;
                     t.status = "排队".to_string();
@@ -782,7 +782,7 @@ impl TaskStore {
 
     pub fn spawn_download(&mut self, id: usize, first: bool) {
         let (url, out, yt_page, threads, limit_str, name_derived, skip_probe, stored_yt_out, checksum, cancel) = {
-            let tasks = self.tasks.lock().unwrap();
+            let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             match tasks.iter().find(|t| t.id == id) {
                 Some(task) => (
                     task.url.clone(),
@@ -802,7 +802,7 @@ impl TaskStore {
         // 先在界面上把任务改成“下载中”，免得用户看到任务一直停在“排队”；
         // 最大下载数按这个状态算，所以这里就要改，不能等线程起来再改
         {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = tasks.iter_mut().find(|t| t.id == id) {
                 t.status = "下载中".to_string();
                 t.error = String::new();
@@ -841,11 +841,11 @@ impl TaskStore {
         std::thread::spawn(move || {
             // 刚被点了暂停（比如“全部暂停”抢在线程启动前）：不下，状态改回“已暂停”
             {
-                let t = tasks.lock().unwrap();
+                let t = tasks.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(task) = t.iter().find(|t| t.id == id) {
                     if task.paused {
                         drop(t);
-                        let mut t = tasks.lock().unwrap();
+                        let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                             task.status = "已暂停".to_string();
                         }
@@ -903,7 +903,7 @@ impl TaskStore {
                         if suggested != cur {
                             out_path.set_file_name(&suggested);
                             set_out(&tasks, id, &out_path.to_string_lossy());
-                            let mut log = log.lock().unwrap();
+                            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
                             log.push(format!("文件名改用服务器给的：{}", suggested));
                         }
                     }
@@ -934,7 +934,7 @@ impl TaskStore {
                 let last = Arc::new(Mutex::new((Instant::now(), 0u64)));
                 let tasks_cb = tasks.clone();
                 let cb: Arc<dyn Fn(u64, u64) + Send + Sync> = Arc::new(move |cur, total| {
-                    let mut t = tasks_cb.lock().unwrap();
+                    let mut t = tasks_cb.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                         task.downloaded = cur;
                         // 分段下载的 worker 回调传 total=0（只有开头的探测给真总量）：
@@ -942,7 +942,7 @@ impl TaskStore {
                         if total > 0 {
                             task.total = total;
                         }
-                        let mut g = last.lock().unwrap();
+                        let mut g = last.lock().unwrap_or_else(|e| e.into_inner());
                         let now = Instant::now();
                         let dt = now.duration_since(g.0).as_secs_f64();
                         let db = cur.saturating_sub(g.1) as f64;
@@ -965,7 +965,7 @@ impl TaskStore {
                     None
                 };
                 if use_yt {
-                    log.lock().unwrap().push(format!(
+                    log.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
                         "yt-dlp 版本 {}；解析尝试顺序：{}",
                         yt::ytdlp_version(),
                         attempts.iter().map(yt::attempt_label_pub).collect::<Vec<_>>().join(" -> ")
@@ -1019,7 +1019,7 @@ impl TaskStore {
                     Ok(p) => {
                         // 完成判定：文件真实存在且 >0 才算完成，0B/不存在标失败
                         if let Err(e) = crate::serve::verify_output(&p) {
-                            let mut t = tasks.lock().unwrap();
+                            let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                                 task.status = "失败".to_string();
                                 task.error = e.clone();
@@ -1028,13 +1028,13 @@ impl TaskStore {
                                 task.speed = String::new();
                             }
                             drop(t);
-                            log.lock().unwrap().push(format!("失败：{}（{}）", url, e));
+                            log.lock().unwrap_or_else(|e| e.into_inner()).push(format!("失败：{}（{}）", url, e));
                             return;
                         }
                         // 下完补了后缀（比如 1109824 → 1109824.exe）：列表里显示的名字跟着改
                         if p != out_path {
                             set_out(&tasks, id, &p.to_string_lossy());
-                            let mut log = log.lock().unwrap();
+                            let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
                             log.push(format!(
                                 "按文件类型补了后缀：{}",
                                 p.file_name().unwrap_or_default().to_string_lossy()
@@ -1055,7 +1055,7 @@ impl TaskStore {
                                         if std::fs::rename(&p, &dest).is_ok() {
                                             final_path = dest.clone();
                                             set_out(&tasks, id, &dest.to_string_lossy());
-                                            log.lock().unwrap().push(format!(
+                                            log.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
                                                 "已按类型分到 {}",
                                                 catdir
                                             ));
@@ -1069,7 +1069,7 @@ impl TaskStore {
                             match verify_sha256(&final_path, &checksum) {
                                 Ok(true) => {}
                                 Ok(false) => {
-                                    let mut t = tasks.lock().unwrap();
+                                    let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                                         task.status = "失败".to_string();
                                         task.error =
@@ -1090,7 +1090,7 @@ impl TaskStore {
                                         "失败",
                                         &format!("校验失败：{}", e),
                                     );
-                                    let mut t = tasks.lock().unwrap();
+                                    let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
                                     if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                                         task.failed_at = Some(Instant::now());
                                     }
@@ -1100,7 +1100,7 @@ impl TaskStore {
                         }
                         // 平均速度 = 总量 / 用时（yt-dlp 原生那档没进度，总量是 0，就不显示平均）
                         let avg = {
-                            let t = tasks.lock().unwrap();
+                            let t = tasks.lock().unwrap_or_else(|e| e.into_inner());
                             match t.iter().find(|t| t.id == id) {
                                 Some(task) => {
                                     let el = task
@@ -1143,7 +1143,7 @@ impl TaskStore {
                                 .unwrap_or(false)
                         {
                             match unzip_file(&final_path) {
-                                Ok(n) => log.lock().unwrap().push(format!(
+                                Ok(n) => log.lock().unwrap_or_else(|e| e.into_inner()).push(format!(
                                     "已自动解压（{} 个文件）。",
                                     n
                                 )),
@@ -1156,7 +1156,7 @@ impl TaskStore {
                     }
                     Err(e) => {
                         // 停下来的原因看任务上的标志：暂停 / 取消 / 真失败
-                        let mut t = tasks.lock().unwrap();
+                        let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                             if task.cancelled {
                                 task.status = "已取消".to_string();
@@ -1211,7 +1211,7 @@ impl TaskStore {
 
     pub fn retry_task(&mut self, id: usize) {
         {
-            let mut t = self.tasks.lock().unwrap();
+            let mut t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                 task.status = "排队".to_string();
                 task.error = String::new();
@@ -1232,7 +1232,7 @@ impl TaskStore {
 
     /// 正在下载的任务暂停：置标志，引擎 / 流媒体 / yt-dlp 在下一个检查点停下
     pub fn pause_task(&mut self, id: usize) {
-        let mut t = self.tasks.lock().unwrap();
+        let mut t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(task) = t.iter_mut().find(|t| t.id == id) {
             if task.status == "下载中" {
                 task.paused = true;
@@ -1253,7 +1253,7 @@ impl TaskStore {
     /// 取消：正在下的停掉并删部分文件；已暂停的没有线程在跑，直接标已取消并删部分文件
     pub fn cancel_task(&mut self, id: usize) {
         let (out, was_downloading) = {
-            let mut t = self.tasks.lock().unwrap();
+            let mut t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             match t.iter_mut().find(|t| t.id == id) {
                 Some(task) if task.status == "下载中" => {
                     task.cancelled = true;
@@ -1281,7 +1281,7 @@ impl TaskStore {
     /// 不是直接删记录。嗅探来的任务一样能删（0.16.3：轮询不再复活已删任务）。
     pub fn delete_task(&mut self, id: usize) {
         {
-            let mut t = self.tasks.lock().unwrap();
+            let mut t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             let Some(task) = t.iter_mut().find(|t| t.id == id) else {
                 return;
             };
@@ -1301,7 +1301,7 @@ impl TaskStore {
     /// 回收站里恢复：取消删除标记；之前下到一半被停掉的（已取消）变回“排队”，断点续传接着下
     pub fn restore_task(&mut self, id: usize) {
         {
-            let mut t = self.tasks.lock().unwrap();
+            let mut t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                 task.deleted = false;
                 task.deleted_at = None;
@@ -1319,13 +1319,13 @@ impl TaskStore {
     /// 彻底删除：按原来 delete_task 的逻辑删记录（部分文件留着，不动磁盘文件）
     pub fn purge_task(&mut self, id: usize) {
         {
-            let mut t = self.tasks.lock().unwrap();
+            let mut t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(task) = t.iter_mut().find(|t| t.id == id) {
                 task.cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 if task.sniffed {
                     // 彻底删掉的嗅探任务记入已忽略集，轮询不再加回来
-                    self.dismissed_sniff.lock().unwrap().insert(id);
+                    self.dismissed_sniff.lock().unwrap_or_else(|e| e.into_inner()).insert(id);
                 }
             }
             t.retain(|t| t.id != id);
@@ -1336,7 +1336,7 @@ impl TaskStore {
     /// 清空回收站：回收站里的任务全部彻底删除
     pub fn clear_trash(&mut self) {
         let ids: Vec<usize> = {
-            let t = self.tasks.lock().unwrap();
+            let t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             t.iter().filter(|t| t.deleted).map(|t| t.id).collect()
         };
         for id in ids {
@@ -1355,7 +1355,7 @@ impl TaskStore {
             return;
         };
         {
-            let mut tasks = self.tasks.lock().unwrap();
+            let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             for s in saved {
                 if let Some(t) = tasks.iter_mut().find(|t| !t.sniffed && t.id == s.id) {
                     t.status = s.status;
@@ -1390,7 +1390,7 @@ impl TaskStore {
     /// 全部暂停：正在下 + 排队的都停（嗅探来的不动，serve 在下，GUI 管不了）
     pub fn pause_all(&mut self) {
         let mut n = 0;
-        let mut t = self.tasks.lock().unwrap();
+        let mut t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for task in t.iter_mut() {
             if task.sniffed || task.deleted {
                 continue;
@@ -1417,7 +1417,7 @@ impl TaskStore {
     /// 全部继续：暂停的任务全部改回“排队”，再按最大下载数一个一个拉起来下
     pub fn resume_all(&mut self) {
         let ids: Vec<usize> = {
-            let t = self.tasks.lock().unwrap();
+            let t = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             t.iter()
                 .filter(|t| !t.sniffed && !t.deleted && t.status == "已暂停")
                 .map(|t| t.id)
@@ -1627,7 +1627,7 @@ pub fn eta_text(t: &GuiTask) -> String {
 
 /// 下完：状态变“完成”，记下完成时间和平均速度
 fn set_done(tasks: &Arc<Mutex<Vec<GuiTask>>>, id: usize, avg_bps: f64) {
-    let mut t = tasks.lock().unwrap();
+    let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(task) = t.iter_mut().find(|t| t.id == id) {
         task.status = "完成".to_string();
         task.avg_bps = avg_bps;
@@ -1638,7 +1638,7 @@ fn set_done(tasks: &Arc<Mutex<Vec<GuiTask>>>, id: usize, avg_bps: f64) {
 }
 
 fn set_status(tasks: &Arc<Mutex<Vec<GuiTask>>>, id: usize, status: &str, error: &str) {
-    let mut t = tasks.lock().unwrap();
+    let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(task) = t.iter_mut().find(|t| t.id == id) {
         task.status = status.to_string();
         if !error.is_empty() {
@@ -1649,7 +1649,7 @@ fn set_status(tasks: &Arc<Mutex<Vec<GuiTask>>>, id: usize, status: &str, error: 
 
 /// 服务器给了真名后，更新列表里这条任务的保存路径（标题行显示的文件名跟着变）
 fn set_out(tasks: &Arc<Mutex<Vec<GuiTask>>>, id: usize, out: &str) {
-    let mut t = tasks.lock().unwrap();
+    let mut t = tasks.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(task) = t.iter_mut().find(|t| t.id == id) {
         task.out = out.to_string();
     }

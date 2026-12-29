@@ -58,6 +58,9 @@ jobs:
           BIN_SIZE=$(stat -f%z "HapCD.app/Contents/MacOS/hapcd")
           test -f "HapCD.app/Contents/MacOS/HapCD-launcher"
           test "$BIN_SIZE" -gt 1000000
+          # 1.0.44 审计：先签名再打包，zip 里的 app 此前是未签名版
+          codesign --force --deep --sign - "HapCD.app"
+          codesign --verify --deep --strict "HapCD.app"
           mkdir -p "HapCD-$VER"
           cp -R "HapCD.app" "HapCD-$VER/HapCD.app"
           cp -R extension "HapCD-$VER/extension"
@@ -67,8 +70,6 @@ jobs:
           # 安装包性质的 .dmg：HapCD.app + Applications 快捷方式，拖进去即装。
           # ad-hoc 签名（无开发者证书；arm64 本来就要求签名，签全包避免
           # 拷贝后签名损坏被系统直接判损坏。Gatekeeper 首次打开仍要右键→打开）。
-          codesign --force --deep --sign - "HapCD.app"
-          codesign --verify --deep --strict "HapCD.app"
           mkdir -p dmg-root
           cp -R "HapCD.app" "dmg-root/HapCD.app"
           ln -s /Applications "dmg-root/Applications"

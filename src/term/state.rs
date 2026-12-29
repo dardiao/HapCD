@@ -720,6 +720,16 @@ impl TermState {
         self.version
     }
 
+    /// Force the canvas to repaint from the current grid (1.0.42):
+    /// window focus regain / DPI rescale on Windows can invalidate
+    /// the cached GPU geometry while grid, size and version are all
+    /// unchanged, leaving a blank canvas with a truncated prompt and
+    /// a stray cursor. Bumping the version clears the canvas cache
+    /// on the next draw; grid and scrollback are untouched.
+    pub fn force_redraw(&mut self) {
+        self.version = self.version.wrapping_add(1);
+    }
+
     /// Current palette (canvas background / cursor color read this).
     pub fn palette(&self) -> TermPalette {
         self.palette
@@ -815,10 +825,17 @@ impl TermState {
     }
 
     /// Extend the running selection to visible-grid (`col`, `row`).
+    /// Sides are re-derived from drag direction (`include_all`,
+    /// 1.0.43): with fixed Left/Right sides a right-to-left /
+    /// bottom-to-top drag lost the anchor-end cell (alacritty
+    /// trims a cell whose outer side faces the selection), so the
+    /// last character never highlighted or copied. Both end cells
+    /// are inclusive in either direction now.
     pub fn selection_update(&mut self, col: usize, row: usize) {
         let point = self.grid_point(col, row);
         if let Some(selection) = self.term.selection.as_mut() {
             selection.update(point, Side::Right);
+            selection.include_all();
             self.version = self.version.wrapping_add(1);
         }
     }
@@ -1308,6 +1325,21 @@ mod tests {
     }
 
     #[test]
+    fn force_redraw_bumps_version_without_touching_grid() {
+        // 1.0.42: focus regain on Windows invalidates the cached
+        // canvas geometry while grid/size stay put; force_redraw
+        // must bump the paint version and keep content + cursor.
+        let mut term = TermState::new(20, 5);
+        term.feed(b"PS C:\\HapCD> ");
+        let v = term.version();
+        term.force_redraw();
+        assert_eq!(term.version(), v + 1);
+        let text: String = term.visible_cells().iter().map(|c| c.ch).collect();
+        assert!(text.contains("PS C:"), "grid lost: {text:?}");
+        assert!(term.cursor().is_some());
+    }
+
+    #[test]
     fn resize_at_bottom_keeps_prompt_head_visible() {
         // Windows 1.0.7: full prompt, then cols+rows shrink (compose
         // pane / sidebar) wrapped it and only the tail showed.
@@ -1506,6 +1538,30 @@ mod tests {
         assert_eq!(term.selection_text().as_deref(), Some("second line\n"));
         term.selection_clear();
         assert_eq!(term.selection_text(), None);
+    }
+
+    #[test]
+    fn selection_reverse_drag_includes_both_end_cells() {
+        // 1.0.43: right-to-left / bottom-to-top drag used to drop
+        // the anchor-end character (screenshot: first `M` of the
+        // banner never selected when dragging up-left).
+        let mut term = TermState::new(30, 5);
+        term.feed(b"hello world\r\nsecond line");
+        // Same line, right -> left.
+        term.selection_start(4, 0, 0);
+        term.selection_update(0, 0);
+        assert_eq!(term.selection_text().as_deref(), Some("hello"));
+        let cells = term.visible_cells();
+        assert!(cells[0].selected && cells[4].selected);
+        assert!(!cells[5].selected);
+        // Multi-line, bottom-right -> top-left: both end cells in.
+        term.selection_start(5, 1, 0);
+        term.selection_update(6, 0);
+        assert_eq!(term.selection_text().as_deref(), Some("world\nsecond"));
+        // Forward drag unchanged.
+        term.selection_start(0, 0, 0);
+        term.selection_update(4, 0);
+        assert_eq!(term.selection_text().as_deref(), Some("hello"));
     }
 
     #[test]

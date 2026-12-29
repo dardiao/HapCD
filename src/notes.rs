@@ -60,7 +60,7 @@ pub fn ensure_seed(dir: &Path) -> std::io::Result<bool> {
 
 ## 怎么用
 
-- 左边列表选笔记，右边是整篇编辑器：左键拖选可跨段选字，⌘A 全选，任意位置直接打字，Markdown 语法会高亮
+- 左边列表选笔记，右边是整篇编辑器：左键拖选可跨段选字，⌘A/^A 全选，任意位置直接打字，Markdown 语法会高亮
 - 停笔约一秒**自动保存**，页脚会显示保存状态
 - 右上角按钮打开**大纲**，点标题跳到对应位置
 
@@ -480,12 +480,6 @@ pub fn import_image_asset(notes_dir: &Path, src: &Path) -> std::io::Result<Strin
     Ok(format!("\n![{clean}](assets/{name})\n"))
 }
 
-#[allow(dead_code)]
-pub fn word_count(src: &str) -> (usize, usize) {
-    let chars = src.chars().filter(|c| !c.is_whitespace()).count();
-    let words = src.split_whitespace().count();
-    (chars, words)
-}
 pub fn set_heading_line(src: &str, line: usize, level: u8) -> String {
     let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
     if lines.is_empty() { lines.push(String::new()); }
@@ -945,7 +939,6 @@ mod tests {
 正文");
         assert_eq!(set_heading_line("## 标题", 0, 0), "标题");
         assert_eq!(find_replace_all("a a b", "a", "x"), ("x x b".into(), 2));
-        assert_eq!(word_count("你好 world"), (7, 2));
     }
     #[test]
     fn md_highlight_ranges_kinds() {

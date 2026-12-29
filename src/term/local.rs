@@ -409,6 +409,7 @@ impl LocalSession {
         let control_thread = {
             let master = Arc::clone(&master);
             let mut killer = killer.clone_killer();
+            #[cfg(unix)]
             let shell_pid = shell_pid;
             std::thread::spawn(move || {
                 while let Ok(control) = control_rx.recv() {

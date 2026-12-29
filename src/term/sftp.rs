@@ -638,7 +638,10 @@ fn validate_remote_path(path: &str) -> Result<(), String> {
 /// Join a remote directory and a file name (POSIX rules always).
 pub fn join_remote_path(dir: &str, name: &str) -> Result<String, String> {
     validate_remote_path(dir)?;
-    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+    // 1.0.44：反斜杠/冒号/控制字符一并拒，防 Windows 下 ..\..\ 穿越下载目录。
+    if name.is_empty() || name == "." || name == ".."
+        || name.contains(['/', '\\', ':']) || name.chars().any(|c| c.is_control())
+        || name.ends_with(['.', ' ']) {
         return Err(format!("文件名无效：{name}"));
     }
     Ok(format!("{}/{name}", dir.trim_end_matches('/')))
@@ -1718,6 +1721,8 @@ mod tests {
         assert!(join_remote_path("/a", "..").is_err());
         assert!(join_remote_path("/a", "").is_err());
         assert!(join_remote_path("/a", "b/c").is_err());
+        assert!(join_remote_path("/a", "..\\..\\evil.exe").is_err());
+        assert!(join_remote_path("/a", "C:evil").is_err());
     }
 
     #[test]

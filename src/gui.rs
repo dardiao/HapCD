@@ -504,12 +504,12 @@ fn term_rail_badge(unread_sessions: usize, total_sessions: usize, on_terminal: b
     }
 }
 
-/// 主修饰键的显示名：macOS 是 ⌘，其它平台是 Ctrl（与主机边栏提示同口径）。
+/// 主修饰键的显示名：macOS 是 ⌘，其它平台是 ^（Ctrl 用 ^ 表示，不用文字）。
 fn cmd_key_label() -> &'static str {
     if cfg!(target_os = "macos") {
         "⌘"
     } else {
-        "Ctrl+"
+        "^"
     }
 }
 
@@ -545,13 +545,9 @@ fn shortcut_key_label(template: &str) -> String {
 }
 
 /// 折叠按钮的 tooltip：按当前状态换文案；快捷键名按平台写
-///（macOS 是 ⌘B，其它平台是 Ctrl+B）。
+///（macOS 是 ⌘B，其它平台是 ^B）。
 fn sidebar_toggle_tooltip(collapsed: bool) -> String {
-    let key = if cfg!(target_os = "macos") {
-        "工具栏 B"
-    } else {
-        "Ctrl+B"
-    };
+    let key = format!("{}B", cmd_key_label());
     if collapsed {
         format!("展开侧栏 {key}")
     } else {
@@ -1335,7 +1331,7 @@ struct FindUi {
 }
 
 /// 撰写窗格（0.14.0，学 ShellRS）：底部多行输入，回车发送、
-/// Shift+Enter 换行、↑↓ 翻历史（~/.hapcd/compose_history）、
+/// ⇧Enter 换行、↑↓ 翻历史（~/.hapcd/compose_history）、
 /// 片段（~/.hapcd/compose_snippets.json）点选插入。
 struct ComposeUi {
     open: bool,
@@ -2948,7 +2944,7 @@ enum Message {
     TermRecordToggle, // 右边缘录制键（1.0.10，原右键菜单项）
     ComposeEdit(text_editor::Action),
     ComposeSend,
-    ComposeEnterKey(bool), // 订阅层回车：true=Shift+Enter 换行
+    ComposeEnterKey(bool), // 订阅层回车：true=⇧Enter 换行
     ComposeHistoryKey(bool), // 订阅层 ↑/↓：true=上
     ComposeCtrlC,
     ComposeSnippetsToggle,
@@ -3105,6 +3101,10 @@ enum Message {
     // 订阅通道只剩应用级快捷键（⌘K 等/Esc/?），终端按键不再走这里。
     TermKey(keyboard::Key, keyboard::Modifiers, keyboard::key::Physical),
     TermResize(Size),
+    // 1.0.42：窗口重新获得焦点 / DPI 缩放变化。Windows 切回窗口后
+    // 终端画布可能白屏、提示符只剩尾段、游标错位（缓存几何失效
+    // 而网格/尺寸没变），收到就强制重绘 + 重发 PTY 尺寸让 shell 重画。
+    WindowFocusRegained,
     // ---- SFTP 双栏（0.3.0；0.10.3 起在终端页下半部面板里用） ----
     SftpOpen, // 在当前选中的 SSH 会话上打开 SFTP（后台线程）
     SftpStandaloneConnect, // 1.0.27 面板内填表单直接连接（新开 SSH 标签，连上自动开 SFTP）
@@ -3412,7 +3412,13 @@ impl App {
             }),
             // 窗口尺寸：Iced 0.14 的 window::resize_events（(Id, Size)，
             // 主窗口只有一个，Id 不用分）；收到后更新 window_size 并重算 PTY。
-            iced::window::resize_events().map(|(_id, size)| Message::TermResize(size)),
+            iced::window::events().filter_map(|(_id, event)| match event {
+                iced::window::Event::Resized(size) => Some(Message::TermResize(size)),
+                iced::window::Event::Focused | iced::window::Event::Rescaled(_) => {
+                    Some(Message::WindowFocusRegained)
+                }
+                _ => None,
+            }),
         ];
         // 终端快速排空（0.9.5）：终端页可见时约 16ms 一次，只排终端
         // 事件（输出 feed + 回写转发），回显延迟从 ≤300ms 降到一帧量级。
@@ -6374,6 +6380,20 @@ impl App {
                 }
                 Task::none()
             }
+            Message::WindowFocusRegained => {
+                // 1.0.42：切回窗口强制全量重绘。每个会话 bump 重绘
+                // 版本清画布缓存（网格/回滚不动），并清掉尺寸去重
+                // 记录后重发 PTY 尺寸——同 1.0.8 切会话的修法，
+                // ConPTY/shell 收到 resize 会按当前宽度重画提示符，
+                // 截断的尾段和错位游标随之恢复。新开标签正常、
+                // 旧标签白屏正是缓存失效而非会话坏了。
+                for session in self.term.sessions.sessions.iter_mut() {
+                    session.term.force_redraw();
+                    session.last_sent_size = None;
+                }
+                self.term_apply_size();
+                Task::none()
+            }
             // ---- SFTP 双栏 ----
             Message::SftpOpen => {
                 self.sftp_maybe_open();
@@ -9259,7 +9279,7 @@ impl App {
         list = list.push(text("表格：| 列1 | 列2 | 换行 |---|---|").size(11.5));
         list = list.push(text("代码块：``` 包住代码").size(11.5));
         list = list.push(text("图片：⊕插入 → 图片").size(11.5));
-        list = list.push(text("⌘A 全选（源码面）· ⌘S 立即保存").size(11.5));
+        list = list.push(text(format!("{0}A 全选（源码面）· {0}S 立即保存", cmd_key_label())).size(11.5));
         container(scrollable(list).height(Fill))
             .width(Length::Fixed(280.0)).height(Fill).padding([12, 12])
             .style(|theme: &Theme| container::Style {
@@ -9931,7 +9951,7 @@ impl App {
                 text(if serve_ok { "● 嗅探服务运行中" } else { "○ 嗅探服务未启动" }).size(11),
                 text(page_status).size(11),
                 space::horizontal(),
-                text("⌘K 命令").size(11),
+                text(format!("{}K 命令", cmd_key_label())).size(11),
                 {
                     let latest = self.latest_release.lock().unwrap().clone();
                     let newer = latest.as_deref().map(|t| version_newer(t, env!("CARGO_PKG_VERSION"))).unwrap_or(false);
@@ -10069,13 +10089,13 @@ impl App {
                 items.push(PaletteItem { label: label.to_string(), hint: hint.to_string(), action });
             }
         };
-        push_act("新建下载", "⌘N", PaletteAction::NewDownload);
-        push_act("去终端", "T → H1", PaletteAction::GoPage(Page::Terminal));
-        push_act("去笔记", "T → H2", PaletteAction::GoPage(Page::Notes));
-        push_act("去钥匙串", "T → H3", PaletteAction::GoPage(Page::Keychain));
-        push_act("去下载", "⌘4", PaletteAction::GoPage(Page::Tasks));
-        push_act("去活动", "⌘5", PaletteAction::GoPage(Page::Activity));
-        push_act("文件传输面板", "⌘6", PaletteAction::OpenSftpPanel);
+        push_act("新建下载", &format!("{}N", cmd_key_label()), PaletteAction::NewDownload);
+        push_act("去终端", &format!("{}1", cmd_key_label()), PaletteAction::GoPage(Page::Terminal));
+        push_act("去笔记", &format!("{}2", cmd_key_label()), PaletteAction::GoPage(Page::Notes));
+        push_act("去钥匙串", &format!("{}3", cmd_key_label()), PaletteAction::GoPage(Page::Keychain));
+        push_act("去下载", &format!("{}4", cmd_key_label()), PaletteAction::GoPage(Page::Tasks));
+        push_act("去活动", &format!("{}5", cmd_key_label()), PaletteAction::GoPage(Page::Activity));
+        push_act("文件传输面板", &format!("{}6", cmd_key_label()), PaletteAction::OpenSftpPanel);
         push_act("去 Telegram", "tg", PaletteAction::GoPage(Page::Telegram));
         push_act("全部暂停", "下载", PaletteAction::PauseAll);
         push_act("全部继续", "下载", PaletteAction::ResumeAll);
@@ -10262,7 +10282,7 @@ impl App {
                 }
             }
             self.store
-                .log(format!("⌘V 已建 {} 个下载任务。", created.len()));
+                .log(format!("{}V 已建 {} 个下载任务。", cmd_key_label(), created.len()));
         }
     }
 
@@ -10337,7 +10357,7 @@ impl App {
                 container(
                     column![
                         text("这里还没有任务").size(14),
-                        text("点左上角「新建下载」粘贴链接，或按 ⌘K 输入 dl <链接>，也可以直接 ⌘V 粘贴链接。")
+                        text(format!("点左上角「新建下载」粘贴链接，或按 {0}K 输入 dl <链接>，也可以直接 {0}V 粘贴链接。", cmd_key_label()))
                             .size(12),
                     ]
                     .spacing(8),
@@ -11465,7 +11485,7 @@ impl App {
                 });
             }
             self.term.files.notice =
-                "远程文件请在下半部文件传输面板双击打开编辑（⌘6）".to_string();
+                format!("远程文件请在下半部文件传输面板双击打开编辑（{}6）", cmd_key_label());
             self.term.sftp_panel_open = true;
             self.term_apply_size();
         } else {
@@ -14946,7 +14966,7 @@ impl App {
     }
 
     /// 撰写窗格（0.14.0，学 ShellRS）：标题带会话名，片段/
-    /// Ctrl+C/发送/关闭在右上；回车发送、Shift+Enter 换行、
+    /// Ctrl+C/发送/关闭在右上；回车发送、⇧Enter 换行、
     /// ↑↓ 翻历史（订阅层判定，见 ComposeEnterKey）。
     /// 撰写窗格当前高度（片段区展开时更高）。
     fn compose_pane_h(&self) -> f32 {
@@ -14973,7 +14993,7 @@ impl App {
             button(text("片段").size(12))
                 .style(ghost_style)
                 .on_press(Message::ComposeSnippetsToggle),
-            button(text("Ctrl+C").size(12))
+            button(text("^C").size(12))
                 .style(ghost_style)
                 .on_press(Message::ComposeCtrlC),
             button(text("发送").size(12))
@@ -14987,7 +15007,7 @@ impl App {
         .align_y(iced::alignment::Vertical::Center);
         let editor = text_editor(&compose.content)
             .id(iced::widget::Id::new("compose-input"))
-            .placeholder("输入命令，回车执行，Shift+Enter 换行，↑ ↓ 翻看历史")
+            .placeholder("输入命令，回车执行，⇧Enter 换行，↑ ↓ 翻看历史")
             .on_action(Message::ComposeEdit)
             .height(Length::Fixed(64.0));
         let mut col = column![header, editor].spacing(4);
@@ -20780,7 +20800,7 @@ mod tests {
         assert_eq!(app.term.compose.history.last().map(|s| s.as_str()), Some("echo hi"));
         let _ = app.update(Message::ComposeHistoryKey(true));
         assert_eq!(app.term.compose.content.text(), "echo hi");
-        // Shift+Enter 换行不发送。
+        // ⇧Enter 换行不发送。
         let _ = app.update(Message::ComposeEnterKey(true));
         assert!(app.term.compose.content.text().contains('\n'));
         let _ = app.update(Message::ComposeToggle);
