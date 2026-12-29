@@ -252,6 +252,12 @@ pub struct AppSettings {
     /// 旧版界面语言选择（1.0.0 起设置入口已去除，仅保留字段兼容旧 settings.json）。
     #[serde(default = "default_language")]
     pub language: String,
+    /// 界面字体（1.0.48 全站字体统一设置）：空 = 自动中英文字体栈
+    /// （苹方/雅黑/Noto，与笔记正文同栈）；启动时定为应用默认字体，
+    /// 改完重启生效。终端/笔记/代码字体各有字段，设置入口统一在
+    /// 设置 · 外观 · 字体一页。
+    #[serde(default)]
+    pub ui_font: String,
     /// 设置页字号 px（默认 15，只缩放设置页，不影响主界面与终端）。
     #[serde(default = "default_ui_font_size")]
     pub ui_font_size: f32,
@@ -310,7 +316,13 @@ pub struct AppSettings {
     /// 笔记默认视图："preview"（所见即所得）/ "source"（Markdown 源码）。
     #[serde(default = "default_notes_view")]
     pub notes_default_view: String,
-    /// Markdown 代码字体（预览代码 + 源码编辑器）。
+    /// 笔记正文字体（1.0.48）：空 = 自动中英文字体栈（macOS 苹方、
+    /// Windows 微软雅黑、Linux Noto Sans CJK，按已安装顺序解析）；
+    /// 非空 = 用户在设置 · 笔记里选的字体族名。
+    #[serde(default)]
+    pub notes_font: String,
+    /// Markdown 代码字体（预览代码 + 源码编辑器，1.0.48 起画布
+    /// 行内代码/代码块也真正用它，此前画布写死系统等宽）。
     #[serde(default = "default_notes_code_font")]
     pub notes_code_font: String,
     // ---- SFTP 文件传输 / 远程文件编辑器（0.11.2，学 Navop 两菜单）----
@@ -607,6 +619,7 @@ impl Default for AppSettings {
             sidebar_collapsed: None,
             sidebar_width: default_sidebar_width(),
             language: default_language(),
+            ui_font: String::new(),
             ui_font_size: default_ui_font_size(),
             ui_font_size_default_15_migrated: true,
             term_theme_light: default_term_theme_light(),
@@ -624,6 +637,7 @@ impl Default for AppSettings {
             notes_outline_open: false,
             notes_dir: String::new(),
             notes_default_view: default_notes_view(),
+            notes_font: String::new(),
             notes_code_font: default_notes_code_font(),
             sftp_direct_transfer: true,
             sftp_folder_merge: true,
@@ -1545,6 +1559,7 @@ mod tests {
         assert!(!s.notes_outline_open);
         assert_eq!(s.notes_dir, "");
         assert_eq!(s.notes_default_view, "preview");
+        assert_eq!(s.notes_font, ""); // 1.0.48 空 = 自动字体栈
         assert_eq!(s.notes_code_font, "Menlo");
         // 0.11.2 SFTP 字段：老文件没有 → 全落默认值。
         assert!(s.sftp_direct_transfer && s.sftp_folder_merge && s.sftp_file_overwrite);

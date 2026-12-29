@@ -230,6 +230,26 @@ fn looks_like_download_url(text: &str) -> bool {
     DOWNLOAD_EXTS.contains(&ext)
 }
 
+/// 1.0.49 链接类型自动识别（去掉「视频页面/直接下载」勾选）：
+/// 已知视频页面 -> (yt_page=true, direct=false) 走 yt-dlp；
+/// 带可下载文件后缀 -> (false, true) 直接下载跳过探测；
+/// 其余 http(s) -> (false, false) 先探测再下。
+fn auto_link_kind(url: &str) -> (bool, bool) {
+    let low = url.trim().to_ascii_lowercase();
+    const VIDEO_HOSTS: [&str; 8] = [
+        "vimeo.com/", "dailymotion.com/video", "twitch.tv/videos",
+        "nicovideo.jp/watch", "youku.com/v_show", "iqiyi.com/v_",
+        "v.qq.com/x/", "mgtv.com/b/",
+    ];
+    if crate::serve::is_video_page(url) || VIDEO_HOSTS.iter().any(|h| low.contains(h)) {
+        return (true, false);
+    }
+    if looks_like_download_url(url) {
+        return (false, true);
+    }
+    (false, false)
+}
+
 /// 新建框多链接拆分：一行一个，空行跳过、两端空白去掉（SubmitCreate 用它）。
 fn split_create_urls(text: &str) -> Vec<String> {
     text.lines()
@@ -680,11 +700,18 @@ fn tg_truncate_title(text: &str, max_width_px: f32) -> (String, bool) {
 }
 
 pub fn run_gui() -> anyhow::Result<()> {
+    // 1.0.48 界面字体：启动时按设置解析（空 = 苹方/雅黑/Noto 自动栈），
+    // 定为应用默认字体，全站未显式设字体的控件都用它；改完重启生效。
+    let ui_font = note_canvas::resolved_fonts(&yt::load_settings().ui_font, "")
+        .0
+        .map(|name| font_named(&name))
+        .unwrap_or_default();
     iced::application(App::new, App::update, App::view)
         .title("HapCD")
         // 0.10.5：默认字号 16 → 13，未显式设字号的输入框/下拉/按钮/勾选
         // 标签与正文（12–13）同档，不再框大字大（见 INPUT_TEXT_SIZE）。
         .settings(iced::Settings {
+            default_font: ui_font,
             default_text_size: INPUT_TEXT_SIZE.into(),
             // 0.10.6：内嵌 Symbols Nerd Font（子集，OFL，见
             // assets/fonts/LICENSE-NerdFonts.txt），终端 PUA 图标
@@ -836,6 +863,7 @@ enum Page {
 enum SettingsPage {
     AppearanceGeneral,
     AppearanceTheme,
+    AppearanceFonts,
     DownloadGeneral,
     DownloadNotify,
     DownloadPlugins,
@@ -864,6 +892,7 @@ const SETTINGS_GROUPS: &[(&str, Icon, &[(SettingsPage, &str)])] = &[
         &[
             (SettingsPage::AppearanceGeneral, "常规"),
             (SettingsPage::AppearanceTheme, "主题"),
+            (SettingsPage::AppearanceFonts, "字体"),
         ],
     ),
     (
@@ -974,8 +1003,6 @@ struct CreateForm {
     threads: String,
     limit: String,
     dir: String,
-    yt_page: bool,
-    direct: bool,
 }
 
 impl CreateForm {
@@ -986,8 +1013,6 @@ impl CreateForm {
             threads: auth.threads.to_string(),
             limit: String::new(),
             dir: auth.out_dir.clone(),
-            yt_page: auth.yt_page,
-            direct: auth.default_direct,
         }
     }
 }
@@ -1391,6 +1416,10 @@ struct FilesUi {
     /// 行右键小菜单开在哪一行（重命名/删除/复制路径/在文件
     /// 管理器显示）。
     ctx_row: Option<usize>,
+    /// 右键菜单弹窗位置（窗口坐标，右键那一刻的光标处）。
+    ctx_pos: Option<(f32, f32)>,
+    /// 最近光标位置（窗口坐标，文件面板开着时订阅更新）。
+    cursor: (f32, f32),
     /// 新建输入：Some(true)=文件夹 Some(false)=文件。
     new_kind: Option<bool>,
     new_name: String,
@@ -1421,6 +1450,8 @@ impl Default for FilesUi {
             sort: PanelSort::Name,
             descending: false,
             ctx_row: None,
+            ctx_pos: None,
+            cursor: (0.0, 0.0),
             new_kind: None,
             new_name: String::new(),
             rename_of: None,
@@ -1901,7 +1932,7 @@ struct NotesUi {
     canvas_anchor: Option<usize>,
     canvas_focused: bool,
     canvas_dragging: bool,
-    canvas_layout: std::cell::RefCell<Option<(String, std::rc::Rc<note_canvas::Layout>)>>,
+    canvas_layout: std::cell::RefCell<Option<((String, String, String), std::rc::Rc<note_canvas::Layout>)>>,
     canvas_bounds: (f32, f32, f32),
 }
 
@@ -2446,6 +2477,9 @@ struct NoteCanvasProgram {
     focus_mode: bool,
     fg: Option<iced::Color>,
     notes_dir: PathBuf,
+    // 1.0.48 画布实际字体（与排版同一解析结果，绘制/测宽一致）
+    body_font: Option<String>,
+    code_font: Option<String>,
 }
 
 #[derive(Default)]
@@ -2454,7 +2488,7 @@ struct NoteCanvasState {
     modifiers: keyboard::Modifiers,
     last_click: Option<(Instant, usize, u8)>,
     cache: iced::widget::canvas::Cache,
-    cache_key: std::cell::RefCell<(usize, usize, Option<usize>, bool, u32, bool)>,
+    cache_key: std::cell::RefCell<((usize, usize, Option<usize>, bool, u32, bool), Option<String>, Option<String>)>,
 }
 
 impl NoteCanvasProgram {
@@ -2615,6 +2649,7 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
             bounds.width.to_bits(),
             self.focus_mode,
         );
+        let key = (key, self.body_font.clone(), self.code_font.clone());
         if *state.cache_key.borrow() != key {
             state.cache.clear();
             *state.cache_key.borrow_mut() = key;
@@ -2761,6 +2796,20 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                     // 缺字字体，整段变二维码式黑块（tofu）。改用正体
                     // 字形逐字绕基线中心旋转约 12° 合成斜体，中英文
                     // 混排都不缺字、基线不漂。
+                    // 1.0.48 用解析后的正文/代码字体绘制（此前默认
+                    // sans/等宽，macOS 回退宋体类衬线、中英文不搭，
+                    // 且代码字体设置对画布无效）。
+                    let base = if g0.style.code {
+                        match &self.code_font {
+                            Some(name) => font_named(name),
+                            None => iced::Font::MONOSPACE,
+                        }
+                    } else {
+                        match &self.body_font {
+                            Some(name) => font_named(name),
+                            None => iced::Font::default(),
+                        }
+                    };
                     let font = iced::Font {
                         weight: if g0.style.bold {
                             iced::font::Weight::Bold
@@ -2768,11 +2817,7 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                             iced::font::Weight::Normal
                         },
                         style: iced::font::Style::Normal,
-                        ..if g0.style.code {
-                            iced::Font::MONOSPACE
-                        } else {
-                            iced::Font::default()
-                        }
+                        ..base
                     };
                     if g0.style.italic {
                         for g in &row.glyphs[i..j] {
@@ -2898,8 +2943,6 @@ enum Message {
     CreateDir(String),
     CreateThreads(String),
     CreateLimit(String),
-    CreateYtPage(bool),
-    CreateDirect(bool),
     SubmitCreate,
     PickFolder(PickTarget),
     FolderPicked(Option<std::path::PathBuf>),
@@ -2988,6 +3031,8 @@ enum Message {
     FilesSort(PanelSort),
     FilesCtx(usize),
     FilesCtxAction(&'static str),
+    FilesCtxClose,
+    FilesCursorMove(f32, f32),
     FilesNewKind(Option<bool>),
     FilesNewName(String),
     FilesNewSubmit,
@@ -3228,6 +3273,8 @@ enum Message {
     CredKeyPathPicked(Option<std::path::PathBuf>),
     TermSshCredential(String), // 新建主机弹窗选的凭据 id（空=手动填写）
     SetNotesDir(String),
+    SetUiFont(String),
+    SetNotesFont(String),
     SetNotesCodeFont(String),
 }
 
@@ -3473,6 +3520,16 @@ impl App {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
                     iced::mouse::Button::Left,
                 )) => Some(Message::GlobalMouseRelease),
+                _ => None,
+            }));
+        }
+        // 文件面板右键菜单定位：面板开着时记光标（窗口坐标），
+        // 右键那一刻用它把弹窗放到点击处（照终端右键菜单）。
+        if self.page == Page::Terminal && self.store.auth.files_panel_open {
+            subs.push(iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::FilesCursorMove(position.x, position.y))
+                }
                 _ => None,
             }));
         }
@@ -4325,14 +4382,6 @@ impl App {
                 self.create_form.limit = l;
                 Task::none()
             }
-            Message::CreateYtPage(v) => {
-                self.create_form.yt_page = v;
-                Task::none()
-            }
-            Message::CreateDirect(v) => {
-                self.create_form.direct = v;
-                Task::none()
-            }
             Message::SubmitCreate => {
                 // 多链接：一行一个，各建一个任务；重命名只在只有一个链接时才生效
                 //（照 egui 版 start_download_from_form）。
@@ -4350,9 +4399,8 @@ impl App {
                     let rename = self.create_form.rename.clone();
                     let limit = self.create_form.limit.clone();
                     let dir = self.create_form.dir.clone();
-                    let yt_page = self.create_form.yt_page;
-                    let direct = self.create_form.direct;
                     for url in urls {
+                        let (yt_page, direct) = auto_link_kind(&url);
                         self.store.create_gui_task(
                             url,
                             if single { rename.clone() } else { String::new() },
@@ -4724,6 +4772,16 @@ impl App {
             }
             Message::SetNotesDir(v) => {
                 self.settings_draft.notes_dir = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetUiFont(v) => {
+                self.settings_draft.ui_font = v;
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetNotesFont(v) => {
+                self.settings_draft.notes_font = v;
                 self.apply_settings();
                 Task::none()
             }
@@ -5179,14 +5237,29 @@ impl App {
                 self.files_resort();
                 Task::none()
             }
+            Message::FilesCursorMove(x, y) => {
+                self.term.files.cursor = (x, y);
+                Task::none()
+            }
+            Message::FilesCtxClose => {
+                self.term.files.ctx_row = None;
+                self.term.files.ctx_pos = None;
+                Task::none()
+            }
             Message::FilesCtx(i) => {
                 self.term.files.selected = Some(i);
-                self.term.files.ctx_row =
-                    if self.term.files.ctx_row == Some(i) { None } else { Some(i) };
+                if self.term.files.ctx_row == Some(i) {
+                    self.term.files.ctx_row = None;
+                    self.term.files.ctx_pos = None;
+                } else {
+                    self.term.files.ctx_row = Some(i);
+                    self.term.files.ctx_pos = Some(self.term.files.cursor);
+                }
                 Task::none()
             }
             Message::FilesCtxAction(action) => {
                 self.term.files.ctx_row = None;
+                self.term.files.ctx_pos = None;
                 match action {
                     "rename" => {
                         if let Some(entry) = self.files_selected_entry() {
@@ -6212,6 +6285,13 @@ impl App {
                     && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
                 {
                     self.term_menu_event(MenuEvent::Escape);
+                    return Task::none();
+                }
+                if self.term.files.ctx_row.is_some()
+                    && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                {
+                    self.term.files.ctx_row = None;
+                    self.term.files.ctx_pos = None;
                     return Task::none();
                 }
                 // 0.14.0：Esc 先关查找条；⌘F 查找、⇧⌘E 撰写窗格、
@@ -7798,14 +7878,25 @@ impl App {
     /// 1.0.36 画布布局（全文不变复用缓存，拖选不重排版）。
     fn notes_canvas_layout(&self) -> std::rc::Rc<note_canvas::Layout> {
         let text = self.notes.content.text();
+        // 1.0.48 缓存键含正文/代码字体，设置里换字体立刻重排版
+        let key = (
+            text,
+            self.store.auth.notes_font.clone(),
+            self.store.auth.notes_code_font.clone(),
+        );
         let mut cache = self.notes.canvas_layout.borrow_mut();
         if let Some((cached, lay)) = &*cache {
-            if *cached == text {
+            if *cached == key {
                 return lay.clone();
             }
         }
-        let lay = std::rc::Rc::new(note_canvas::layout(&text, note_canvas::TEXT_WIDTH));
-        *cache = Some((text, lay.clone()));
+        let lay = std::rc::Rc::new(note_canvas::layout_with_fonts(
+            &key.0,
+            note_canvas::TEXT_WIDTH,
+            &key.1,
+            &key.2,
+        ));
+        *cache = Some((key, lay.clone()));
         lay
     }
 
@@ -8076,6 +8167,83 @@ impl App {
         .spacing(0)
         .height(Fill)
         .into();
+        // 文件行右键菜单：悬浮弹窗（照终端右键菜单），叠在整窗
+        // 之上、定位在右键点击处，不再在列表里内嵌展开挤行；
+        // 全窗透明遮罩垫底，点菜单外任意处关闭，Esc 同样关闭。
+        let base: Element<'_, Message> = if self.term.files.ctx_row.is_some() {
+            let (mx, my) = self.term.files.ctx_pos.unwrap_or((0.0, 0.0));
+            let remote = self.files_is_remote();
+            let item = |label: &'static str, action: &'static str| {
+                let style: fn(&Theme, button::Status) -> button::Style =
+                    if action == "delete" {
+                        menu_item_danger_style
+                    } else {
+                        menu_item_style
+                    };
+                button(text(label).size(12.5))
+                    .padding([4, 12])
+                    .width(Length::Fixed(216.0))
+                    .style(style)
+                    .on_press(Message::FilesCtxAction(action))
+            };
+            let mut menu = column![
+                item("打开", "open"),
+                item("重命名", "rename"),
+                item("删除", "delete"),
+                item("复制路径", "copy_path"),
+            ]
+            .spacing(2);
+            if !remote {
+                menu = menu.push(item("在文件管理器显示", "reveal"));
+            }
+            let menu_h = if remote { 132.0 } else { 164.0 };
+            let win = self.term.window_size;
+            let left = mx.clamp(0.0, (win.width - 228.0).max(0.0));
+            let top = my.clamp(0.0, (win.height - menu_h).max(0.0));
+            stack![
+                base,
+                mouse_area(container(text("")).width(Fill).height(Fill))
+                    .on_press(Message::FilesCtxClose),
+                container(
+                    container(menu).padding(4).style(|theme: &Theme| {
+                        container::Style {
+                            background: Some(iced::Background::Color(
+                                theme.extended_palette().background.weak.color,
+                            )),
+                            border: iced::Border {
+                                color: theme
+                                    .extended_palette()
+                                    .background
+                                    .strong
+                                    .color,
+                                width: 1.0,
+                                radius: 8.0.into(),
+                            },
+                            shadow: iced::Shadow {
+                                color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.22),
+                                offset: iced::Vector::new(0.0, 4.0),
+                                blur_radius: 14.0,
+                            },
+                            ..Default::default()
+                        }
+                    }),
+                )
+                .width(Fill)
+                .height(Fill)
+                .align_x(iced::alignment::Horizontal::Left)
+                .align_y(iced::alignment::Vertical::Top)
+                .padding(iced::Padding {
+                    top,
+                    left,
+                    ..iced::Padding::ZERO
+                }),
+            ]
+            .width(Fill)
+            .height(Fill)
+            .into()
+        } else {
+            base
+        };
         // SSH 提问弹窗排最前面：它盖在任何别的弹窗之上，答完才能继续。
         // SFTP 传输提问其次。命令面板排在阻塞弹窗之下、普通弹窗之上。
         if self.term.prompt.is_some() {
@@ -9079,6 +9247,16 @@ impl App {
             focus_mode: self.notes.focus_mode,
             fg: theme_colors.map(|(_, fg)| fg),
             notes_dir: self.notes_dir_path(),
+            body_font: note_canvas::resolved_fonts(
+                &self.store.auth.notes_font,
+                &self.store.auth.notes_code_font,
+            )
+            .0,
+            code_font: note_canvas::resolved_fonts(
+                &self.store.auth.notes_font,
+                &self.store.auth.notes_code_font,
+            )
+            .1,
         };
         let canvas = iced::widget::canvas(program)
             .width(Fill)
@@ -10313,9 +10491,9 @@ impl App {
                     form.threads.parse().unwrap_or(8),
                     form.limit.clone(),
                     form.dir.clone(),
-                    form.yt_page,
+                    auto_link_kind(&url).0,
                     String::new(),
-                    form.direct,
+                    auto_link_kind(&url).1,
                 );
                 self.store.pump_queued();
                 self.page = Page::Tasks;
@@ -10398,7 +10576,7 @@ impl App {
                         form.dir.clone(),
                         yt_page,
                         String::new(),
-                        form.direct,
+                        auto_link_kind(&line).1,
                     );
                     created.push(line);
                 }
@@ -15415,29 +15593,6 @@ impl App {
                     .on_double_click(Message::FilesOpen(i))
                     .on_right_press(Message::FilesCtx(i)),
             );
-            if files.ctx_row == Some(i) {
-                let ctx_item = |label: &'static str, action: &'static str| {
-                    button(text(label).size(12))
-                        .style(ghost_style)
-                        .on_press(Message::FilesCtxAction(action))
-                };
-                let mut ctx = column![
-                    ctx_item("打开", "open"),
-                    ctx_item("重命名", "rename"),
-                    ctx_item("删除", "delete"),
-                    ctx_item("复制路径", "copy_path"),
-                ]
-                .spacing(1);
-                if !remote {
-                    ctx = ctx.push(ctx_item("在文件管理器显示", "reveal"));
-                }
-                list = list.push(
-                    container(ctx)
-                        .padding(4)
-                        .style(container::rounded_box)
-                        .width(Fill),
-                );
-            }
         }
         let mut col = column![
             row![
@@ -16882,10 +17037,7 @@ impl App {
                     ]
                     .spacing(4),
                     space::horizontal(),
-                    checkbox(self.create_form.yt_page).label("视频页面")
-                        .on_toggle(Message::CreateYtPage),
-                    checkbox(self.create_form.direct).label("直接下载")
-                        .on_toggle(Message::CreateDirect),
+                    text("链接类型自动识别").size(12),
                 ]
                 .spacing(12)
                 .align_y(iced::alignment::Vertical::Center),
@@ -16918,15 +17070,20 @@ impl App {
         let header = row![
             text("设置").size(self.set_fs(18.0)),
             space::horizontal(),
-            button(text("关闭").size(self.set_fs(13.0)))
-                .padding([5, 14])
-                .style(ghost_style)
-                .on_press(Message::HideSettings),
+            // 1.0.49：设置关闭改 × 符号（纯图标，悬停提示「关闭」）
+            tip_text(
+                button(text("×").size(self.set_fs(16.0)))
+                    .padding([2, 10])
+                    .style(ghost_style)
+                    .on_press(Message::HideSettings),
+                "关闭",
+            ),
         ]
         .align_y(iced::alignment::Vertical::Center);
         let content = match self.settings_page {
             SettingsPage::AppearanceGeneral => self.settings_appearance_general(),
             SettingsPage::AppearanceTheme => self.settings_appearance_theme(),
+            SettingsPage::AppearanceFonts => self.settings_fonts_page(),
             SettingsPage::DownloadGeneral => self.settings_general(),
             SettingsPage::DownloadNotify => self.settings_notify(),
             SettingsPage::DownloadPlugins => self.settings_plugins(),
@@ -17626,30 +17783,196 @@ impl App {
         .into()
     }
 
-    // ---- 终端 · 字体配置 ----
-    // ---- 笔记（0.11.0，照 Navop 设置 · 笔记三项） ----
-    fn settings_notes_page(&self) -> Element<'_, Message> {
+    // ---- 外观 · 字体（1.0.48 全站字体一处统一设置）----
+    // 界面 / 终端 / 笔记正文 / 代码四处字体都在这一页选，不再散在
+    // 终端外观、笔记页。自动 = 中英文字体栈（苹方/雅黑/Noto 按已
+    // 安装解析）；标「未安装」的选了也会沿栈回退，不变黑块。
+    fn settings_fonts_page(&self) -> Element<'_, Message> {
         let draft = &self.settings_draft;
         let installed = installed_font_families();
-        let font_options: Vec<String> = NOTES_CODE_FONTS
-            .iter()
-            .map(|f| {
+        // 正文类（界面/笔记共用候选与自动栈）
+        let body_card = |title: &'static str,
+                         desc: &'static str,
+                         current: &str,
+                         preview: &'static str,
+                         msg: fn(String) -> Message|
+         -> Element<'_, Message> {
+            let resolved = note_canvas::resolved_fonts(current, "")
+                .0
+                .unwrap_or_else(|| "系统字体".to_string());
+            let options: Vec<String> = NOTES_BODY_FONTS
+                .iter()
+                .map(|f| {
+                    if f.is_empty() {
+                        format!("自动（当前：{resolved}）")
+                    } else if installed.contains(&f.to_lowercase()) {
+                        f.to_string()
+                    } else {
+                        format!("{f}（未安装）")
+                    }
+                })
+                .collect();
+            let selected = if current.is_empty() {
+                options[0].clone()
+            } else {
+                options
+                    .iter()
+                    .find(|o| o.trim_end_matches("（未安装）") == current)
+                    .cloned()
+                    .unwrap_or_else(|| current.to_string())
+            };
+            self.settings_card(
+                title,
+                Some(desc),
+                column![
+                    pick_list(options, Some(selected), move |v: String| {
+                        msg(if v.starts_with("自动") {
+                            String::new()
+                        } else {
+                            v.trim_end_matches("（未安装）").to_string()
+                        })
+                    })
+                    .text_size(self.set_fs(13.0))
+                    .width(Length::Fixed(420.0)),
+                    text(preview)
+                        .size(self.set_fs(14.0))
+                        .font(font_named(&resolved)),
+                ]
+                .spacing(8)
+                .into(),
+            )
+        };
+        // 等宽类（终端/代码共用候选；终端可空=系统等宽，代码默认 Menlo）
+        let mono_options = |allow_auto: bool| -> Vec<String> {
+            let mut v: Vec<String> = Vec::new();
+            if allow_auto {
+                v.push("系统等宽字体".to_string());
+            }
+            v.extend(NOTES_CODE_FONTS.iter().map(|f| {
                 if installed.contains(&f.to_lowercase()) {
                     f.to_string()
                 } else {
                     format!("{f}（未安装）")
                 }
-            })
-            .collect();
-        let font_selected = font_options
-            .iter()
-            .find(|o| o.trim_end_matches("（未安装）") == draft.notes_code_font)
-            .cloned()
-            .unwrap_or_else(|| draft.notes_code_font.clone());
+            }));
+            v
+        };
+        let mono_selected = |options: &[String], current: &str| -> String {
+            if current.is_empty() {
+                "系统等宽字体".to_string()
+            } else {
+                options
+                    .iter()
+                    .find(|o| o.trim_end_matches("（未安装）") == current)
+                    .cloned()
+                    .unwrap_or_else(|| current.to_string())
+            }
+        };
+        let term_options = mono_options(true);
+        let term_selected = mono_selected(&term_options, &draft.term_font_family);
+        let code_options = mono_options(false);
+        let code_selected = mono_selected(&code_options, &draft.notes_code_font);
+        let cur_size = clamp_term_font_size(draft.term_font_size).round();
+        let cur_height =
+            (crate::term_logic::clamp_line_height(draft.term_line_height) * 10.0).round() / 10.0;
+        column![
+            body_card(
+                "界面字体",
+                "全站界面文字用这个字体。自动 = macOS 苹方、Windows 微软雅黑、Linux Noto Sans CJK。改完重启 HapCD 生效（预览立刻变）。",
+                &draft.ui_font,
+                "界面预览 HapCD 下载 终端 笔记 AaBbCc 0123",
+                Message::SetUiFont,
+            ),
+            self.settings_card(
+                "终端字体",
+                Some("终端等宽字体、字号（8–32，默认 15）与行高（1.0–2.5，默认 1.4）。改完所有会话立刻生效，行列数重算并同步。"),
+                column![
+                    row![
+                        column![
+                            text("字体").size(self.set_fs(12.5)),
+                            pick_list(term_options, Some(term_selected), |v: String| {
+                                Message::SetTermFontFamily(
+                                    if v == "系统等宽字体" {
+                                        String::new()
+                                    } else {
+                                        v.trim_end_matches("（未安装）").to_string()
+                                    },
+                                )
+                            })
+                            .text_size(self.set_fs(13.0))
+                            .width(Length::Fixed(300.0)),
+                        ]
+                        .spacing(6),
+                        self.settings_stepper(
+                            "字号",
+                            format!("{cur_size:.0}"),
+                            Message::SetTermFontSize((cur_size - 1.0).clamp(8.0, 32.0)),
+                            Message::SetTermFontSize((cur_size + 1.0).clamp(8.0, 32.0)),
+                            cur_size > 8.0,
+                            cur_size < 32.0,
+                        ),
+                        self.settings_stepper(
+                            "行高",
+                            format!("{cur_height:.1}"),
+                            Message::TermOptF32(
+                                "line_height",
+                                ((cur_height - 0.1) * 10.0).round() / 10.0,
+                            ),
+                            Message::TermOptF32(
+                                "line_height",
+                                ((cur_height + 0.1) * 10.0).round() / 10.0,
+                            ),
+                            cur_height > 1.0,
+                            cur_height < 2.5,
+                        ),
+                    ]
+                    .spacing(18)
+                    .align_y(iced::alignment::Vertical::Bottom),
+                    text("gnotihz@Mac HapCD-repo % ls 终端预览 AaBbCc 0123")
+                        .size(self.set_fs(12.5))
+                        .font(mono_font_named(&draft.term_font_family)),
+                ]
+                .spacing(8)
+                .into(),
+            ),
+            body_card(
+                "笔记正文字体",
+                "笔记画布正文与标题用这个字体，中英文同族才不别扭。改完回笔记页立刻重排版生效。",
+                &draft.notes_font,
+                "欢迎使用 HapCD 笔记 AaBbCc 0123，中英文混排预览。",
+                Message::SetNotesFont,
+            ),
+            self.settings_card(
+                "代码字体",
+                Some("笔记行内代码、代码块、源码编辑器与远程文件编辑器用这个等宽字体。改完立刻生效。"),
+                column![
+                    pick_list(code_options, Some(code_selected), |v: String| {
+                        Message::SetNotesCodeFont(
+                            v.trim_end_matches("（未安装）").to_string(),
+                        )
+                    })
+                    .text_size(self.set_fs(13.0))
+                    .width(Length::Fixed(420.0)),
+                    text("const hapcd = \"代码预览 AaBbCc 0123\";")
+                        .size(self.set_fs(12.5))
+                        .font(mono_font_named(&draft.notes_code_font)),
+                ]
+                .spacing(8)
+                .into(),
+            ),
+        ]
+        .spacing(12)
+        .into()
+    }
+
+    // ---- 笔记 ----
+    // ---- 笔记（0.11.0，照 Navop 设置 · 笔记三项） ----
+    fn settings_notes_page(&self) -> Element<'_, Message> {
+        let draft = &self.settings_draft;
         column![
             self.settings_card(
                 "笔记路径",
-                Some("笔记以 .md 文件存在这个目录，一篇一个文件。留空 = ~/.hapcd/notes。改完下次打开笔记页生效（自动保存先落盘再切换）。"),
+                Some("笔记以 .md 文件存在这个目录，一篇一个文件。留空 = ~/.hapcd/notes。改完下次打开笔记页生效（自动保存先落盘再切换）。笔记正文与代码字体在「外观 · 字体」统一设置。"),
                 row![
                     text_input("~/.hapcd/notes", &draft.notes_dir)
                         .on_input(Message::SetNotesDir)
@@ -17665,24 +17988,6 @@ impl App {
                 .align_y(iced::alignment::Vertical::Center)
                 .into(),
             ),
-            self.settings_card(
-                "Markdown 代码字体",
-                Some("正文里的行内代码、代码块和块编辑器用这个字体。标「未安装」的选了也会回退到系统字体。"),
-                column![
-                    pick_list(font_options, Some(font_selected), |v: String| {
-                        Message::SetNotesCodeFont(
-                            v.trim_end_matches("（未安装）").to_string(),
-                        )
-                    })
-                    .text_size(self.set_fs(13.0))
-                    .width(Length::Fixed(420.0)),
-                    text("const hapcd = \"笔记代码预览 AaBbCc 0123\";")
-                        .size(self.set_fs(12.5))
-                        .font(mono_font_named(&draft.notes_code_font)),
-                ]
-                .spacing(8)
-                .into(),
-            ),
         ]
         .spacing(12)
         .into()
@@ -17691,22 +17996,6 @@ impl App {
     // ---- 终端 · 外观（0.12.0 学 Navop 终端组）----
     fn settings_term_appearance(&self) -> Element<'_, Message> {
         let draft = &self.settings_draft;
-        let font_options: Vec<String> = [
-            "", "Menlo", "Monaco", "SF Mono", "Consolas", "Courier New", "Fira Code",
-            "JetBrains Mono", "Source Code Pro", "Cascadia Code", "Hack", "IBM Plex Mono",
-        ]
-        .iter()
-        .map(|f| if f.is_empty() { "系统等宽字体".to_string() } else { f.to_string() })
-        .collect();
-        let font_selected = if draft.term_font_family.is_empty() {
-            "系统等宽字体".to_string()
-        } else {
-            draft.term_font_family.clone()
-        };
-        // 1.0.15：字号/行高改步进器（8–32 步进 1、1.0–2.5 步进 0.1），
-        // 与字体同一行，不再一排数字溢出卡片。
-        let cur_size = clamp_term_font_size(draft.term_font_size).round();
-        let cur_height = (crate::term_logic::clamp_line_height(draft.term_line_height) * 10.0).round() / 10.0;
         // 主题卡：跟随应用 + 全部命名主题，色条预览。
         let mut theme_cards: Vec<Element<'_, Message>> = Vec::new();
         let follow_active = draft.term_theme_mode == "follow";
@@ -17801,50 +18090,8 @@ impl App {
         }
         column![
             self.settings_card(
-                "字体",
-                Some("终端使用的等宽字体、字号（8–32，默认 15）与行高倍率（1.0–2.5，默认 1.4）。改完所有会话立刻生效，行列数重算并同步；字体不存在时系统回退。"),
-                row![
-                    column![
-                        text("字体").size(self.set_fs(12.5)),
-                        pick_list(font_options, Some(font_selected), |v: String| {
-                            Message::SetTermFontFamily(
-                                if v == "系统等宽字体" { String::new() } else { v },
-                            )
-                        })
-                        .text_size(self.set_fs(13.0))
-                        .width(Length::Fixed(300.0)),
-                    ]
-                    .spacing(6),
-                    self.settings_stepper(
-                        "字号",
-                        format!("{cur_size:.0}"),
-                        Message::SetTermFontSize((cur_size - 1.0).clamp(8.0, 32.0)),
-                        Message::SetTermFontSize((cur_size + 1.0).clamp(8.0, 32.0)),
-                        cur_size > 8.0,
-                        cur_size < 32.0,
-                    ),
-                    self.settings_stepper(
-                        "行高",
-                        format!("{cur_height:.1}"),
-                        Message::TermOptF32(
-                            "line_height",
-                            ((cur_height - 0.1) * 10.0).round() / 10.0,
-                        ),
-                        Message::TermOptF32(
-                            "line_height",
-                            ((cur_height + 0.1) * 10.0).round() / 10.0,
-                        ),
-                        cur_height > 1.0,
-                        cur_height < 2.5,
-                    ),
-                ]
-                .spacing(18)
-                .align_y(iced::alignment::Vertical::Bottom)
-                .into(),
-            ),
-            self.settings_card(
                 "终端主题",
-                Some("跟随应用 = 按下面浅色/深色分栏配色；选具体主题则固定用它。改完所有终端会话立刻换色。"),
+                Some("跟随应用 = 按下面浅色/深色分栏配色；选具体主题则固定用它。改完所有终端会话立刻换色。终端字体在「外观 · 字体」统一设置。"),
                 column![
                     column(theme_rows).spacing(8),
                     text(format!(
@@ -18757,6 +19004,23 @@ where
     .into()
 }
 
+/// 任意字体族名 -> iced Font（1.0.48 画布正文/代码共用；
+/// Font::with_name 要 &'static str，名字泄漏一份并缓存）。
+fn font_named(name: &str) -> iced::Font {
+    let n = name.trim();
+    if n.is_empty() {
+        return iced::Font::default();
+    }
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, &'static str>>> =
+        std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = cache.get_or_insert_with(Default::default);
+    let leaked = map
+        .entry(n.to_string())
+        .or_insert_with(|| Box::leak(n.to_string().into_boxed_str()));
+    iced::Font::with_name(leaked)
+}
+
 fn mono_font_named(name: &str) -> iced::Font {
     // Font::with_name 要 &'static str：候选表里的是静态串直接用；
     // 表外名字（手改 settings）泄漏一份并缓存，避免每帧泄漏。
@@ -18776,6 +19040,25 @@ fn mono_font_named(name: &str) -> iced::Font {
         .or_insert_with(|| Box::leak(n.to_string().into_boxed_str()));
     iced::Font::with_name(leaked)
 }
+
+/// 笔记正文字体候选（设置 · 笔记下拉，1.0.48）：空 = 自动栈
+/// （苹方/雅黑/Noto 按已安装解析）；其余中英文都耐看的系统字体，
+/// 未装的标「未安装」（选了也会沿栈回退，不变黑块）。
+const NOTES_BODY_FONTS: &[&str] = &[
+    "",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "Songti SC",
+    "SimSun",
+    "KaiTi",
+    "Helvetica Neue",
+    "Segoe UI",
+];
 
 /// 代码字体候选（设置 · 笔记下拉）：常见等宽字体，未装的标「未安装」。
 const NOTES_CODE_FONTS: &[&str] = &[
@@ -19561,6 +19844,17 @@ mod tests {
     }
 
     #[test]
+    fn auto_link_kind_detects_video_direct_probe() {
+        // 1.0.49：视频页面走 yt-dlp、文件后缀直接下载、其余探测
+        assert_eq!(auto_link_kind("https://www.youtube.com/watch?v=x"), (true, false));
+        assert_eq!(auto_link_kind("https://www.bilibili.com/video/BV1"), (true, false));
+        assert_eq!(auto_link_kind("https://vimeo.com/123"), (true, false));
+        assert_eq!(auto_link_kind("https://example.com/a.mp4?x=1"), (false, true));
+        assert_eq!(auto_link_kind("https://example.com/file.ZIP"), (false, true));
+        assert_eq!(auto_link_kind("https://example.com/page"), (false, false));
+    }
+
+    #[test]
     fn tg_truncate_title_short_text_unchanged() {
         // 短标题：原样返回，不截断。
         assert_eq!(tg_truncate_title("精选系列—探花", 551.0), ("精选系列—探花".to_string(), false));
@@ -20318,7 +20612,7 @@ mod tests {
         assert_eq!(
             groups,
             vec![
-                ("外观", vec!["常规", "主题"]),
+                ("外观", vec!["常规", "主题", "字体"]),
                 ("下载", vec!["通用", "通知", "浏览器扩展", "高级"]),
                 (
                     "终端",

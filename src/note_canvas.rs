@@ -730,7 +730,67 @@ fn font_system() -> &'static Mutex<cosmic_text::FontSystem> {
     FS.get_or_init(|| Mutex::new(cosmic_text::FontSystem::new()))
 }
 
-fn attrs_for(style: Style) -> cosmic_text::Attrs<'static> {
+/// 1.0.48 笔记正文字体栈（中英文都好看的系统字体，按序取第一个
+/// 已安装的）：此前画布排版/绘制都用默认 sans，cosmic 在 macOS
+/// 上回退到宋体类衬线，中文发虚、英文衬线，与界面字体不匹配
+/// （用户截图）。苹方/雅黑/Noto 的拉丁字形与中文同族同风格。
+pub const BODY_FONT_STACK: &[&str] = &[
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "Noto Sans CJK SC",
+    "Noto Sans SC",
+    "Source Han Sans SC",
+    "WenQuanYi Micro Hei",
+    "DejaVu Sans",
+];
+
+/// 代码字体回退栈：用户选的未安装时按序回退，不落缺字字体。
+pub const CODE_FONT_STACK: &[&str] = &[
+    "Menlo",
+    "Consolas",
+    "Cascadia Code",
+    "JetBrains Mono",
+    "SF Mono",
+    "Noto Sans Mono CJK SC",
+    "DejaVu Sans Mono",
+];
+
+/// 在字体库里按候选序解析：用户选择（非空）优先，未安装则沿栈
+/// 回退；全未装返回 None（调用方用通用族）。纯函数可测。
+pub fn pick_font<'a>(
+    installed: &dyn Fn(&str) -> bool,
+    chosen: &'a str,
+    stack: &'a [&'a str],
+) -> Option<&'a str> {
+    let chosen = chosen.trim();
+    if !chosen.is_empty() && installed(chosen) {
+        return Some(chosen);
+    }
+    stack.iter().copied().find(|f| installed(f))
+}
+
+/// 用画布自己的 FontSystem 解析正文/代码实际字体名（绘制层也要
+/// 用同一名字，否则排版测宽与绘制字形不一致、选区错位）。
+pub fn resolved_fonts(body: &str, code: &str) -> (Option<String>, Option<String>) {
+    let fs = font_system().lock().unwrap_or_else(|e| e.into_inner());
+    let installed = |name: &str| {
+        fs.db()
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+    };
+    (
+        pick_font(&installed, body, BODY_FONT_STACK).map(str::to_string),
+        pick_font(&installed, code, CODE_FONT_STACK).map(str::to_string),
+    )
+}
+
+fn attrs_for<'a>(
+    style: Style,
+    body: Option<&'a str>,
+    code: Option<&'a str>,
+) -> cosmic_text::Attrs<'a> {
     let mut a = cosmic_text::Attrs::new();
     if style.bold {
         a = a.weight(cosmic_text::fontdb::Weight::BOLD);
@@ -738,9 +798,14 @@ fn attrs_for(style: Style) -> cosmic_text::Attrs<'static> {
     // 1.0.38 排版不请求真斜体：中文无斜体字面，cosmic 回退缺字
     // 字体会给出黑块字形与错误字宽；斜体由画布逐字旋转合成，
     // 排版按正体测宽，命中/选区与显示一致。
-    if style.code {
-        a = a.family(cosmic_text::Family::Monospace);
-    }
+    // 1.0.48 正文/代码都指定解析后的字体族（此前默认 sans/等宽，
+    // 代码字体设置对画布是假设置）。
+    a = match (style.code, code, body) {
+        (true, Some(name), _) => a.family(cosmic_text::Family::Name(name)),
+        (true, None, _) => a.family(cosmic_text::Family::Monospace),
+        (false, _, Some(name)) => a.family(cosmic_text::Family::Name(name)),
+        (false, _, None) => a.family(cosmic_text::Family::SansSerif),
+    };
     a
 }
 
@@ -776,12 +841,32 @@ fn estimate_glyphs(line: &DisplayLine, width: f32) -> Vec<(f32, Vec<Glyph>)> {
     rows
 }
 
-/// 排版：cosmic-text 真测宽/折行；失败行走估宽兜底。
+/// 排版（自动字体栈）：cosmic-text 真测宽/折行；失败行走估宽兜底。
+/// 1.0.49：仅测试用（正式路径走 layout_with_fonts），cfg(test)
+/// 免 release 构建 dead_code warning。
+#[cfg(test)]
 pub fn layout(src: &str, width: f32) -> Layout {
+    layout_with_fonts(src, width, "", "")
+}
+
+/// 排版（指定正文/代码字体，空 = 自动栈；未安装自动回退）。
+pub fn layout_with_fonts(src: &str, width: f32, body_font: &str, code_font: &str) -> Layout {
     let lines = build_display_lines(src);
     let mut rows: Vec<Row> = Vec::new();
     let mut y = 0.0f32;
     let mut fs = font_system().lock().unwrap_or_else(|e| e.into_inner());
+    // 1.0.48 解析实际字体（与绘制层 resolved_fonts 同口径）
+    let (body_name, code_name) = {
+        let installed = |name: &str| {
+            fs.db()
+                .faces()
+                .any(|f| f.families.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)))
+        };
+        (
+            pick_font(&installed, body_font, BODY_FONT_STACK).map(str::to_string),
+            pick_font(&installed, code_font, CODE_FONT_STACK).map(str::to_string),
+        )
+    };
     for (li, line) in lines.iter().enumerate() {
         let avail = (width - line.indent_x).max(80.0);
         let (row_h, text_dy) = match line.kind {
@@ -816,12 +901,17 @@ pub fn layout(src: &str, width: f32) -> Layout {
             let spans: Vec<(&str, cosmic_text::Attrs)> = line
                 .runs
                 .iter()
-                .map(|r| (r.text.as_str(), attrs_for(r.style)))
+                .map(|r| {
+                    (
+                        r.text.as_str(),
+                        attrs_for(r.style, body_name.as_deref(), code_name.as_deref()),
+                    )
+                })
                 .collect();
             buf.set_rich_text(
                 &mut fs,
                 spans,
-                &cosmic_text::Attrs::new(),
+                &attrs_for(Style::default(), body_name.as_deref(), code_name.as_deref()),
                 cosmic_text::Shaping::Advanced,
                 None,
             );
@@ -1296,6 +1386,30 @@ mod tests {
         assert!(lines[2].style_at(0).bold);
         let pos = lines[2].display_text().find('丁').unwrap();
         assert!(!lines[2].style_at(pos).highlight);
+    }
+
+    #[test]
+    fn font_stack_pick_chosen_then_fallback() {
+        // 1.0.48：用户选的已装优先；未装沿栈回退；全未装 None。
+        let installed = |n: &str| matches!(n, "Microsoft YaHei" | "Consolas");
+        assert_eq!(
+            pick_font(&installed, "Microsoft YaHei", BODY_FONT_STACK),
+            Some("Microsoft YaHei")
+        );
+        // 选了苹方但这台是 Windows（未装）→ 栈里第一个已装的雅黑
+        assert_eq!(
+            pick_font(&installed, "PingFang SC", BODY_FONT_STACK),
+            Some("Microsoft YaHei")
+        );
+        // 空 = 自动栈
+        assert_eq!(pick_font(&installed, "", BODY_FONT_STACK), Some("Microsoft YaHei"));
+        assert_eq!(pick_font(&installed, "Menlo", CODE_FONT_STACK), Some("Consolas"));
+        let none = |_: &str| false;
+        assert_eq!(pick_font(&none, "", BODY_FONT_STACK), None);
+        // 栈首必须是苹方（macOS 中英文同族），雅黑在栈内
+        assert_eq!(BODY_FONT_STACK[0], "PingFang SC");
+        assert!(BODY_FONT_STACK.contains(&"Microsoft YaHei"));
+        assert!(BODY_FONT_STACK.contains(&"Noto Sans CJK SC"));
     }
 
     #[test]
