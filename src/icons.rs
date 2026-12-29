@@ -49,7 +49,7 @@
 //! - 骨架学 HapDNS：24 网格、1.6 线宽、圆头圆角、单色随主题文字色；
 //!   光学盒 3..21（主体落在 18 格内，射线/箭头可到 2.6..21.4）。
 //! - HapCD 特色母题（克制，只在品牌与关键图标出现）：光盘弧（Download
-//!   托盘改成盘底弧线）、盘心点（Activity 峰值点）、终端下划线、
+//!   托盘改成盘底弧线）、终端下划线、
 //!   下载箭头绿——与 V2 光盘 logo 的深海蓝/蓝青渐变/绿箭头/>_ 呼应。
 //! - 颜色：主体单色随主题；强调图元（accent_segments）用品牌青
 //!   #0891B2（浅）/#22D3EE（深），Download 箭头用 logo 绿 #22C55E；
@@ -99,8 +99,6 @@ pub enum Icon {
     System,
     /// 设置：齿轮，8 齿齿形轮廓 + 中心轴孔 + 盘心点（0.10.5 重画）。
     Settings,
-    /// 活动：脉搏折线（0.9.0 新 UI 活动轨用）。
-    Activity,
     /// 暂停：两竖线（HapDNS PauseIcon）。
     Pause,
     /// 继续/播放：三角（HapDNS PlayIcon）。
@@ -147,7 +145,7 @@ impl Icon {
     /// 只在测试里用：正常构建会报 dead_code，只给这个函数单独 allow，
     /// 不把整个模块 allow 回去。
     #[allow(dead_code)]
-    pub fn all() -> [Icon; 34] {
+    pub fn all() -> [Icon; 33] {
         [
             Icon::Download,
             Icon::Telegram,
@@ -163,7 +161,6 @@ impl Icon {
             Icon::Moon,
             Icon::System,
             Icon::Settings,
-            Icon::Activity,
             Icon::Pause,
             Icon::Play,
             Icon::Trash,
@@ -242,20 +239,6 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
     // 24 网格坐标简写：p(x, y)。
     let p = Point::new;
     match icon {
-        Icon::Activity => vec![
-            // 新画：脉搏折线（活动/统一队列）。
-            Segment::Polyline {
-                points: vec![
-                    p(2.5, 12.0),
-                    p(7.0, 12.0),
-                    p(9.5, 5.5),
-                    p(13.5, 18.5),
-                    p(16.0, 12.0),
-                    p(21.5, 12.0),
-                ],
-                closed: false,
-            },
-        ],
         Icon::Download => vec![
             // 1.0.46 重设计（细线统一系）：短箭杆 + 小箭头落入开口托盘，
             // 光学边界 4.5–19.5 与终端窗框同宽，rail/顶栏小尺寸也清晰。
@@ -548,8 +531,6 @@ pub fn segments(icon: Icon) -> Vec<Segment> {
 pub fn accent_segments(icon: Icon) -> Vec<Segment> {
     let p = Point::new;
     match icon {
-        // 盘心点：脉搏峰值。
-        Icon::Activity => vec![Segment::Dot { center: p(9.5, 5.5), radius: 1.2 }],
         // 终端下划线（logo 左下 >_ 的下划线）。
         Icon::Terminal => vec![Segment::Line(p(12.6, 15.0), p(16.6, 15.0))],
         // 下载托盘盘心点（光盘细线系）。

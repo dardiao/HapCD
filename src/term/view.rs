@@ -282,7 +282,6 @@ fn is_app_shortcut_key_for(
                 | Code::Digit3
                 | Code::Digit4
                 | Code::Digit5
-                | Code::Digit6
         )
     )
 }

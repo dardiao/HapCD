@@ -190,7 +190,7 @@ const TRAFFIC_LIGHT_INSET: f32 = 0.0;
 /// 14，只有登录表单标题写了 16。统一成下面这套数，各页外层容器和
 /// 卡片都用它，免得每页各写一套慢慢走样。功能逻辑一律不动。
 /// 1.0.11 全程序页面外边距统一（用户标注终端页与其它菜单页
-/// 大小不一致）：终端/笔记/钥匙串/下载/活动/Telegram 六页
+/// 大小不一致）：终端/笔记/钥匙串/下载/Telegram 五页
 /// 外层统一 12px，由 main() 一处包裹，各页不再自带外边距；
 /// 设置弹窗内边距同数。终端画布尺寸公式扣 2×此值。
 const PAGE_PADDING: f32 = 12.0;
@@ -301,7 +301,7 @@ fn shell_shortcut_code(
     if let Physical::Code(c) = physical_key {
         return match c {
             Code::KeyK | Code::KeyN | Code::KeyV | Code::KeyT | Code::KeyS
-            | Code::Digit1 | Code::Digit2 | Code::Digit3 | Code::Digit4 | Code::Digit5 | Code::Digit6 => Some(c),
+            | Code::Digit1 | Code::Digit2 | Code::Digit3 | Code::Digit4 | Code::Digit5 => Some(c),
             _ => None,
         };
     }
@@ -316,7 +316,6 @@ fn shell_shortcut_code(
         keyboard::Key::Character("3") => Some(Code::Digit3),
         keyboard::Key::Character("4") => Some(Code::Digit4),
         keyboard::Key::Character("5") => Some(Code::Digit5),
-        keyboard::Key::Character("6") => Some(Code::Digit6),
         _ => None,
     }
 }
@@ -387,7 +386,7 @@ enum Density {
 
 /// 一档密度对应的尺寸：任务行上下内边距、列表行间距、侧栏/列表项上下内边距。
 /// 0.16.10 三档拉开差距（任务行 pad 2/8/16、间距 1/5/10），切档肉眼可见；
-/// 作用于任务表、侧栏、TG/活动列表，设置里点选立刻生效并落盘。
+/// 作用于任务表、侧栏、TG 列表，设置里点选立刻生效并落盘。
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DensityMetrics {
     row_pad_y: f32,
@@ -537,8 +536,8 @@ fn cmd_key_label() -> &'static str {
 
 /// 快捷键速查表（? 弹窗的唯一数据源）：(按键, 说明)。按键里的 `{cmd}`
 /// 渲染时换成平台主修饰键名。逐项与代码里真实存在的键对齐：
-/// ⌘1-5 按 rail 顺序切工具（终端/笔记/钥匙串/下载/活动，1.0.6 用户
-/// 标注重排）、⌘6 文件传输面板开关，⌘K/⌘N/⌘V/⌘T/⌘S
+/// ⌘1-4 按 rail 顺序切工具（终端/笔记/钥匙串/下载，1.0.53 去活动）、
+/// ⌘5 文件传输面板开关，⌘K/⌘N/⌘V/⌘T/⌘S
 /// 走 shell_shortcut_code，⌘B 走
 /// is_sidebar_toggle_shortcut，Esc 关面板/速查，? 开速查。
 const SHORTCUT_ROWS: &[(&str, &str)] = &[
@@ -546,8 +545,7 @@ const SHORTCUT_ROWS: &[(&str, &str)] = &[
     ("{cmd}2", "去笔记"),
     ("{cmd}3", "去钥匙串"),
     ("{cmd}4", "去下载"),
-    ("{cmd}5", "去活动"),
-    ("{cmd}6", "文件传输面板开关（终端页下半部）"),
+    ("{cmd}5", "文件传输面板开关（终端页下半部）"),
     ("{cmd}S", "保存笔记（笔记页）"),
     ("{cmd}K", "命令面板（动词 dl / ssh / sftp / tg）"),
     ("{cmd}N", "新建下载"),
@@ -846,8 +844,6 @@ enum Page {
     Tasks,
     Telegram,
     Terminal,
-    /// 0.9.0：统一活动（下载/TG/SFTP 传输总览）。
-    Activity,
     /// 0.11.0：笔记（本地 Markdown，设计参考 Navop Notes 页）。
     Notes,
     /// 0.13.0：钥匙串（加密凭据库，设计参考 Navop 钥匙串页）。
@@ -1861,7 +1857,6 @@ enum DlSource {
 enum Tool {
     Downloads,
     Terminal,
-    Activity,
     Notes,
     Keychain,
 }
@@ -2588,7 +2583,7 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                 if !self.focused {
                     return None;
                 }
-                // 应用级快捷键放行给订阅层（⌘K/⌘1-6 等）
+                // 应用级快捷键放行给订阅层（⌘K/⌘1-5 等）
                 if modifiers.command() {
                     use keyboard::key::{Code, Physical};
                     if let Physical::Code(code) = physical_key {
@@ -2602,7 +2597,7 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                                 | Code::Digit3
                                 | Code::Digit4
                                 | Code::Digit5
-                                | Code::Digit6
+                               
                         ) {
                             return None;
                         }
@@ -3139,7 +3134,7 @@ enum Message {
     TermNewHost,      // 打开“新建主机”弹窗（表单清空成默认值）
     TermNewHostCancel, // 关掉“新建主机”弹窗（点遮罩或取消）
     TermHostSearch(String), // 主机边栏搜索框：只过滤显示
-    TermSftpToggle,   // 终端页下半部文件传输面板开关（顶栏文件夹键 / ⌘6）
+    TermSftpToggle,   // 终端页下半部文件传输面板开关（顶栏文件夹键 / ⌘5）
     TermSshSavedConnect(usize), // 直接连上这台已保存主机（新开 SSH 会话标签）
     TermSshSavedDelete(usize),  // 从 hosts.json 里删掉这台主机
     TermPromptTrust,
@@ -6426,8 +6421,8 @@ impl App {
                             }
                             return iced::clipboard::read().map(Message::PasteClipboard);
                         }
-                        // 1.0.6 rail 重排（用户标注）：⌘1 终端、⌘2 笔记、
-                        // ⌘3 钥匙串、⌘4 下载、⌘5 活动；文件传输面板顺延 ⌘6。
+                        // rail：⌘1 终端、⌘2 笔记、⌘3 钥匙串、⌘4 下载；
+                        // 1.0.53 去活动，文件传输面板由 ⌘6 顺延回 ⌘5。
                         Some(Code::Digit1) => {
                             self.page = Page::Terminal;
                             self.term_ensure_hosts();
@@ -6459,14 +6454,7 @@ impl App {
                             return Task::none();
                         }
                         Some(Code::Digit5) => {
-                            if self.page == Page::Terminal {
-                                self.term_set_focused(false);
-                            }
-                            self.page = Page::Activity;
-                            return Task::none();
-                        }
-                        Some(Code::Digit6) => {
-                            // 文件传输面板开关（原 ⌘3，1.0.6 顺延 ⌘6）：
+                            // 文件传输面板开关（1.0.53 活动去除后 ⌘5）：
                             // 不在终端页先切过去并展开；在终端页点一下
                             // 放出、再点关掉（与顶栏文件夹键同一动作）。
                             if self.page != Page::Terminal {
@@ -8290,13 +8278,11 @@ impl App {
         density_from_setting(&self.store.auth.density)
     }
 
-    /// 当前工具（活动轨四项，0.11.0）：下载（含 Telegram）/
-    /// 终端（文件传输面板在终端页下半部）/ 活动 / 笔记。
+    /// 当前工具（左轨四项）：终端 / 笔记 / 钥匙串 / 下载（含 Telegram）。
     fn tool(&self) -> Tool {
         match self.page {
             Page::Tasks | Page::Telegram => Tool::Downloads,
             Page::Terminal => Tool::Terminal,
-            Page::Activity => Tool::Activity,
             Page::Notes => Tool::Notes,
             Page::Keychain => Tool::Keychain,
         }
@@ -8401,8 +8387,7 @@ impl App {
             column![
                 // 0.10.2：rail 顶部 V2 logo 去除（用户标注），图标上移
                 // 补位（0.10.4 顶栏品牌组亦去除）。
-                // 1.0.6 rail 重排（用户标注）：终端 1、笔记 2、
-                // 钥匙串 3、下载 4、活动 5；徽标随工具走。
+                // rail：终端 1、笔记 2、钥匙串 3、下载 4；徽标随工具走。
                 rail_btn(
                     Icon::Terminal,
                     format!("终端 {}1", cmd_key_label()),
@@ -8430,13 +8415,6 @@ impl App {
                     tool == Tool::Downloads,
                     dl_badge,
                     Message::Nav(Page::Tasks),
-                ),
-                rail_btn(
-                    Icon::Activity,
-                    format!("活动 {}5", cmd_key_label()),
-                    tool == Tool::Activity,
-                    None,
-                    Message::Nav(Page::Activity),
                 ),
                 space::vertical(),
                 tip(
@@ -8487,7 +8465,7 @@ impl App {
         .into()
     }
 
-    /// 每工具侧栏：下载/活动/Telegram 用下载侧栏；终端与文件用内嵌
+    /// 每工具侧栏：下载/Telegram 用下载侧栏；终端与文件用内嵌
     /// 侧栏（这里留空）。折叠时整个不渲染，工作区占满。
     fn tool_sidebar(&self) -> Element<'_, Message> {
         if self.sidebar_collapsed {
@@ -8497,7 +8475,7 @@ impl App {
                 .into();
         }
         match self.tool() {
-            Tool::Downloads | Tool::Activity => self.sidebar_frame(self.downloads_sidebar()),
+            Tool::Downloads => self.sidebar_frame(self.downloads_sidebar()),
             Tool::Notes => self.sidebar_frame(self.notes_sidebar()),
             Tool::Terminal | Tool::Keychain => container(text(""))
                 .width(Length::Fixed(0.0))
@@ -8641,7 +8619,6 @@ impl App {
         let (label, sub) = match self.page {
             Page::Tasks => ("全部任务", "下载"),
             Page::Telegram => ("Telegram", "频道与视频"),
-            Page::Activity => ("统一队列", "活动"),
             Page::Terminal => ("终端", ""),
             Page::Notes => ("笔记", "Markdown"),
             Page::Keychain => ("钥匙串", "凭据"),
@@ -8701,102 +8678,8 @@ impl App {
                 .padding([4, 12])
                 .into()
             }
-            Page::Activity => container(
-                row![
-                    text("统一传输队列：HTTP / Telegram / SFTP 同列").size(12),
-                    space::horizontal(),
-                    button(text("全部暂停").size(12)).on_press(Message::PauseAll),
-                    button(text("全部继续").size(12)).on_press(Message::ResumeAll),
-                ]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
-            )
-            .width(Fill)
-            .padding([4, 12])
-            .into(),
             _ => container(text("")).width(Fill).into(),
         }
-    }
-
-    /// 统一活动行：HTTP 任务 + TG 队列 + SFTP 进度同列（活动页用）。
-    fn activity_rows(&self) -> Element<'_, Message> {
-        let tasks = self.store.tasks.lock().unwrap();
-        let mut col = column![].spacing(density_metrics(self.density()).list_spacing);
-        let mut any = false;
-        for t in tasks.iter().filter(|t| !t.deleted && t.status != "完成") {
-            any = true;
-            let pct = if t.total > 0 {
-                (t.downloaded as f32 / t.total as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            col = col.push(
-                row![
-                    text("HTTP").size(10),
-                    text(truncate_name(&task_display_name(t))).size(12),
-                    container(progress_bar(0.0..=1.0, pct).girth(Length::Fixed(5.0))).width(Length::Fixed(140.0)),
-                    text(format!("{:.0}% · {}", pct * 100.0, fmt_speed(t.speed_bps))).size(11),
-                    text(t.status.clone()).size(11),
-                ]
-                .spacing(10)
-                .align_y(iced::alignment::Vertical::Center),
-            );
-        }
-        drop(tasks);
-        for q in self.tg.queue.iter() {
-            any = true;
-            let pct = if q.total > 0 {
-                (q.downloaded as f32 / q.total as f32).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            col = col.push(
-                row![
-                    text("TG").size(10),
-                    text(truncate_name(&q.text)).size(12),
-                    container(progress_bar(0.0..=1.0, pct).girth(Length::Fixed(5.0))).width(Length::Fixed(140.0)),
-                    text(format!("{:.0}%", pct * 100.0)).size(11),
-                    text(q.status.clone()).size(11),
-                ]
-                .spacing(10)
-                .align_y(iced::alignment::Vertical::Center),
-            );
-        }
-        if let Some(p) = &self.term.sftp.progress {
-            any = true;
-            let pct = p.fraction();
-            let shown = crate::term::sftp::remote_file_name(p.current_source())
-                .unwrap_or_else(|_| p.current_source().to_string());
-            col = col.push(
-                row![
-                    text("SFTP").size(10),
-                    text(truncate_name(&shown)).size(12),
-                    container(progress_bar(0.0..=1.0, pct).girth(Length::Fixed(5.0))).width(Length::Fixed(140.0)),
-                    text(format!("{:.0}%", pct * 100.0)).size(11),
-                    text(if self.term.sftp.busy { "传输中" } else { "已完成" }.to_string()).size(11),
-                ]
-                .spacing(10)
-                .align_y(iced::alignment::Vertical::Center),
-            );
-        }
-        if !any {
-            col = col.push(text("暂无进行中的传输。新建下载、TG 入队或 SFTP 传输后会出现在这里。").size(12));
-        }
-        scrollable(col).height(Fill).into()
-    }
-
-    fn activity_page(&self) -> Element<'_, Message> {
-        container(
-            column![
-                text("统一传输队列").size(16),
-                text("HTTP、Telegram 与 SFTP 的进行中传输同列一表；已完成任务在下载页查看。").size(12),
-                self.activity_rows(),
-            ]
-            .spacing(10),
-        )
-        .width(Fill)
-        .height(Fill)
-        .into()
     }
 
     /// 笔记侧栏（0.11.0）：标题 + 新建/刷新纯图标键 + 搜索 + 列表。
@@ -9505,7 +9388,7 @@ impl App {
         }
     }
 
-    /// 1.0.30 WPS 效率指南：功能 / 快捷键 / Markdown 语法。
+    /// 效率指南：功能 / 快捷键 / Markdown 语法（1.0.53 表格整理）。
     fn notes_guide_panel(&self) -> Element<'_, Message> {
         let rows: [(&str, &str, &str); 15] = [
             ("粗体", "工具栏 B", "**文字**"), ("斜体", "工具栏 I", "*文字*"),
@@ -9517,28 +9400,39 @@ impl App {
             ("任务列表", "—", "- [ ] 待办"), ("分隔线", "—", "---"),
             ("清除样式", "工具栏 ⌫", "选中后点橡皮"),
         ];
+        let cell = |t: &str, w: f32| text(t.to_string()).size(12)
+            .width(Length::Fixed(w)).wrapping(iced::widget::text::Wrapping::None);
         let mut list = column![
             row![text("效率指南").size(13), space::horizontal(),
                 button(text("✕").size(12)).padding([2, 6]).style(ghost_style)
                     .on_press(Message::NoteGuideToggle)]
                 .align_y(iced::alignment::Vertical::Center),
-            row![text("功能").size(11).width(Length::Fixed(70.0)),
-                 text("快捷键").size(11).width(Length::Fixed(60.0)),
-                 text("Markdown").size(11)].spacing(6),
-        ].spacing(8);
-        for (name, key, md) in rows {
-            list = list.push(row![
-                text(name).size(12).width(Length::Fixed(70.0)),
-                text(key).size(12).width(Length::Fixed(60.0)),
-                text(md).size(12).font(iced::Font::MONOSPACE),
-            ].spacing(6).padding([3, 0]));
+            row![cell("功能", 84.0), cell("快捷键", 104.0),
+                 text("Markdown").size(12).wrapping(iced::widget::text::Wrapping::None)]
+                .spacing(8).padding([4, 8]),
+        ].spacing(4);
+        for (i, (name, key, md)) in rows.iter().enumerate() {
+            let row = row![cell(name, 84.0), cell(key, 104.0),
+                text(md.to_string()).size(12).font(iced::Font::MONOSPACE)
+                    .wrapping(iced::widget::text::Wrapping::None)]
+                .spacing(8).align_y(iced::alignment::Vertical::Center);
+            list = list.push(container(row).width(Fill).padding([5, 8]).style(
+                move |theme: &Theme| container::Style {
+                    background: (i % 2 == 0).then(|| iced::Background::Color(
+                        theme.extended_palette().background.base.color)),
+                    border: iced::Border { radius: 6.0.into(), ..Default::default() },
+                    ..Default::default()
+                }));
         }
-        list = list.push(text("表格：| 列1 | 列2 | 换行 |---|---|").size(11.5));
-        list = list.push(text("代码块：``` 包住代码").size(11.5));
-        list = list.push(text("图片：⊕插入 → 图片").size(11.5));
-        list = list.push(text(format!("{0}A 全选（源码面）· {0}S 立即保存", cmd_key_label())).size(11.5));
+        for line in ["表格：| 列1 | 列2 |  /  |---|---|", "代码块：``` 包住代码",
+                     "图片：⊕插入 → 图片"] {
+            list = list.push(container(text(line).size(11.5)
+                .wrapping(iced::widget::text::Wrapping::None)).padding([2, 8]));
+        }
+        list = list.push(container(text(format!("{0}A 全选（源码面）· {0}S 立即保存", cmd_key_label()))
+            .size(11.5).wrapping(iced::widget::text::Wrapping::None)).padding([2, 8]));
         container(scrollable(list).height(Fill))
-            .width(Length::Fixed(280.0)).height(Fill).padding([12, 12])
+            .width(Length::Fixed(380.0)).height(Fill).padding([12, 12])
             .style(|theme: &Theme| container::Style {
                 background: Some(iced::Background::Color(theme.extended_palette().background.weak.color)),
                 ..Default::default()
@@ -10420,8 +10314,7 @@ impl App {
         push_act("去笔记", &format!("{}2", cmd_key_label()), PaletteAction::GoPage(Page::Notes));
         push_act("去钥匙串", &format!("{}3", cmd_key_label()), PaletteAction::GoPage(Page::Keychain));
         push_act("去下载", &format!("{}4", cmd_key_label()), PaletteAction::GoPage(Page::Tasks));
-        push_act("去活动", &format!("{}5", cmd_key_label()), PaletteAction::GoPage(Page::Activity));
-        push_act("文件传输面板", &format!("{}6", cmd_key_label()), PaletteAction::OpenSftpPanel);
+        push_act("文件传输面板", &format!("{}5", cmd_key_label()), PaletteAction::OpenSftpPanel);
         push_act("去 Telegram", "tg", PaletteAction::GoPage(Page::Telegram));
         push_act("全部暂停", "下载", PaletteAction::PauseAll);
         push_act("全部继续", "下载", PaletteAction::ResumeAll);
@@ -10613,13 +10506,12 @@ impl App {
     }
 
     fn main(&self) -> Element<'_, Message> {
-        // 1.0.11：六页统一外边距 PAGE_PADDING（12px），一处包裹，
+        // 1.0.11：五页统一外边距 PAGE_PADDING（12px），一处包裹，
         // 各页内部不再自带外层 padding，页面大小口径一致。
         let page = match self.page {
             Page::Tasks => self.download_page(),
             Page::Telegram => self.telegram_page(),
             Page::Terminal => self.terminal_page(),
-            Page::Activity => self.activity_page(),
             Page::Notes => self.notes_page(),
             Page::Keychain => self.keychain_page(),
         };
@@ -11186,7 +11078,7 @@ impl App {
         self.sftp_panel_h.min(avail.max(SFTP_PANEL_MIN_H))
     }
 
-    /// 去终端页并展开下半部文件传输面板（⌘6 不在终端页时、命令
+    /// 去终端页并展开下半部文件传输面板（⌘5 不在终端页时、命令
     /// 面板、设置页入口共用）：按当前 SSH 会话开 SFTP，没连上只
     /// 显示门提示。
     fn open_sftp_panel(&mut self) {
@@ -11811,7 +11703,7 @@ impl App {
                 });
             }
             self.term.files.notice =
-                format!("远程文件请在下半部文件传输面板双击打开编辑（{}6）", cmd_key_label());
+                format!("远程文件请在下半部文件传输面板双击打开编辑（{}5）", cmd_key_label());
             self.term.sftp_panel_open = true;
             self.term_apply_size();
         } else {
@@ -14919,7 +14811,7 @@ impl App {
                     .padding([0, 6])
                     .style(nav_style(panel_open))
                     .on_press(Message::TermSftpToggle),
-                    text(format!("SFTP 文件传输 {}6", cmd_key_label())).size(12),
+                    text(format!("SFTP 文件传输 {}5", cmd_key_label())).size(12),
                     tooltip::Position::Bottom,
                 )
                 .style(tooltip_style),
@@ -17567,7 +17459,7 @@ impl App {
     }
 
     /// 列表密度三档（紧凑/标准/宽松）：作用于任务表、侧栏、TG 列表
-    /// 与活动列表的行高。0.16.10 去掉重复的紧凑开关，只留三档。
+    /// 与列表的行高。0.16.10 去掉重复的紧凑开关，只留三档。
     fn density_row(&self) -> Element<'_, Message> {
         let current = density_from_setting(&self.settings_draft.density);
         let mut r = row![text("列表密度：").size(self.set_fs(12.0))].spacing(6);
@@ -18313,7 +18205,7 @@ impl App {
                     ]
                     .spacing(10)
                     .align_y(iced::alignment::Vertical::Center),
-                    text(format!("{cmd}T 新建本地终端；{cmd}1-5 切换工具；{cmd}6 文件传输面板；{cmd}K 命令面板。"))
+                    text(format!("{cmd}T 新建本地终端；{cmd}1-4 切换工具；{cmd}5 文件传输面板；{cmd}K 命令面板。"))
                         .size(self.set_fs(12.5)),
                 ]
                 .spacing(10)
@@ -20413,8 +20305,10 @@ mod tests {
         assert_eq!(app.tool(), Tool::Terminal);
         app.term.sftp_panel_open = true;
         assert_eq!(app.tool(), Tool::Terminal);
-        app.page = Page::Activity;
-        assert_eq!(app.tool(), Tool::Activity);
+        app.page = Page::Notes;
+        assert_eq!(app.tool(), Tool::Notes);
+        app.page = Page::Keychain;
+        assert_eq!(app.tool(), Tool::Keychain);
     }
 
     #[test]
@@ -20928,7 +20822,7 @@ mod tests {
     #[test]
     fn shell_shortcuts_open_palette_and_switch_tools() {
         // 外壳快捷键走 TermKey 通路：⌘K 开命令面板、Esc 关、
-        // ⌘J 已去除（0.11.1：不捕获、不动作）、⌘1-5 按 rail 顺序
+        // ⌘J 已去除（0.11.1：不捕获、不动作）、⌘1-4 按 rail 顺序
         // 切工具（1.0.6 重排）、⌘N 开新建下载。
         // 物理键没认出来时逻辑字符兜底（与 Cmd+B 同一套规矩）。
         let _home_guard = crate::yt::lock_test_home();
@@ -20976,11 +20870,10 @@ mod tests {
         ));
         assert_eq!(app.page, page_before);
         assert!(!app.palette_open && !app.show_create && !app.show_shortcuts);
-        // 1.0.6 rail 重排：⌘2 笔记、⌘3 钥匙串、⌘5 活动、⌘4 回下载。
+        // rail：⌘2 笔记、⌘3 钥匙串、⌘4 回下载（⌘5 文件面板另测）。
         for (ch, code, page) in [
             ("2", Code::Digit2, Page::Notes),
             ("3", Code::Digit3, Page::Keychain),
-            ("5", Code::Digit5, Page::Activity),
             ("4", Code::Digit4, Page::Tasks),
         ] {
             let _ = app.update(Message::TermKey(
@@ -21344,7 +21237,7 @@ mod tests {
         use keyboard::key::{Code, Physical};
         let codes = [
             Code::KeyK, Code::KeyN, Code::KeyV, Code::KeyT, Code::KeyS,
-            Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4, Code::Digit5, Code::Digit6,
+            Code::Digit1, Code::Digit2, Code::Digit3, Code::Digit4, Code::Digit5,
         ];
         for c in codes {
             assert_eq!(
@@ -21357,7 +21250,7 @@ mod tests {
         let cmd = cmd_key_label();
         for want in [
             format!("{cmd}1"), format!("{cmd}2"), format!("{cmd}3"), format!("{cmd}4"),
-            format!("{cmd}5"), format!("{cmd}6"), format!("{cmd}S"),
+            format!("{cmd}5"), format!("{cmd}S"),
             format!("{cmd}K"), format!("{cmd}N"), format!("{cmd}V"), format!("{cmd}T"),
             format!("{cmd}B"), format!("{cmd}F"),
             format!("⇧{cmd}E"), format!("⇧{cmd}K"),
@@ -21365,7 +21258,7 @@ mod tests {
         ] {
             assert!(keys.contains(&want), "速查表缺 {want}");
         }
-        assert_eq!(keys.len(), 17);
+        assert_eq!(keys.len(), 16);
         // ⌘J 已去除（0.11.1）：shell_shortcut_code 不认、速查表没有。
         assert_eq!(
             shell_shortcut_code(&keyboard::Key::Character("j".into()), Physical::Code(Code::KeyJ)),
@@ -21413,10 +21306,10 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         std::env::set_var("HOME", &tmp);
         let mut app = App::new();
-        app.page = Page::Activity;
+        app.page = Page::Notes;
         let _ = app.update(Message::PasteClipboard(Some("随便一段文字".to_string())));
         assert_eq!(app.store.tasks.lock().unwrap().len(), 0);
-        assert_eq!(app.page, Page::Activity);
+        assert_eq!(app.page, Page::Notes);
         let _ = app.update(Message::PasteClipboard(Some(
             "https://example.com/paste-a.zip".to_string(),
         )));
