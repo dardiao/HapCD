@@ -1795,6 +1795,8 @@ struct App {
     clipboard_pending: bool, // 正在等一次剪贴板读的结果（没回来前不重复发）
     detail_task: Option<usize>, // 当前选中的任务 id（点行选中，描边高亮）
     task_menu: Option<usize>,   // 0.16.8 操作下拉开着的任务 id（学 HapDNS）
+    task_menu_pos: Option<(f32, f32)>, // 1.0.57 操作菜单悬浮弹窗位置（窗口坐标，点击处）
+    task_cursor: (f32, f32),    // 1.0.57 下载页最近光标位置（窗口坐标，订阅更新）
     batch_mode: bool,        // 批量选择模式（行首出现复选框）
     selected: HashSet<usize>, // 批量选择的任务 id
     // ---- 0.9.2 侧栏伸缩（四工具统一，持久化到设置文件） ----
@@ -3068,6 +3070,7 @@ enum Message {
     FilesCtxAction(&'static str),
     FilesCtxClose,
     FilesCursorMove(f32, f32),
+    TaskCursorMove(f32, f32), // 1.0.57 下载页光标（操作菜单悬浮定位）
     FilesNewKind(Option<bool>),
     FilesNewName(String),
     FilesNewSubmit,
@@ -3398,6 +3401,8 @@ impl App {
             clipboard_pending: false,
             detail_task: None,
             task_menu: None,
+            task_menu_pos: None,
+            task_cursor: (0.0, 0.0),
             batch_mode: false,
             selected: HashSet::new(),
             // 侧栏伸缩状态从设置恢复：新字段 sidebar_collapsed 优先，
@@ -3616,6 +3621,16 @@ impl App {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
                     iced::mouse::Button::Left,
                 )) => Some(Message::KeywordDragEnd),
+                _ => None,
+            }));
+        }
+        // 1.0.57 下载页记光标：点「操作」那一刻用它把悬浮菜单
+        // 放到点击处（照文件面板右键菜单）。
+        if self.page == Page::Tasks {
+            subs.push(iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::TaskCursorMove(position.x, position.y))
+                }
                 _ => None,
             }));
         }
@@ -4238,12 +4253,23 @@ impl App {
                 Task::none()
             }
             Message::ToggleTaskMenu(id) => {
-                self.task_menu = if self.task_menu == Some(id) { None } else { Some(id) };
+                if self.task_menu == Some(id) {
+                    self.task_menu = None;
+                    self.task_menu_pos = None;
+                } else {
+                    self.task_menu = Some(id);
+                    self.task_menu_pos = Some(self.task_cursor);
+                }
                 self.detail_task = Some(id);
                 Task::none()
             }
             Message::TaskMenuClose => {
                 self.task_menu = None;
+                self.task_menu_pos = None;
+                Task::none()
+            }
+            Message::TaskCursorMove(x, y) => {
+                self.task_cursor = (x, y);
                 Task::none()
             }
             Message::PasteClipboard(text) => {
@@ -6311,6 +6337,7 @@ impl App {
                     && matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
                 {
                     self.task_menu = None;
+                    self.task_menu_pos = None;
                     return Task::none();
                 }
                 // 0.16.4 规则拖拽中 Esc 取消（顺序未提交，丢弃状态即可）。
@@ -8390,6 +8417,90 @@ impl App {
         } else {
             base
         };
+        // 1.0.57 下载任务「操作」菜单：悬浮弹窗叠在整窗之上、
+        // 定位在点击处（照文件行右键菜单/HapDNS），不再在列表
+        // 里内嵌展开挤行；全窗透明遮罩垫底，点菜单外/Esc 关闭，
+        // 选一项由各动作消息关菜单。
+        let base: Element<'_, Message> = if let Some(tid) = self.task_menu {
+            let task = {
+                let tasks = self.store.tasks.lock().unwrap();
+                tasks.iter().find(|t| t.id == tid)
+                    .map(|t| (t.status.clone(), t.deleted, t.out.clone()))
+            };
+            match task {
+                Some((status, deleted, out)) => {
+                    let (mx, my) = self.task_menu_pos.unwrap_or((0.0, 0.0));
+                    let items = task_menu_items(&status, deleted);
+                    let menu_h = items.len() as f32 * 34.0 + 10.0;
+                    let win = self.term.window_size;
+                    let left = (mx - 140.0).clamp(0.0, (win.width - 168.0).max(0.0));
+                    let top = (my + 10.0).clamp(0.0, (win.height - menu_h).max(0.0));
+                    let mut menu = column![].spacing(2).padding(4);
+                    for (label, danger) in items {
+                        let msg = match label {
+                            "暂停" => Message::PauseTask(tid),
+                            "取消" => Message::CancelTask(tid),
+                            "继续" => Message::ResumeTask(tid),
+                            "重试" => Message::RetryTask(tid),
+                            "定位" => Message::RevealFile(out.clone()),
+                            "恢复" => Message::RestoreTask(tid),
+                            "彻底删除" => Message::PurgeTask(tid),
+                            _ => Message::DeleteTask(tid),
+                        };
+                        let item = button(text(label).size(12))
+                            .width(Length::Fixed(148.0))
+                            .padding([6, 10])
+                            .on_press(msg);
+                        menu = menu.push(if danger {
+                            item.style(menu_item_danger_style)
+                        } else {
+                            item.style(menu_item_style)
+                        });
+                    }
+                    stack![
+                        base,
+                        mouse_area(container(text("")).width(Fill).height(Fill))
+                            .on_press(Message::TaskMenuClose),
+                        container(
+                            container(menu).style(|theme: &Theme| {
+                                let ext = theme.extended_palette();
+                                container::Style {
+                                    background: Some(iced::Background::Color(
+                                        ext.background.weak.color,
+                                    )),
+                                    border: iced::Border {
+                                        color: ext.background.strong.color,
+                                        width: 1.0,
+                                        radius: 8.0.into(),
+                                    },
+                                    shadow: iced::Shadow {
+                                        color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                                        offset: iced::Vector::new(0.0, 4.0),
+                                        blur_radius: 12.0,
+                                    },
+                                    ..Default::default()
+                                }
+                            }),
+                        )
+                        .width(Fill)
+                        .height(Fill)
+                        .align_x(iced::alignment::Horizontal::Left)
+                        .align_y(iced::alignment::Vertical::Top)
+                        .padding(iced::Padding {
+                            top,
+                            left,
+                            ..iced::Padding::ZERO
+                        }),
+                    ]
+                    .width(Fill)
+                    .height(Fill)
+                    .into()
+                }
+                None => base,
+            }
+        } else {
+            base
+        };
         // SSH 提问弹窗排最前面：它盖在任何别的弹窗之上，答完才能继续。
         // SFTP 传输提问其次。命令面板排在阻塞弹窗之下、普通弹窗之上。
         if self.term.prompt.is_some() {
@@ -9661,21 +9772,24 @@ impl App {
             ("字体/背景色", "工具栏 A⌄", "<span …>文字</span>"),
             ("清除样式", "工具栏 ⌫", "选中后点橡皮"),
         ];
-        let cell = |t: &str, w: f32| text(t.to_string()).size(12)
-            .width(Length::Fixed(w)).wrapping(iced::widget::text::Wrapping::None);
+        // 1.0.57 三列同字体同行高定高：第三列此前 MONOSPACE
+        // 基线/行高与前两列不同，符号上下错位；现统一默认字体、
+        // line_height 1.0、定高 18，整行 align center 对齐。
+        let cell = |t: &str, w: f32| text(t.to_string()).size(12).line_height(1.0)
+            .width(Length::Fixed(w)).height(Length::Fixed(18.0))
+            .align_y(iced::alignment::Vertical::Center)
+            .wrapping(iced::widget::text::Wrapping::None);
         let mut list = column![
             row![text("效率指南").size(13), space::horizontal(),
                 button(text("✕").size(12)).padding([2, 6]).style(ghost_style)
                     .on_press(Message::NoteGuideToggle)]
                 .align_y(iced::alignment::Vertical::Center),
-            row![cell("功能", 84.0), cell("快捷键", 104.0),
-                 text("Markdown").size(12).wrapping(iced::widget::text::Wrapping::None)]
-                .spacing(8).padding([4, 8]),
+            row![cell("功能", 84.0), cell("快捷键", 104.0), cell("Markdown", 160.0)]
+                .spacing(8).padding([4, 8])
+                .align_y(iced::alignment::Vertical::Center),
         ].spacing(4);
         for (i, (name, key, md)) in rows.iter().enumerate() {
-            let row = row![cell(name, 84.0), cell(key, 104.0),
-                text(md.to_string()).size(12).font(iced::Font::MONOSPACE)
-                    .wrapping(iced::widget::text::Wrapping::None)]
+            let row = row![cell(name, 84.0), cell(key, 104.0), cell(md, 160.0)]
                 .spacing(8).align_y(iced::alignment::Vertical::Center);
             list = list.push(container(row).width(Fill).padding([5, 8]).style(
                 move |theme: &Theme| container::Style {
@@ -10957,57 +11071,11 @@ impl App {
                 ..Default::default()
             }
         });
-        let row_el: Element<'_, Message> = mouse_area(row_el)
+        // 1.0.57 操作菜单改悬浮弹窗（view 整窗 overlay，照文件
+        // 菜单/HapDNS），行内不再展开挤行。
+        mouse_area(row_el)
             .on_press(Message::SelectTask(t.id))
-            .into();
-        if !menu_open {
-            return row_el;
-        }
-        let mut menu = column![].spacing(2).padding(4);
-        for (label, danger) in task_menu_items(&t.status, t.deleted) {
-            let msg = match label {
-                "暂停" => Message::PauseTask(t.id),
-                "取消" => Message::CancelTask(t.id),
-                "继续" => Message::ResumeTask(t.id),
-                "重试" => Message::RetryTask(t.id),
-                "定位" => Message::RevealFile(t.out.clone()),
-                "恢复" => Message::RestoreTask(t.id),
-                "彻底删除" => Message::PurgeTask(t.id),
-                _ => Message::DeleteTask(t.id),
-            };
-            let item = button(text(label).size(12))
-                .width(Length::Fixed(148.0))
-                .padding([6, 10])
-                .on_press(msg);
-            menu = menu.push(if danger {
-                item.style(menu_item_danger_style)
-            } else {
-                item.style(menu_item_style)
-            });
-        }
-        let menu_panel = container(menu).style(|theme: &Theme| {
-            let ext = theme.extended_palette();
-            container::Style {
-                background: Some(iced::Background::Color(ext.background.weak.color)),
-                border: iced::Border {
-                    color: ext.background.strong.color,
-                    width: 1.0,
-                    radius: 8.0.into(),
-                },
-                shadow: iced::Shadow {
-                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                    offset: iced::Vector::new(0.0, 4.0),
-                    blur_radius: 12.0,
-                },
-                ..Default::default()
-            }
-        });
-        column![
-            row_el,
-            row![space::horizontal(), menu_panel].padding([0, 12]),
-        ]
-        .spacing(4)
-        .into()
+            .into()
     }
     /// 视频列表右三列的宽度（表头和每行共用，对齐用）
     const TG_DATE_W: f32 = 110.0;
@@ -19589,6 +19657,12 @@ mod tests {
         let _ = app.update(Message::ToggleTaskMenu(9));
         let _ = app.update(Message::TaskMenuClose);
         assert_eq!(app.task_menu, None);
+        // 1.0.57 悬浮定位：开菜单记点击处光标，关菜单清位置。
+        let _ = app.update(Message::TaskCursorMove(900.0, 300.0));
+        let _ = app.update(Message::ToggleTaskMenu(7));
+        assert_eq!(app.task_menu_pos, Some((900.0, 300.0)));
+        let _ = app.update(Message::TaskMenuClose);
+        assert_eq!(app.task_menu_pos, None);
     }
 
     #[test]
