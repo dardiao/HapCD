@@ -986,9 +986,16 @@ fn error_needs_retry(text: &str) -> bool {
 /// yt-dlp 参数组装：页面 URL 前一律加 `--` 分隔，以 `-` 开头的 URL
 /// 不会被 yt-dlp 当选项解析（0.9.3）。三处调用（解析尝试、安卓重试、
 /// 原生下载合并）都走这两个组装函数，单测钉住 `--` 在 URL 前。
-fn ytdlp_page_args(mut args: Vec<String>, page_url: &str) -> Vec<String> {
+fn ytdlp_page_args(args: Vec<String>, page_url: &str) -> Vec<String> {
+    ytdlp_page_args_with_proxy(args, page_url, crate::engine::current_proxy_url())
+}
+
+/// 代理做成参数：单测直接传值，不再改进程全局代理——此前测试
+/// set_proxy_url(3067) 与并行跑的 engine 本地服务器测试竞态，
+/// 那一瞬间建的客户端把 127.0.0.1 请求发去死端口，3 个测试假红。
+fn ytdlp_page_args_with_proxy(mut args: Vec<String>, page_url: &str, proxy: Option<String>) -> Vec<String> {
     // 1.0.58 统一代理：yt-dlp 解析与原生下载都走 --proxy（空 = 不传，原行为）
-    if let Some(p) = crate::engine::current_proxy_url() {
+    if let Some(p) = proxy {
         args.push("--proxy".to_string());
         args.push(p);
     }
@@ -1597,7 +1604,7 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_profile_candidates, cookie_attempts, cookie_attempts_in, yt_auth_blocked, error_needs_retry, parse_ytdlp_progress, YtProgressAgg, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, KeywordRule, YtFormat, migrate_tg_proxy};
+    use super::{browser_profile_candidates, cookie_attempts, cookie_attempts_in, yt_auth_blocked, error_needs_retry, parse_ytdlp_progress, YtProgressAgg, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, ytdlp_page_args_with_proxy, CookieSpec, AppSettings, KeywordRule, YtFormat, migrate_tg_proxy};
 
     #[test]
     fn old_settings_json_without_0100_fields_still_loads() {
@@ -1759,9 +1766,11 @@ mod tests {
         migrate_tg_proxy(&mut old, "socks5://127.0.0.1:20170");
         assert_eq!(old.proxy_url(), None);
         // yt-dlp 参数带 --proxy（全局代理设置后），且在 -- 之前
-        crate::engine::set_proxy_url(Some("http://127.0.0.1:3067".into()));
-        let args = ytdlp_page_args(vec!["-J".into()], "https://example.com/v");
-        crate::engine::set_proxy_url(None);
+        let args = ytdlp_page_args_with_proxy(
+            vec!["-J".into()],
+            "https://example.com/v",
+            Some("http://127.0.0.1:3067".into()),
+        );
         let p = args.iter().position(|a| a == "--proxy").expect("应有 --proxy");
         assert_eq!(args[p + 1], "http://127.0.0.1:3067");
         assert!(p < args.iter().position(|a| a == "--").unwrap());

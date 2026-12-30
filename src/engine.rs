@@ -59,16 +59,60 @@ pub fn current_proxy_url() -> Option<String> {
     PROXY_URL.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// 代理绕过名单：本机回环永远直连。统一代理/环境代理指向
+/// Karing/HapFQ 时，127.0.0.1 的请求（本地服务、单测的本地服务器）
+/// 若也进代理会被转发到死端口或绕一圈，表现为下载凭空失败。
+/// 环境 NO_PROXY/no_proxy 的既有名单一并保留。
+fn proxy_bypass() -> Option<reqwest::NoProxy> {
+    let mut list = String::from("localhost,127.0.0.1,::1");
+    for key in ["NO_PROXY", "no_proxy"] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.trim().is_empty() {
+                list.push(',');
+                list.push_str(v.trim());
+            }
+        }
+    }
+    reqwest::NoProxy::from_string(&list)
+}
+
 pub fn client_builder(
     read_timeout: std::time::Duration,
     connect_timeout: std::time::Duration,
 ) -> reqwest::ClientBuilder {
+    // 先 no_proxy() 关掉 reqwest 自动读环境代理，再由我们逐条加回
+    // 并统一挂回环绕过名单；否则环境代理（终端 export 的
+    // http_proxy 等）会劫持 127.0.0.1，单测与本地下载都中招。
     let mut b = Client::builder()
         .read_timeout(read_timeout)
-        .connect_timeout(connect_timeout);
+        .connect_timeout(connect_timeout)
+        .no_proxy();
     if let Some(p) = current_proxy_url() {
         if let Ok(proxy) = reqwest::Proxy::all(&p) {
-            b = b.proxy(proxy);
+            b = b.proxy(proxy.no_proxy(proxy_bypass()));
+        }
+        return b;
+    }
+    // 未配置统一代理：保留原行为读环境代理，但同样绕过回环。
+    let env = |keys: &[&str]| {
+        keys.iter()
+            .filter_map(|k| std::env::var(k).ok())
+            .find(|v| !v.trim().is_empty())
+    };
+    if let Some(p) = env(&["ALL_PROXY", "all_proxy"]) {
+        if let Ok(proxy) = reqwest::Proxy::all(p.trim()) {
+            b = b.proxy(proxy.no_proxy(proxy_bypass()));
+        }
+        return b;
+    }
+    if let Some(p) = env(&["HTTP_PROXY", "http_proxy"]) {
+        if let Ok(proxy) = reqwest::Proxy::http(p.trim()) {
+            b = b.proxy(proxy.no_proxy(proxy_bypass()));
+        }
+    }
+    if let Some(p) = env(&["HTTPS_PROXY", "https_proxy"]) {
+        if let Ok(proxy) = reqwest::Proxy::https(p.trim()) {
+            b = b.proxy(proxy.no_proxy(proxy_bypass()));
         }
     }
     b
@@ -280,7 +324,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// 默认 User-Agent（GUI 设置里可以改）
-pub const DEFAULT_UA: &str = "HapCD/1.0.58";
+pub const DEFAULT_UA: &str = "HapCD/1.1.0";
 
 /// 向服务器要 Content-Disposition 里的文件名：先 HEAD，拿不到再 GET Range 0-0。
 /// 很多下载站的链接本身没文件名（比如 /1109824?module=download…），真名只在响应头里。
@@ -1012,6 +1056,25 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         format!("http://{}/file.bin", addr)
+    }
+
+    #[tokio::test]
+    async fn localhost_bypasses_global_proxy() {
+        // 回归（1.0.58 Mac 假红）：统一代理指向死端口时，127.0.0.1
+        // 本地服务器下载必须直连成功，不得进代理。全局代理在此
+        // 短暂置位对并行测试无害——回环绕过后它们同样直连。
+        let data = test_data(1024 * 1024);
+        let url = start_server(data.clone()).await;
+        let dir = std::env::temp_dir().join(format!("hapcd-noproxy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("file.bin");
+        set_proxy_url(Some("http://127.0.0.1:9".into()));
+        let r = download(&url, &out, 1, noop_cb(), None, None, None, None).await;
+        set_proxy_url(None);
+        assert!(r.is_ok(), "回环应绕过代理直连：{:?}", r.err());
+        assert_eq!(std::fs::read(&out).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

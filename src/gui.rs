@@ -14595,7 +14595,7 @@ impl App {
     /// 排序表头按钮：当前键带细线 chevron（降序向下/升序向上，
     /// 0.10.7 与设置分组统一，不再用 ▼/▲ 小三角字形），点当前键
     /// 反向，点别的键切过去（默认方向照 egui 版）。
-    fn tg_sort_button(&self, label: &str, key: TgVideoSort, width: f32) -> Element<'_, Message> {
+    fn tg_sort_button(&self, label: &str, key: TgVideoSort, width: f32, right: bool) -> Element<'_, Message> {
         let mut content = row![text(label.to_string()).size(12)]
             .spacing(2)
             .align_y(iced::alignment::Vertical::Center);
@@ -14614,8 +14614,15 @@ impl App {
                 }),
             ));
         }
-        button(content)
+        // padding 归零：iced button 默认内边距会把表头文字顶偏、
+        // 撑高表头行，与数据行列线对不齐（1.0.58 表格样式修复）。
+        button(container(content).width(Fill).align_x(if right {
+            iced::alignment::Horizontal::Right
+        } else {
+            iced::alignment::Horizontal::Left
+        }))
             .style(button::text)
+            .padding(0)
             .width(Length::Fixed(width))
             .on_press(Message::TgSort(key))
             .into()
@@ -14649,21 +14656,38 @@ impl App {
     /// 0.7.3：视频表表头（网格）：标题列 + 日期/大小/消息 id 三个排序按钮。
     /// 单元格与数据行同宽、同内边距，列分隔线对齐。
     fn tg_video_header(&self) -> Element<'_, Message> {
+        // 表头与数据行同口径：单元格定宽（列宽+16 内边距）、同
+        // 纵向内边距、标题列留复选框位（26px），列线上下贯通对齐；
+        // 日期左对齐、大小/id 右对齐，表头与数据同向。
+        let pad_y = density_metrics(self.density()).item_pad_y - 1.0;
         container(
             row![
-                container(text("标题 / 说明").size(12).width(Fill))
+                container(
+                    row![
+                        space::horizontal().width(Length::Fixed(26.0)),
+                        text("标题 / 说明").size(12).width(Fill),
+                    ]
+                    .align_y(iced::alignment::Vertical::Center),
+                )
+                .style(tg_grid_cell_style)
+                .padding([pad_y, 8.0])
+                .width(Fill)
+                .clip(true),
+                container(self.tg_sort_button("日期", TgVideoSort::Date, Self::TG_DATE_W, false))
                     .style(tg_grid_cell_style)
-                    .padding([4, 8])
-                    .width(Fill),
-                container(self.tg_sort_button("日期", TgVideoSort::Date, Self::TG_DATE_W))
+                    .width(Length::Fixed(Self::TG_DATE_W + 16.0))
+                    .clip(true)
+                    .padding([pad_y, 8.0]),
+                container(self.tg_sort_button("大小", TgVideoSort::Size, Self::TG_SIZE_W, true))
                     .style(tg_grid_cell_style)
-                    .padding([4, 8]),
-                container(self.tg_sort_button("大小", TgVideoSort::Size, Self::TG_SIZE_W))
+                    .width(Length::Fixed(Self::TG_SIZE_W + 16.0))
+                    .clip(true)
+                    .padding([pad_y, 8.0]),
+                container(self.tg_sort_button("消息 id", TgVideoSort::Id, Self::TG_ID_W, true))
                     .style(tg_grid_cell_style)
-                    .padding([4, 8]),
-                container(self.tg_sort_button("消息 id", TgVideoSort::Id, Self::TG_ID_W))
-                    .style(tg_grid_cell_style)
-                    .padding([4, 8]),
+                    .width(Length::Fixed(Self::TG_ID_W + 16.0))
+                    .clip(true)
+                    .padding([pad_y, 8.0]),
             ]
             .spacing(1)
             .align_y(iced::alignment::Vertical::Center),
@@ -14892,6 +14916,7 @@ impl App {
                     text(size)
                         .size(12)
                         .width(Length::Fixed(Self::TG_SIZE_W))
+                        .align_x(iced::alignment::Horizontal::Right)
                         .wrapping(text::Wrapping::None),
                 )
                 .style(tg_grid_cell_style)
@@ -14902,6 +14927,7 @@ impl App {
                     text(format!("#{msg_id}"))
                         .size(12)
                         .width(Length::Fixed(Self::TG_ID_W))
+                        .align_x(iced::alignment::Horizontal::Right)
                         .wrapping(text::Wrapping::None),
                 )
                 .style(tg_grid_cell_style)
