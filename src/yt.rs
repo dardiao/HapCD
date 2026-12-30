@@ -221,6 +221,18 @@ pub struct AppSettings {
     /// 全局限速值（限速下载模式用，如 1M；直链和流媒体共用一个令牌桶）
     #[serde(default = "default_global_limit")]
     pub global_limit: String,
+    /// 统一下载代理（1.0.58）：off / http / socks5，默认 off 直连。
+    /// HTTP 分段、流媒体、yt-dlp 共用；socks5 时 Telegram 也共用
+    /// （grammers 只支持 socks5）。设置入口：设置 · 下载 · 通用。
+    #[serde(default = "default_proxy_type")]
+    pub proxy_type: String,
+    #[serde(default)]
+    pub proxy_host: String,
+    #[serde(default)]
+    pub proxy_port: u16,
+    /// 老 TG 代理迁入统一设置的一次性标记（迁过就不再复活）。
+    #[serde(default)]
+    pub proxy_migrated: bool,
     /// 建任务用了别的目录时，自动把默认下载目录改成那个目录（照迅雷）
     #[serde(default = "default_true")]
     pub auto_update_out_dir: bool,
@@ -506,6 +518,71 @@ fn default_download_mode() -> String {
     "first".to_string()
 }
 
+fn default_proxy_type() -> String {
+    "off".to_string()
+}
+
+impl AppSettings {
+    /// 统一代理 URL（1.0.58）：off / 主机空 / 端口 0 → None 直连（原行为）；
+    /// http → http://host:port，socks5 → socks5://host:port。
+    /// IPv6 主机自动补方括号。
+    pub fn proxy_url(&self) -> Option<String> {
+        let host = self.proxy_host.trim();
+        if host.is_empty() || self.proxy_port == 0 {
+            return None;
+        }
+        let scheme = match self.proxy_type.as_str() {
+            "http" => "http",
+            "socks5" => "socks5",
+            _ => return None,
+        };
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        Some(format!("{scheme}://{host}:{}", self.proxy_port))
+    }
+
+    /// Telegram 共用的代理：grammers 只支持 socks5，
+    /// 统一代理选 http / off 时 TG 直连（不把 http 地址喂给它）。
+    pub fn tg_proxy_url(&self) -> String {
+        if self.proxy_type == "socks5" {
+            self.proxy_url().unwrap_or_default()
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// 老 TG 代理（tg_config.json 的 proxy_url，socks5）迁入统一设置（1.0.58）：
+/// 只在没迁过、统一代理还没填时迁一次；迁完置标记，
+/// 用户之后关掉代理也不会被老值复活。解析不了的原样不动（TG 侧仍报错提示）。
+pub fn migrate_tg_proxy(s: &mut AppSettings, tg_proxy_raw: &str) {
+    if s.proxy_migrated {
+        return;
+    }
+    s.proxy_migrated = true;
+    if s.proxy_type != "off" || !s.proxy_host.trim().is_empty() {
+        return;
+    }
+    let raw = tg_proxy_raw.trim();
+    let rest = raw.strip_prefix("socks5://").unwrap_or(raw);
+    let hostport = rest.rsplit('@').next().unwrap_or(rest);
+    if let Some((host, port)) = hostport.rsplit_once(':') {
+        let host = host.trim_matches(|c| c == '[' || c == ']');
+        if !host.is_empty() {
+            if let Ok(p) = port.parse::<u16>() {
+                if p > 0 {
+                    s.proxy_type = "socks5".to_string();
+                    s.proxy_host = host.to_string();
+                    s.proxy_port = p;
+                }
+            }
+        }
+    }
+}
+
 fn default_global_limit() -> String {
     "1M".to_string()
 }
@@ -611,6 +688,10 @@ impl Default for AppSettings {
             desktop_notify: true,
             download_mode: default_download_mode(),
             global_limit: default_global_limit(),
+            proxy_type: default_proxy_type(),
+            proxy_host: String::new(),
+            proxy_port: 0,
+            proxy_migrated: true,
             auto_update_out_dir: true,
             play_sound: true,
             clipboard_watch: false,
@@ -772,6 +853,15 @@ pub fn load_settings() -> AppSettings {
     }
     seed_keyword_rules(&mut s);
     migrate_ui_font_size_default(&mut s);
+    // 1.0.58：老 TG 代理迁入统一下载代理（只迁一次）
+    if !s.proxy_migrated {
+        let tg_raw = std::fs::read_to_string(data_dir().join("tg_config.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .and_then(|v| v.get("proxy_url").and_then(|p| p.as_str()).map(str::to_string))
+            .unwrap_or_default();
+        migrate_tg_proxy(&mut s, &tg_raw);
+    }
     s
 }
 
@@ -897,6 +987,11 @@ fn error_needs_retry(text: &str) -> bool {
 /// 不会被 yt-dlp 当选项解析（0.9.3）。三处调用（解析尝试、安卓重试、
 /// 原生下载合并）都走这两个组装函数，单测钉住 `--` 在 URL 前。
 fn ytdlp_page_args(mut args: Vec<String>, page_url: &str) -> Vec<String> {
+    // 1.0.58 统一代理：yt-dlp 解析与原生下载都走 --proxy（空 = 不传，原行为）
+    if let Some(p) = crate::engine::current_proxy_url() {
+        args.push("--proxy".to_string());
+        args.push(p);
+    }
     args.push("--".to_string());
     args.push(page_url.to_string());
     args
@@ -1502,7 +1597,7 @@ pub async fn download_yt(
 
 #[cfg(test)]
 mod tests {
-    use super::{browser_profile_candidates, cookie_attempts, cookie_attempts_in, yt_auth_blocked, error_needs_retry, parse_ytdlp_progress, YtProgressAgg, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, KeywordRule, YtFormat};
+    use super::{browser_profile_candidates, cookie_attempts, cookie_attempts_in, yt_auth_blocked, error_needs_retry, parse_ytdlp_progress, YtProgressAgg, pick_direct_combined, pick_m3u8_video_audio, pick_split_tracks, pick_under_cap, short_side, wait_child, ytdlp_download_args, ytdlp_page_args, CookieSpec, AppSettings, KeywordRule, YtFormat, migrate_tg_proxy};
 
     #[test]
     fn old_settings_json_without_0100_fields_still_loads() {
@@ -1636,6 +1731,40 @@ mod tests {
         let o = dl.iter().position(|a| a == "-o").unwrap();
         assert_eq!(dl[o + 1], "/tmp/out.mp4");
         assert!(o < sep);
+    }
+
+    #[test]
+    fn unified_proxy_url_and_tg_migration() {
+        // 默认关 = 直连（原行为）
+        let mut s = AppSettings::default();
+        assert_eq!(s.proxy_url(), None);
+        assert_eq!(s.tg_proxy_url(), "");
+        // HTTP：下载/yt-dlp 用，TG 不用（grammers 只支持 socks5）
+        s.proxy_type = "http".into();
+        s.proxy_host = "127.0.0.1".into();
+        s.proxy_port = 3067;
+        assert_eq!(s.proxy_url().as_deref(), Some("http://127.0.0.1:3067"));
+        assert_eq!(s.tg_proxy_url(), "");
+        // SOCKS5：TG 共用
+        s.proxy_type = "socks5".into();
+        assert_eq!(s.tg_proxy_url(), "socks5://127.0.0.1:3067");
+        // 主机空/端口 0 不生效
+        s.proxy_port = 0;
+        assert_eq!(s.proxy_url(), None);
+        // 老 TG 代理迁入一次，关掉后不复活
+        let mut old = AppSettings { proxy_migrated: false, ..Default::default() };
+        migrate_tg_proxy(&mut old, "socks5://127.0.0.1:20170");
+        assert_eq!(old.proxy_url().as_deref(), Some("socks5://127.0.0.1:20170"));
+        old.proxy_type = "off".into();
+        migrate_tg_proxy(&mut old, "socks5://127.0.0.1:20170");
+        assert_eq!(old.proxy_url(), None);
+        // yt-dlp 参数带 --proxy（全局代理设置后），且在 -- 之前
+        crate::engine::set_proxy_url(Some("http://127.0.0.1:3067".into()));
+        let args = ytdlp_page_args(vec!["-J".into()], "https://example.com/v");
+        crate::engine::set_proxy_url(None);
+        let p = args.iter().position(|a| a == "--proxy").expect("应有 --proxy");
+        assert_eq!(args[p + 1], "http://127.0.0.1:3067");
+        assert!(p < args.iter().position(|a| a == "--").unwrap());
     }
 
     #[test]

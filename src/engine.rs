@@ -46,13 +46,32 @@ pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 /// 带超时的 HTTP 客户端 builder，四处下载客户端（engine×2/stream/hf）统一走这里的常量。
 /// 超时做成参数是为了测试能注入短超时，不用真等 30 秒。
+/// 统一下载代理（1.0.58）：设置 · 下载 · 通用里填的 http/socks5，
+/// 进程内全局一份，改设置即更新（新任务生效，正在下的不切换）。
+/// None = 直连，保持原行为（reqwest 仍读环境变量代理）。
+static PROXY_URL: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn set_proxy_url(url: Option<String>) {
+    *PROXY_URL.write().unwrap_or_else(|e| e.into_inner()) = url;
+}
+
+pub fn current_proxy_url() -> Option<String> {
+    PROXY_URL.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn client_builder(
     read_timeout: std::time::Duration,
     connect_timeout: std::time::Duration,
 ) -> reqwest::ClientBuilder {
-    Client::builder()
+    let mut b = Client::builder()
         .read_timeout(read_timeout)
-        .connect_timeout(connect_timeout)
+        .connect_timeout(connect_timeout);
+    if let Some(p) = current_proxy_url() {
+        if let Ok(proxy) = reqwest::Proxy::all(&p) {
+            b = b.proxy(proxy);
+        }
+    }
+    b
 }
 
 /// 原子落盘：同目录写临时文件、fsync 后 rename 覆盖目标。
@@ -261,7 +280,7 @@ fn percent_decode(s: &str) -> String {
 }
 
 /// 默认 User-Agent（GUI 设置里可以改）
-pub const DEFAULT_UA: &str = "HapCD/1.0.57";
+pub const DEFAULT_UA: &str = "HapCD/1.0.58";
 
 /// 向服务器要 Content-Disposition 里的文件名：先 HEAD，拿不到再 GET Range 0-0。
 /// 很多下载站的链接本身没文件名（比如 /1109824?module=download…），真名只在响应头里。

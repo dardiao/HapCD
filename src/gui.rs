@@ -1781,6 +1781,7 @@ struct App {
     settings_draft: yt::AppSettings, // 设置弹窗里正在改的副本，改动立刻同步到仓储
     max_concurrent_text: String,
     threads_text: String,
+    proxy_port_text: String,
     max_retries_text: String,
     pick_target: Option<PickTarget>,
     status_line: String,
@@ -3087,6 +3088,9 @@ enum Message {
     SetOutDir(String),
     SetDownloadMode(String),
     SetGlobalLimit(String),
+    SetProxyType(String),
+    SetProxyHost(String),
+    SetProxyPort(String),
     SetMaxConcurrent(String),
     SetThreads(String),
     SetMaxRetries(String),
@@ -3127,7 +3131,6 @@ enum Message {
     TgCode(String),
     TgPassword(String),
     TgRemember(bool),
-    TgProxy(String),
     TgApplyProxy,
     TgSendCode,
     TgSignIn,
@@ -3327,6 +3330,7 @@ impl App {
             settings_draft: auth.clone(),
             max_concurrent_text: auth.max_concurrent.to_string(),
             threads_text: auth.threads.to_string(),
+            proxy_port_text: if auth.proxy_port == 0 { String::new() } else { auth.proxy_port.to_string() },
             max_retries_text: auth.max_retries.to_string(),
             create_form: CreateForm::fresh(&auth),
             store,
@@ -4521,6 +4525,7 @@ impl App {
                 self.settings_draft = self.store.auth.clone();
                 self.max_concurrent_text = self.settings_draft.max_concurrent.to_string();
                 self.threads_text = self.settings_draft.threads.to_string();
+                self.proxy_port_text = if self.settings_draft.proxy_port == 0 { String::new() } else { self.settings_draft.proxy_port.to_string() };
                 self.max_retries_text = self.settings_draft.max_retries.to_string();
                 self.show_settings = true;
                 Task::none()
@@ -5630,6 +5635,27 @@ impl App {
                 self.apply_settings();
                 Task::none()
             }
+            // 1.0.58 统一代理：改完即时生效（引擎全局 + TG 字段同步，
+            // TG 重连仍点它页面的「应用代理」）
+            Message::SetProxyType(t) => {
+                self.settings_draft.proxy_type = t;
+                self.tg.proxy_url = self.settings_draft.tg_proxy_url();
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetProxyHost(h) => {
+                self.settings_draft.proxy_host = h;
+                self.tg.proxy_url = self.settings_draft.tg_proxy_url();
+                self.apply_settings();
+                Task::none()
+            }
+            Message::SetProxyPort(t) => {
+                self.proxy_port_text = t.clone();
+                self.settings_draft.proxy_port = t.trim().parse::<u16>().unwrap_or(0);
+                self.tg.proxy_url = self.settings_draft.tg_proxy_url();
+                self.apply_settings();
+                Task::none()
+            }
             Message::SetMaxConcurrent(t) => {
                 self.max_concurrent_text = t.clone();
                 if let Ok(n) = t.trim().parse::<usize>() {
@@ -5865,10 +5891,6 @@ impl App {
                     "save_dir": save_dir, "remember_session": v,
                     "proxy_url": proxy_url,
                 }));
-                Task::none()
-            }
-            Message::TgProxy(v) => {
-                self.tg.proxy_url = v;
                 Task::none()
             }
             Message::TgApplyProxy => {
@@ -11134,9 +11156,14 @@ impl App {
                     if !save_dir.is_empty() {
                         self.tg.save_dir = save_dir;
                     }
-                    if self.tg.proxy_url.is_empty() {
-                        self.tg.proxy_url = proxy_url;
-                    }
+                    // 1.0.58 统一代理为准（老 TG 值已迁入设置）；
+                    // 设置里没填才用桥回的老值兜底显示
+                    let unified = self.settings_draft.tg_proxy_url();
+                    self.tg.proxy_url = if unified.is_empty() && self.settings_draft.proxy_type == "off" {
+                        proxy_url
+                    } else {
+                        unified
+                    };
                     self.tg.remember_session = remember_session;
                 }
                 TgEvent::Authorized(ok) => {
@@ -14371,10 +14398,13 @@ impl App {
                 row![
                     // 已登录也要能改代理（0.9.2）：改完点「应用代理」保存并重连
                     text("TG 代理").size(11.5),
-                    text_input("socks5://127.0.0.1:20170", &self.tg.proxy_url)
-                        .on_input(Message::TgProxy)
-                        .padding(INPUT_PADDING)
-                        .width(Fill),
+                    text(if self.tg.proxy_url.is_empty() {
+                        "直连（在设置 · 下载 · 通用里填统一代理，socks5 时 TG 共用）".to_string()
+                    } else {
+                        format!("{}（设置 · 下载 · 通用）", self.tg.proxy_url)
+                    })
+                    .size(11.5)
+                    .width(Fill),
                     button(text("应用代理").size(12).wrapping(iced::widget::text::Wrapping::None)).padding([6, 12]).style(ghost_style).on_press(Message::TgApplyProxy),
                 ]
                 .spacing(8)
@@ -14511,12 +14541,15 @@ impl App {
         let row3 = row![
             field(
                 "TG 代理（SOCKS5）",
-                "留空直连；连不上时填 HapFQ 的 SOCKS 地址",
-                text_input("socks5://127.0.0.1:20170", &self.tg.proxy_url)
-                    .on_input(Message::TgProxy)
-                    .padding(INPUT_PADDING)
-                    .width(Length::Fixed(230.0))
-                    .into(),
+                "在设置 · 下载 · 通用填统一代理",
+                text(if self.tg.proxy_url.is_empty() {
+                    "直连".to_string()
+                } else {
+                    self.tg.proxy_url.clone()
+                })
+                .size(12)
+                .width(Length::Fixed(230.0))
+                .into(),
             ),
             column![
                 text("").size(10.5),
@@ -17714,6 +17747,12 @@ impl App {
             };
             btn
         };
+        let proxy_btn = |label: &'static str, active: bool, t: &'static str| {
+            let btn = button(text(label).size(self.set_fs(12.5)))
+                .padding([4, 12])
+                .on_press(Message::SetProxyType(t.to_string()));
+            if active { btn.style(button::primary) } else { btn.style(button::text) }
+        };
         column![
             self.settings_card(
                 "默认下载目录",
@@ -17745,6 +17784,41 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center)
+                .into(),
+            ),
+            self.settings_card(
+                "下载代理",
+                Some("HTTP 下载、流媒体、yt-dlp 共用；选 SOCKS5 时 Telegram 也共用。关 = 直连。Karing/HapFQ 填 127.0.0.1 和它的端口（如 3067）。"),
+                column![
+                    row![
+                        proxy_btn("关", self.settings_draft.proxy_type == "off", "off"),
+                        proxy_btn("HTTP", self.settings_draft.proxy_type == "http", "http"),
+                        proxy_btn("SOCKS5", self.settings_draft.proxy_type == "socks5", "socks5"),
+                    ]
+                    .spacing(8),
+                    row![
+                        column![
+                            text("主机").size(self.set_fs(12.0)),
+                            text_input("127.0.0.1", &self.settings_draft.proxy_host)
+                                .on_input(Message::SetProxyHost)
+                                .padding(INPUT_PADDING)
+                                .size(self.set_fs(INPUT_TEXT_SIZE))
+                                .width(Length::Fixed(180.0)),
+                        ]
+                        .spacing(4),
+                        column![
+                            text("端口").size(self.set_fs(12.0)),
+                            text_input("3067", &self.proxy_port_text)
+                                .on_input(Message::SetProxyPort)
+                                .padding(INPUT_PADDING)
+                                .size(self.set_fs(INPUT_TEXT_SIZE))
+                                .width(Length::Fixed(100.0)),
+                        ]
+                        .spacing(4),
+                    ]
+                    .spacing(16),
+                ]
+                .spacing(12)
                 .into(),
             ),
             self.settings_card(

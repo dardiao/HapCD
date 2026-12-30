@@ -369,6 +369,7 @@ impl TaskStore {
         }
 
         let mut auth = yt::load_settings();
+        crate::engine::set_proxy_url(auth.proxy_url());
         // 从 .app 包里启动时，工作目录是 /（写不进去），保存到又没填过的话默认放 ~/Downloads，
         // 不然第一次下载会因为写 / 失败；命令行/源码启动保持原来的行为（空 = 当前目录）
         if auth.out_dir.trim().is_empty()
@@ -464,6 +465,8 @@ impl TaskStore {
 
     /// 界面改了设置就调这个：换掉仓储里的设置副本，标脏（Tick 里写回 settings.json）。
     pub fn set_auth(&mut self, auth: yt::AppSettings) {
+        // 1.0.58 统一代理随设置即时生效（新任务走新代理）
+        crate::engine::set_proxy_url(auth.proxy_url());
         self.auth = auth;
         self.settings_dirty = true;
     }
