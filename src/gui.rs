@@ -2487,7 +2487,7 @@ struct NoteCanvasState {
     modifiers: keyboard::Modifiers,
     last_click: Option<(Instant, usize, u8)>,
     cache: iced::widget::canvas::Cache,
-    cache_key: std::cell::RefCell<((usize, usize, Option<usize>, bool, u32, bool), Option<String>, Option<String>)>,
+    cache_key: std::cell::RefCell<((usize, usize, Option<usize>, bool, u32, bool), Option<String>, Option<String>, (u32,u32,u32,u32,u32,u32))>,
 }
 
 impl NoteCanvasProgram {
@@ -2648,7 +2648,12 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
             bounds.width.to_bits(),
             self.focus_mode,
         );
-        let key = (key, self.body_font.clone(), self.code_font.clone());
+        // 1.0.58 浅色画布修复：缓存键必须含主题色——此前切纸白/
+        // 护眼浅底后几何缓存不失效，仍画深色主题的浅字，白字白底看不清。
+        let cb = |c: iced::Color| (c.r.to_bits(), c.g.to_bits(), c.b.to_bits());
+        let (fr, fg_, fb) = cb(self.fg.unwrap_or(theme.extended_palette().background.base.text));
+        let (pr, pg, pb) = cb(theme.extended_palette().primary.base.color);
+        let key = (key, self.body_font.clone(), self.code_font.clone(), (fr, fg_, fb, pr, pg, pb));
         if *state.cache_key.borrow() != key {
             state.cache.clear();
             *state.cache_key.borrow_mut() = key;
@@ -2658,8 +2663,10 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
             let oy = note_canvas::PAD_Y;
             let base_fg = self.fg.unwrap_or(
                 theme.extended_palette().background.base.text);
-            let weak_bg = theme.extended_palette().background.weak.color;
-            let strong = theme.extended_palette().background.strong.color;
+            // 代码块/分隔线随画布字色派生（半透明叠加），浅底浅块、
+            // 深底深块，不再拿应用主题的深色 weak 铺在纸白页上。
+            let weak_bg = iced::Color { a: 0.08, ..base_fg };
+            let strong = iced::Color { a: 0.28, ..base_fg };
             let (lo, hi) = note_canvas::sel_range(
                 self.cursor, self.anchor, usize::MAX);
             // 选区底色（只包文字宽）
@@ -2811,7 +2818,17 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                     let g1 = &row.glyphs[j - 1];
                     let content =
                         row.display[g0.disp_start..g1.disp_end].to_string();
-                    let color = if let Some(c) = g0.style.fg {
+                    // 1.0.58 背景色块上无显式字色时按底色亮度选黑/白，
+                    // 浅黄/浅紫底不再配浅字、深色底不再配黑字。
+                    let bg_contrast = g0.style.bg.map(|bg| {
+                        let lum = 0.2126 * bg[0] as f32 + 0.7152 * bg[1] as f32 + 0.0722 * bg[2] as f32;
+                        if lum > 140.0 { iced::Color::from_rgba(0.10, 0.10, 0.12, alpha) }
+                        else { iced::Color::from_rgba(0.97, 0.97, 0.98, alpha) }
+                    });
+                    let light_page = base_fg.r * 0.2126 + base_fg.g * 0.7152 + base_fg.b * 0.0722 < 0.5;
+                    let color = if g0.style.fg.is_none() && bg_contrast.is_some() {
+                        bg_contrast.unwrap()
+                    } else if let Some(c) = g0.style.fg {
                         iced::Color::from_rgba(
                             c[0] as f32 / 255.0,
                             c[1] as f32 / 255.0,
@@ -2821,11 +2838,11 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                     } else if g0.style.highlight && g0.style.bg.is_none() {
                         iced::Color::from_rgb(0.15, 0.13, 0.0)
                     } else if g0.style.link {
-                        iced::Color::from_rgba(0.10, 0.45, 0.95, alpha)
+                        if light_page { iced::Color::from_rgba(0.05, 0.35, 0.85, alpha) } else { iced::Color::from_rgba(0.35, 0.65, 1.0, alpha) }
                     } else if g0.style.code {
-                        iced::Color::from_rgba(0.85, 0.35, 0.35, alpha)
+                        if light_page { iced::Color::from_rgba(0.72, 0.16, 0.16, alpha) } else { iced::Color::from_rgba(0.95, 0.55, 0.50, alpha) }
                     } else if g0.style.dim {
-                        iced::Color::from_rgba(0.55, 0.55, 0.55, alpha)
+                        iced::Color { a: alpha * 0.55, ..base_fg }
                     } else {
                         iced::Color { a: alpha, ..base_fg }
                     };
@@ -9145,25 +9162,16 @@ impl App {
             tb("S̶", "删除线", "strike"),
             tb("U̲", "下划线", "underline"),
             // 1.0.55 高亮与字体色合并为一个 A⌄ 下拉（此前两个
-            // A 按钮并排）：按钮 A 带高亮黄底，点开选高亮/字体
-            // 颜色/背景颜色/恢复默认。
+            // A 按钮并排）：点开选高亮/字体颜色/背景颜色/恢复
+            // 默认。1.0.58 重打：按钮 A 去掉高亮黄底，与 B/I
+            // 同样素面（下拉内高亮项仍黄底 A）。
             tip_text(
                 {
-                    let hl_bg = if tb_disabled {
-                        iced::Color::from_rgba(0.6, 0.6, 0.6, 0.25)
-                    } else {
-                        iced::Color::from_rgb(1.0, 0.92, 0.45)
-                    };
                     let btn = button(row![
-                        container(text("A").size(13)).padding([0, 3])
-                            .style(move |_t: &Theme| container::Style {
-                                background: Some(iced::Background::Color(hl_bg)),
-                                border: iced::Border { radius: 2.0.into(), ..Default::default() },
-                                ..Default::default()
-                            }),
+                        text("A").size(14),
                         text("⌄").size(10),
                     ].spacing(1).align_y(iced::alignment::Vertical::Center))
-                    .padding([4, 6]);
+                    .padding([4, 7]);
                     if tb_disabled {
                         btn.style(note_toolbar_disabled_style)
                     } else {
@@ -19415,7 +19423,11 @@ fn note_rich_inner<'a>(src: &str, size: f32, alpha: f32, bold_all: bool) -> Elem
             notes::Span::Underline(t) => { underline = true; (t, None, None, None) }
             notes::Span::Fg(t, c) => (t, None, Some(dim(iced::Color::from_rgb(
                 c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0))), None),
-            notes::Span::Bg(t, c) => (t, None, None, Some(iced::Color::from_rgb(
+            notes::Span::Bg(t, c) => (t, None, Some(if 0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32 > 140.0 {
+                iced::Color::from_rgb(0.10, 0.10, 0.12)
+            } else {
+                iced::Color::from_rgb(0.97, 0.97, 0.98)
+            }), Some(iced::Color::from_rgb(
                 c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0))),
         };
         let mut span = Span::new(t).size(size);
