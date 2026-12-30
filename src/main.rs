@@ -475,6 +475,22 @@ fn init_logging() {
 fn main() -> Result<()> {
     fdlimit::raise_nofile_limit();
     init_logging();
+    // 1.0.55 panic 落日志：GUI 双击启动无终端，崩溃原因写到
+    // ~/.hapcd/panic.log（追加），下次可直接看文件定位。
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(home) = std::env::var_os("HOME") {
+            let dir = PathBuf::from(home).join(".hapcd");
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true).append(true).open(dir.join("panic.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "hapcd {} panic: {info}", env!("CARGO_PKG_VERSION"));
+            }
+        }
+        prev_hook(info);
+    }));
     // 数据目录改名：老 ~/.rdl、~/.haprdl 第一次运行时搬到 ~/.hapcd（设置、任务、Telegram 会话都在里面）
     yt::migrate_legacy_data_dir();
     let args = Args::parse();

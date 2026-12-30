@@ -1883,6 +1883,7 @@ struct NotesUi {
     undo_stack: Vec<String>,
     redo_stack: Vec<String>,
     insert_open: bool, // 1.0.23 ⊕插入下拉菜单
+    color_open: bool, // 1.0.54 A 颜色下拉（字体色/背景色）
     source_mode: bool, // 1.0.30 false=渲染面（WPS 默认）true=源码面
     word_popup: bool,
     guide_open: bool,
@@ -2733,7 +2734,21 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                 for g in &row.glyphs {
                     let gx = row_x + g.x;
                     let gy = row_y + row.text_dy;
-                    if g.style.highlight {
+                    // 1.0.54 背景色（无背景色时高亮黄底）
+                    if let Some(bg) = g.style.bg {
+                        frame.fill(
+                            &Path::rectangle(
+                                iced::Point::new(gx, gy),
+                                iced::Size::new(g.w, row.size * 1.35),
+                            ),
+                            iced::Color::from_rgba(
+                                bg[0] as f32 / 255.0,
+                                bg[1] as f32 / 255.0,
+                                bg[2] as f32 / 255.0,
+                                alpha,
+                            ),
+                        );
+                    } else if g.style.highlight {
                         frame.fill(
                             &Path::rectangle(
                                 iced::Point::new(gx, gy),
@@ -2749,6 +2764,24 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                                 iced::Size::new(g.w, 1.0),
                             ),
                             iced::Color { a: alpha, ..base_fg },
+                        );
+                    }
+                    if g.style.underline {
+                        let uc = match g.style.fg {
+                            Some(c) => iced::Color::from_rgba(
+                                c[0] as f32 / 255.0,
+                                c[1] as f32 / 255.0,
+                                c[2] as f32 / 255.0,
+                                alpha,
+                            ),
+                            None => iced::Color { a: alpha, ..base_fg },
+                        };
+                        frame.fill(
+                            &Path::rectangle(
+                                iced::Point::new(gx, gy + row.size * 1.25),
+                                iced::Size::new(g.w, 1.0),
+                            ),
+                            uc,
                         );
                     }
                     if g.style.link {
@@ -2775,7 +2808,14 @@ impl iced::widget::canvas::Program<Message> for NoteCanvasProgram {
                     let g1 = &row.glyphs[j - 1];
                     let content =
                         row.display[g0.disp_start..g1.disp_end].to_string();
-                    let color = if g0.style.highlight {
+                    let color = if let Some(c) = g0.style.fg {
+                        iced::Color::from_rgba(
+                            c[0] as f32 / 255.0,
+                            c[1] as f32 / 255.0,
+                            c[2] as f32 / 255.0,
+                            alpha,
+                        )
+                    } else if g0.style.highlight && g0.style.bg.is_none() {
                         iced::Color::from_rgb(0.15, 0.13, 0.0)
                     } else if g0.style.link {
                         iced::Color::from_rgba(0.10, 0.45, 0.95, alpha)
@@ -3214,6 +3254,9 @@ enum Message {
     NoteReplaceText(String),
     NoteReplaceAll,
     NoteInsertToggle,          // 1.0.23 ⊕插入下拉开关
+    NoteColorToggle,           // 1.0.54 A 颜色下拉开关
+    NoteColorPick(bool, Option<&'static str>), // (背景?, hex；None=恢复默认)
+    NoteHighlightPick,         // 1.0.55 A 下拉内高亮（与字体色合并）
     NoteInsert(&'static str),  // 插入菜单项（点后关菜单）
     NoteImagePicked(Option<PathBuf>),
     NoteModeToggle, NoteWordPopup, NoteGuideToggle, NoteFocusToggle,
@@ -3315,6 +3358,7 @@ impl App {
                 undo_stack: Vec::new(),
                 redo_stack: Vec::new(),
                 insert_open: false,
+                color_open: false,
                 source_mode: false,
                 word_popup: false,
                 guide_open: false,
@@ -7110,12 +7154,43 @@ impl App {
             Message::NoteInsertToggle => {
                 if !self.notes.source_mode {
                     self.notes.insert_open = !self.notes.insert_open;
+                    self.notes.color_open = false;
+                }
+                Task::none()
+            }
+            Message::NoteColorToggle => {
+                if !self.notes.source_mode {
+                    self.notes.color_open = !self.notes.color_open;
+                    self.notes.insert_open = false;
+                }
+                Task::none()
+            }
+            Message::NoteColorPick(is_bg, hex) => {
+                self.notes.color_open = false;
+                if !self.notes.source_mode {
+                    match hex {
+                        Some(hex) => {
+                            let prop = if is_bg { "background-color" } else { "color" };
+                            let pre = format!("<span style=\"{prop}:{hex}\">");
+                            let placeholder = if is_bg { "背景色" } else { "字体颜色" };
+                            self.notes_wrap_rendered(&pre, "</span>", placeholder);
+                        }
+                        None => self.notes_strip_colors(),
+                    }
+                }
+                Task::none()
+            }
+            Message::NoteHighlightPick => {
+                self.notes.color_open = false;
+                if !self.notes.source_mode {
+                    self.notes_wrap_rendered("==", "==", "高亮");
                 }
                 Task::none()
             }
             Message::NoteInsert(act) => {
                 if self.notes.source_mode {
                     self.notes.insert_open = false;
+                    self.notes.color_open = false;
                     return Task::none();
                 }
                 self.notes.insert_open = false;
@@ -7146,7 +7221,7 @@ impl App {
                 let line = self.notes.rendered_edit.as_ref().map(|e| e.line)
                     .unwrap_or_else(|| {
                         let text = self.notes.content.text();
-                        text[..self.notes.canvas_cursor.min(text.len())]
+                        text[..note_canvas::snap_boundary(&text, self.notes.canvas_cursor)]
                             .matches('\n').count()
                     });
                 let out = notes::set_heading_line(&self.notes.content.text(), line, level);
@@ -7159,12 +7234,16 @@ impl App {
                 self.notes.source_mode = !self.notes.source_mode;
                 if self.notes.source_mode {
                     self.notes.insert_open = false;
+                    self.notes.color_open = false;
                     // 画布光标同步到源码编辑器
                     let text = self.notes.content.text();
-                    let cur = self.notes.canvas_cursor.min(text.len());
+                    let cur = note_canvas::snap_boundary(&text, self.notes.canvas_cursor);
                     let line = text[..cur].matches('\n').count();
+                    // 1.0.56 column 是行内字节偏移（cosmic index），
+                    // 不是字符数：填字符数中文行光标落字中间，
+                    // 段内 Paste 插入 split_off 断言崩（按 U 崩溃）。
                     let col = text[..cur].rsplit('\n').next()
-                        .map(|s| s.chars().count()).unwrap_or(0);
+                        .map(|s| s.len()).unwrap_or(0);
                     self.notes.content.move_to(text_editor::Cursor {
                         position: text_editor::Position { line, column: col },
                         selection: None,
@@ -7176,10 +7255,7 @@ impl App {
                     let mut offset = 0usize;
                     for (i, l) in text.split('\n').enumerate() {
                         if i == pos.line {
-                            offset += l.char_indices()
-                                .nth(pos.column)
-                                .map(|(b, _)| b)
-                                .unwrap_or(l.len());
+                            offset += note_canvas::snap_boundary(l, pos.column);
                             break;
                         }
                         offset += l.len() + 1;
@@ -7414,7 +7490,17 @@ impl App {
         if self.notes.undo_stack.len() > 100 { self.notes.undo_stack.remove(0); }
         self.notes.redo_stack.clear();
         self.notes.content = text_editor::Content::with_text(&new_text);
-        self.notes.content.move_to(cursor);
+        // 旧光标 column 是字节偏移，新文本里可能越界/落字中间，
+        // 钳到该行内并吸附边界，防下一次插入崩。
+        let lines: Vec<&str> = new_text.split('\n').collect();
+        let line = cursor.position.line.min(lines.len().saturating_sub(1));
+        let column = lines.get(line)
+            .map(|l| note_canvas::snap_boundary(l, cursor.position.column))
+            .unwrap_or(0);
+        self.notes.content.move_to(text_editor::Cursor {
+            position: text_editor::Position { line, column },
+            selection: None,
+        });
         self.notes.last_edit = Some(Instant::now());
         self.notes.status = "保存中…".to_string();
     }
@@ -7476,7 +7562,7 @@ impl App {
         self.notes.redo_stack.clear();
         let mut content = text_editor::Content::with_text(&block);
         let last = block.split('\n').count() - 1;
-        let col = block.split('\n').last().map(|l| l.chars().count()).unwrap_or(0);
+        let col = block.split('\n').last().map(|l| l.len()).unwrap_or(0);
         content.move_to(text_editor::Cursor {
             position: text_editor::Position { line: last, column: col },
             selection: None,
@@ -7590,7 +7676,7 @@ impl App {
         });
         let position = if dir > 0 {
             let last = block.split('\n').count() - 1;
-            let col = block.split('\n').last().map(|l| l.chars().count()).unwrap_or(0);
+            let col = block.split('\n').last().map(|l| l.len()).unwrap_or(0);
             text_editor::Position { line: last, column: col }
         } else {
             text_editor::Position { line: 0, column: 0 }
@@ -7690,8 +7776,8 @@ impl App {
                 return;
             }
             if self.notes.canvas_focused && self.notes.rendered_sel.is_none() {
-                let cur = self.notes.canvas_cursor;
                 let src = self.notes.content.text();
+                let cur = note_canvas::snap_boundary(&src, self.notes.canvas_cursor);
                 let out = format!("{}{}{}{}{}", &src[..cur], pre, placeholder, post, &src[cur..]);
                 let anchor = cur + pre.len();
                 let cursor = anchor + placeholder.len();
@@ -7802,6 +7888,67 @@ impl App {
         self.notes_apply(lines.join("\n"));
     }
 
+    /// 1.0.54 颜色「恢复默认」：只剥选区内颜色 span 标签，
+    /// 其它样式保留。选区口径同清除样式（段选区/画布选区/
+    /// 跨段行/光标行）。
+    fn notes_strip_colors(&mut self) {
+        let seg_sel = self.notes.rendered_edit.as_ref()
+            .and_then(|e| e.content.selection())
+            .filter(|x| !x.is_empty());
+        if let Some(sel) = seg_sel {
+            let stripped = notes::strip_color_tags(&sel);
+            if stripped != sel {
+                if let Some(edit) = &mut self.notes.rendered_edit {
+                    edit.content.perform(text_editor::Action::Edit(
+                        text_editor::Edit::Paste(stripped.into()),
+                    ));
+                }
+                self.notes_sync_rendered_edit();
+            }
+            return;
+        }
+        let (clo, chi) = self.notes_canvas_sel();
+        if clo < chi {
+            let src = self.notes.content.text();
+            let stripped = notes::strip_color_tags(&src[clo..chi]);
+            let out = format!("{}{}{}", &src[..clo], stripped, &src[chi..]);
+            let cursor = clo + stripped.len();
+            self.notes_canvas_apply(out, cursor, false);
+            self.notes.canvas_anchor = Some(clo);
+            self.notes.canvas_cursor = cursor;
+            return;
+        }
+        if let Some((a, b)) = self.notes.rendered_sel {
+            let (lo, hi) = (a.min(b), a.max(b));
+            self.notes.rendered_edit = None;
+            let text = self.notes.content.text();
+            let mut lines: Vec<String> =
+                text.split('\n').map(|l| l.to_string()).collect();
+            if lo < lines.len() {
+                let hi = hi.min(lines.len() - 1);
+                for line in lines.iter_mut().take(hi + 1).skip(lo) {
+                    *line = notes::strip_color_tags(line);
+                }
+                self.notes_apply(lines.join("\n"));
+            }
+            return;
+        }
+        let line = self.notes.rendered_edit.as_ref().map(|e| e.line)
+            .unwrap_or_else(|| {
+                let text = self.notes.content.text();
+                text[..note_canvas::snap_boundary(&text, self.notes.canvas_cursor)]
+                    .matches('\n').count()
+            });
+        let text = self.notes.content.text();
+        let mut lines: Vec<String> =
+            text.split('\n').map(|l| l.to_string()).collect();
+        if line < lines.len() {
+            lines[line] = notes::strip_color_tags(&lines[line]);
+            self.notes_apply(lines.join("\n"));
+            self.notes_refresh_rendered_edit();
+        }
+    }
+
     /// 1.0.36 WPS「清除样式」：段内字符选区优先，其次渲染面
     /// 跨段整行选区，都没有则清光标所在行（段落级）。只剥标记
     /// 留纯文本，入撤销栈（段内走段同步、快照在进段时已入）。
@@ -7850,7 +7997,7 @@ impl App {
         let line = self.notes.rendered_edit.as_ref().map(|e| e.line)
             .unwrap_or_else(|| {
                 let text = self.notes.content.text();
-                text[..self.notes.canvas_cursor.min(text.len())]
+                text[..note_canvas::snap_boundary(&text, self.notes.canvas_cursor)]
                     .matches('\n').count()
             });
         let text = self.notes.content.text();
@@ -7889,10 +8036,12 @@ impl App {
     }
 
     fn notes_canvas_sel(&self) -> (usize, usize) {
-        note_canvas::sel_range(
+        // 1.0.55 吸附字符边界：偏移落在字中间时切片 panic
+        // （点字体颜色崩溃），选区整字入选。
+        note_canvas::sel_range_in(
+            &self.notes.content.text(),
             self.notes.canvas_cursor,
             self.notes.canvas_anchor,
-            self.notes.content.text().len(),
         )
     }
 
@@ -7917,7 +8066,8 @@ impl App {
         }
         self.notes.redo_stack.clear();
         self.notes.content = text_editor::Content::with_text(&new_text);
-        self.notes.canvas_cursor = cursor.min(new_text.len());
+        self.notes.canvas_cursor =
+            note_canvas::snap_boundary(&new_text, cursor);
         self.notes.canvas_anchor = None;
         self.notes.rendered_sel = None;
         self.notes.rendered_edit = None;
@@ -7975,20 +8125,21 @@ impl App {
                         } else {
                             self.notes_toolbar("undo");
                         }
-                        let len = self.notes.content.text().len();
+                        let text = self.notes.content.text();
                         self.notes.canvas_cursor =
-                            self.notes.canvas_cursor.min(len);
+                            note_canvas::snap_boundary(&text, self.notes.canvas_cursor);
                         self.notes.canvas_anchor = None;
                     }
                     "y" => {
                         self.notes_toolbar("redo");
-                        let len = self.notes.content.text().len();
+                        let text = self.notes.content.text();
                         self.notes.canvas_cursor =
-                            self.notes.canvas_cursor.min(len);
+                            note_canvas::snap_boundary(&text, self.notes.canvas_cursor);
                         self.notes.canvas_anchor = None;
                     }
                     "b" => self.notes_toolbar("bold"),
                     "i" => self.notes_toolbar("italic"),
+                    "u" => self.notes_toolbar("underline"),
                     "s" => self.notes_flush(),
                     _ => {}
                 }
@@ -8090,6 +8241,9 @@ impl App {
                 if let Some(prev) = self.notes.undo_stack.pop() {
                     self.notes.redo_stack.push(src);
                     self.notes.content = text_editor::Content::with_text(&prev);
+                    self.notes.canvas_cursor =
+                        note_canvas::snap_boundary(&prev, self.notes.canvas_cursor);
+                    self.notes.canvas_anchor = None;
                     self.notes.last_edit = Some(Instant::now());
                 }
             }
@@ -8098,12 +8252,16 @@ impl App {
                 if let Some(next) = self.notes.redo_stack.pop() {
                     self.notes.undo_stack.push(src);
                     self.notes.content = text_editor::Content::with_text(&next);
+                    self.notes.canvas_cursor =
+                        note_canvas::snap_boundary(&next, self.notes.canvas_cursor);
+                    self.notes.canvas_anchor = None;
                     self.notes.last_edit = Some(Instant::now());
                 }
             }
             "bold" => self.notes_wrap_rendered("**", "**", "粗体"),
             "italic" => self.notes_wrap_rendered("*", "*", "斜体"),
             "strike" => self.notes_wrap_rendered("~~", "~~", "删除线"),
+            "underline" => self.notes_wrap_rendered("<u>", "</u>", "下划线"),
             "highlight" => self.notes_wrap_rendered("==", "==", "高亮"),
             "code" => self.notes_wrap_rendered("`", "`", "代码"),
             "link" => self.notes_wrap_rendered("[", "](https://)", "链接文字"),
@@ -8852,6 +9010,10 @@ impl App {
             style_el,
             tb("B", "粗体", "bold"), tb("I", "斜体", "italic"),
             tb("S̶", "删除线", "strike"),
+            tb("U̲", "下划线", "underline"),
+            // 1.0.55 高亮与字体色合并为一个 A⌄ 下拉（此前两个
+            // A 按钮并排）：按钮 A 带高亮黄底，点开选高亮/字体
+            // 颜色/背景颜色/恢复默认。
             tip_text(
                 {
                     let hl_bg = if tb_disabled {
@@ -8859,18 +9021,24 @@ impl App {
                     } else {
                         iced::Color::from_rgb(1.0, 0.92, 0.45)
                     };
-                    let btn = button(container(text("A").size(13)).padding([0, 3]).style(move |_t: &Theme| container::Style {
-                        background: Some(iced::Background::Color(hl_bg)),
-                        border: iced::Border { radius: 2.0.into(), ..Default::default() },
-                        ..Default::default()
-                    })).padding([4, 6]);
+                    let btn = button(row![
+                        container(text("A").size(13)).padding([0, 3])
+                            .style(move |_t: &Theme| container::Style {
+                                background: Some(iced::Background::Color(hl_bg)),
+                                border: iced::Border { radius: 2.0.into(), ..Default::default() },
+                                ..Default::default()
+                            }),
+                        text("⌄").size(10),
+                    ].spacing(1).align_y(iced::alignment::Vertical::Center))
+                    .padding([4, 6]);
                     if tb_disabled {
                         btn.style(note_toolbar_disabled_style)
                     } else {
-                        btn.style(ghost_style).on_press(Message::NoteToolbar("highlight"))
+                        btn.style(if self.notes.color_open { button::primary } else { ghost_style })
+                            .on_press(Message::NoteColorToggle)
                     }
                 },
-                "高亮",
+                "高亮 / 字体颜色 / 背景颜色",
             ),
             tb("</>", "行内代码", "code"),
             tip_text(
@@ -8950,6 +9118,87 @@ impl App {
         } else {
             space::vertical().height(Length::Fixed(0.0)).into()
         };
+        // 1.0.54 A 颜色下拉（照飞书云文档截图）：字体颜色一排
+        // 彩色 A、背景颜色两排色块、恢复默认。点色块给选区套
+        // <span style="color/background-color:#…"> 并关弹窗。
+        let color_menu: Element<'_, Message> = if self.notes.color_open && !self.notes.source_mode {
+            let rgb = |hex: &'static str| {
+                let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0);
+                iced::Color::from_rgb8((v >> 16) as u8, (v >> 8) as u8, v as u8)
+            };
+            let fg_btn = |hex: &'static str| -> Element<'_, Message> {
+                button(text("A").size(14).color(rgb(hex)))
+                    .padding([3, 7]).style(ghost_style)
+                    .on_press(Message::NoteColorPick(false, Some(hex))).into()
+            };
+            let bg_btn = |hex: &'static str| -> Element<'_, Message> {
+                button(container(space::horizontal()).width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0))
+                    .style(move |_t: &Theme| container::Style {
+                        background: Some(iced::Background::Color(rgb(hex))),
+                        border: iced::Border { radius: 3.0.into(), ..Default::default() },
+                        ..Default::default()
+                    }))
+                    .padding(2).style(ghost_style)
+                    .on_press(Message::NoteColorPick(true, Some(hex))).into()
+            };
+            container(column![
+                text("高亮").size(11.5),
+                row![
+                    button(container(text("A").size(13)).padding([0, 4])
+                        .style(|_t: &Theme| container::Style {
+                            background: Some(iced::Background::Color(
+                                iced::Color::from_rgb(1.0, 0.92, 0.45))),
+                            border: iced::Border { radius: 2.0.into(), ..Default::default() },
+                            ..Default::default()
+                        }))
+                        .padding([3, 7]).style(ghost_style)
+                        .on_press(Message::NoteHighlightPick),
+                    text("==文字==").size(11.5),
+                ].spacing(6).align_y(iced::alignment::Vertical::Center),
+                text("字体颜色").size(11.5),
+                row![
+                    fg_btn("#1F2329"), fg_btn("#8F959E"), fg_btn("#D83931"),
+                    fg_btn("#DE7802"), fg_btn("#D9A400"), fg_btn("#2EA121"),
+                    fg_btn("#245BDB"), fg_btn("#7B2CBF"),
+                ].spacing(2),
+                text("背景颜色").size(11.5),
+                row![
+                    bg_btn("#F2F3F5"), bg_btn("#FDE2E2"), bg_btn("#FEEBD6"),
+                    bg_btn("#FFF3C4"), bg_btn("#DFF5D2"), bg_btn("#DCEBFD"),
+                    bg_btn("#E9E2FD"), bg_btn("#E8E8E8"),
+                ].spacing(2),
+                row![
+                    bg_btn("#DEE0E3"), bg_btn("#BBBFC4"), bg_btn("#F76964"),
+                    bg_btn("#FF9A3D"), bg_btn("#FFD60A"), bg_btn("#5BD45B"),
+                    bg_btn("#6EA8FE"), bg_btn("#B388FF"),
+                ].spacing(2),
+                button(text("恢复默认").size(12)).width(Fill).padding([5, 0])
+                    .style(ghost_style)
+                    .on_press(Message::NoteColorPick(false, None)),
+            ].spacing(6))
+            .width(Length::Fixed(268.0))
+            .padding(12)
+            .style(|theme: &Theme| container::Style {
+                background: Some(iced::Background::Color(
+                    theme.extended_palette().background.base.color,
+                )),
+                border: iced::Border {
+                    color: theme.extended_palette().background.strong.color,
+                    width: 1.0,
+                    radius: 10.0.into(),
+                },
+                shadow: iced::Shadow {
+                    color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.22),
+                    offset: iced::Vector::new(0.0, 4.0),
+                    blur_radius: 14.0,
+                },
+                ..Default::default()
+            })
+            .into()
+        } else {
+            space::vertical().height(Length::Fixed(0.0)).into()
+        };
         let find_bar: Element<'_, Message> = if self.notes.find_open {
             let hits = if self.notes.find_text.is_empty() { 0 } else { self.notes.content.text().matches(&self.notes.find_text).count() };
             let tab = |label: &'static str, r: bool| -> Element<'_, Message> {
@@ -9007,6 +9256,16 @@ impl App {
                 container(opaque(insert_menu)).width(Fill).height(Fill)
                     .align_x(iced::alignment::Horizontal::Right)
                     .padding(iced::Padding { top: 48.0, right: 52.0, bottom: 0.0, left: 0.0 }));
+        }
+        if self.notes.color_open && !self.notes.source_mode {
+            layers = layers.push(
+                mouse_area(container(text("")).width(Fill).height(Fill))
+                    .on_press(Message::NoteColorToggle),
+            );
+            layers = layers.push(
+                container(opaque(color_menu)).width(Fill).height(Fill)
+                    .align_x(iced::alignment::Horizontal::Left)
+                    .padding(iced::Padding { top: 48.0, right: 0.0, bottom: 0.0, left: 380.0 }));
         }
         if self.notes.word_popup {
             let (w, c_no, c_yes) = notes::word_stats(&self.notes.content.text());
@@ -9390,14 +9649,16 @@ impl App {
 
     /// 效率指南：功能 / 快捷键 / Markdown 语法（1.0.53 表格整理）。
     fn notes_guide_panel(&self) -> Element<'_, Message> {
-        let rows: [(&str, &str, &str); 15] = [
+        let rows: [(&str, &str, &str); 17] = [
             ("粗体", "工具栏 B", "**文字**"), ("斜体", "工具栏 I", "*文字*"),
             ("删除线", "工具栏 S", "~~文字~~"), ("行内代码", "工具栏 </>", "`代码`"),
-            ("超链接", "工具栏 🔗", "[文字](url)"), ("高亮", "—", "==文字=="),
+            ("超链接", "工具栏 🔗", "[文字](url)"), ("高亮", "工具栏 A⌄", "==文字=="),
             ("正文", "T 正文", "纯文本"), ("标题一", "T → H1", "# 标题"),
             ("标题二", "T → H2", "## 标题"), ("标题三", "T → H3", "### 标题"),
             ("无序列表", "—", "- 项目"), ("有序列表", "—", "1. 项目"),
             ("任务列表", "—", "- [ ] 待办"), ("分隔线", "—", "---"),
+            ("下划线", "工具栏 U", "<u>文字</u>"),
+            ("字体/背景色", "工具栏 A⌄", "<span …>文字</span>"),
             ("清除样式", "工具栏 ⌫", "选中后点橡皮"),
         ];
         let cell = |t: &str, w: f32| text(t.to_string()).size(12)
@@ -19000,6 +19261,7 @@ fn note_rich_inner<'a>(src: &str, size: f32, alpha: f32, bold_all: bool) -> Elem
     let dim = |c: iced::Color| iced::Color { a: alpha, ..c };
     let mut spans: Vec<Span<'a, (), iced::Font>> = Vec::new();
     for sp in notes::parse_inline(src) {
+        let mut underline = false;
         let (t, font, color, bg) = match sp {
             notes::Span::Text(t) => (t, if bold_all { Some(bold) } else { None }, None, None),
             notes::Span::Bold(t) => (t, Some(bold), None, None),
@@ -19008,12 +19270,18 @@ fn note_rich_inner<'a>(src: &str, size: f32, alpha: f32, bold_all: bool) -> Elem
             notes::Span::Strike(t) => (t, None, Some(dim(iced::Color::from_rgb(0.55, 0.55, 0.55))), None),
             notes::Span::Highlight(t) => (t, None, Some(iced::Color::from_rgb(0.15, 0.13, 0.0)), Some(iced::Color::from_rgb(1.0, 0.92, 0.45))),
             notes::Span::Link { text, .. } => (text, None, Some(dim(iced::Color::from_rgb(0.10, 0.45, 0.95))), None),
+            notes::Span::Underline(t) => { underline = true; (t, None, None, None) }
+            notes::Span::Fg(t, c) => (t, None, Some(dim(iced::Color::from_rgb(
+                c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0))), None),
+            notes::Span::Bg(t, c) => (t, None, None, Some(iced::Color::from_rgb(
+                c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0))),
         };
         let mut span = Span::new(t).size(size);
         if let Some(f) = font { span = span.font(f); }
         if let Some(c) = color { span = span.color(c); }
         else if alpha < 1.0 { span = span.color(iced::Color::from_rgba(0.55, 0.55, 0.55, alpha)); }
         if let Some(b) = bg { span = span.background(b); }
+        if underline { span = span.underline(true); }
         spans.push(span);
     }
     Rich::with_spans(spans).size(size).line_height(1.65).width(Fill).into()
@@ -21888,5 +22156,111 @@ mod tests {
         assert!(!app.term.focused);
         let _ = app.update(Message::TermCanvas(TermCanvasEvent::Focus(true)));
         assert!(app.term.focused);
+    }
+
+    #[test]
+    fn notes_color_pick_all_selection_states_no_panic() {
+        // 1.0.55 回归：点字体颜色崩溃。无选区/画布选区/段选区/
+        // 跨段选区/光标偏移落在字符中间，点字体色/背景色/恢复
+        // 默认/高亮都不得 panic。
+        let mut app = App::new();
+        app.notes.selected = Some("t.md".into());
+        for (anchor, cursor, focused) in [
+            (None, 0usize, false), (None, 0, true), (Some(0), 6, true),
+            (Some(1), 4, true), (Some(4), 1, true), (None, 2, true),
+            (Some(2), 5, true), (None, 999, true), (Some(999), 0, true),
+        ] {
+            app.notes.content = text_editor::Content::with_text("中文 ads 第二行\n尾");
+            app.notes.rendered_edit = None;
+            app.notes.rendered_sel = None;
+            app.notes.canvas_anchor = anchor;
+            app.notes.canvas_cursor = cursor;
+            app.notes.canvas_focused = focused;
+            app.notes.source_mode = false;
+            let _ = app.update(Message::NoteColorToggle);
+            assert!(app.notes.color_open);
+            let _ = app.view();
+            let _ = app.update(Message::NoteColorPick(false, Some("#D83931")));
+            assert!(!app.notes.color_open);
+            let _ = app.view();
+            let _ = app.update(Message::NoteColorPick(true, Some("#FFF3C4")));
+            let _ = app.update(Message::NoteColorPick(false, None));
+            let _ = app.view();
+        }
+        // 跨段整行选区 + 段内选区
+        app.notes.content = text_editor::Content::with_text("第一行\n- 项目二\n第三行");
+        app.notes.rendered_sel = Some((0, 2));
+        app.notes.canvas_anchor = None;
+        let _ = app.update(Message::NoteColorPick(false, Some("#245BDB")));
+        assert!(app.notes.content.text().contains("color:#245BDB"));
+        let _ = app.update(Message::NoteRenderedClick(0));
+        if let Some(edit) = &mut app.notes.rendered_edit {
+            edit.content.perform(text_editor::Action::SelectAll);
+        }
+        let _ = app.update(Message::NoteColorPick(true, Some("#DFF5D2")));
+        let _ = app.view();
+        // 空笔记
+        app.notes.content = text_editor::Content::with_text("");
+        app.notes.rendered_edit = None;
+        app.notes.rendered_sel = None;
+        app.notes.canvas_cursor = 0;
+        app.notes.canvas_anchor = None;
+        app.notes.canvas_focused = true;
+        let _ = app.update(Message::NoteColorPick(false, Some("#D83931")));
+        let _ = app.view();
+        // 1.0.55 高亮并入 A 下拉：NoteHighlightPick 套 == 并关菜单
+        app.notes.content = text_editor::Content::with_text("选中文字");
+        app.notes.canvas_anchor = Some(0);
+        app.notes.canvas_cursor = 12;
+        app.notes.color_open = true;
+        let _ = app.update(Message::NoteHighlightPick);
+        assert!(!app.notes.color_open);
+        assert_eq!(app.notes.content.text(), "==选中文字==");
+    }
+
+    #[test]
+    fn notes_underline_chinese_segment_no_panic() {
+        // 1.0.56 回归：按 U 下划线崩溃（is_char_boundary 断言）。
+        // iced text_editor 的 column 是行内字节偏移，此前三处填
+        // 字符数，中文行光标落字中间，段内 Paste 插入即崩。
+        let mut app = App::new();
+        app.notes.selected = Some("t.md".into());
+        // 无选区、画布未聚焦：走段编辑回退（开段+Paste 占位词）
+        app.notes.content = text_editor::Content::with_text("电泳：把整架车架泡进漆槽里");
+        app.notes.rendered_edit = None;
+        app.notes.rendered_sel = None;
+        app.notes.canvas_anchor = None;
+        app.notes.canvas_cursor = 0;
+        app.notes.canvas_focused = false;
+        app.notes.source_mode = false;
+        app.notes_toolbar("underline");
+        assert!(app.notes.content.text().contains("<u>下划线</u>"),
+            "{}", app.notes.content.text());
+        let _ = app.view();
+        // 段已开、无选区再按 U（光标在中文行尾）
+        app.notes_toolbar("underline");
+        let _ = app.view();
+        // 画布选区偏移落在字符中间按 U
+        app.notes.content = text_editor::Content::with_text("中文下划线测试");
+        app.notes.rendered_edit = None;
+        app.notes.rendered_sel = None;
+        app.notes.canvas_anchor = Some(1);
+        app.notes.canvas_cursor = 8;
+        app.notes.canvas_focused = true;
+        app.notes_toolbar("underline");
+        assert!(app.notes.content.text().contains("<u>"));
+        let _ = app.view();
+        // 渲染↔源码切换光标同步（中文行中间）
+        app.notes.content = text_editor::Content::with_text("第一行中文\n第二行");
+        app.notes.rendered_edit = None;
+        app.notes.canvas_cursor = 7; // 字中间
+        app.notes.canvas_anchor = None;
+        app.notes.source_mode = false;
+        let _ = app.update(Message::NoteModeToggle);
+        assert!(app.notes.source_mode);
+        // 源码面工具栏包裹走段回退也不崩
+        app.notes.source_mode = false;
+        let _ = app.update(Message::NoteModeToggle);
+        let _ = app.view();
     }
 }

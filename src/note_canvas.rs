@@ -19,6 +19,9 @@ pub struct Style {
     pub code: bool,
     pub link: bool,
     pub dim: bool,
+    pub underline: bool,
+    pub fg: Option<[u8; 3]>,
+    pub bg: Option<[u8; 3]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,7 +68,11 @@ impl DisplayLine {
         let mut acc = 0usize;
         for run in &self.runs {
             if disp_byte < acc + run.text.len() {
-                return run.src_offset + (disp_byte - acc).min(run.text.len());
+                // 1.0.55 cosmic 字形偏移可能落在组合字/emoji
+                // 簇中间，吸附到字符边界，后续按偏移切片不 panic。
+                let mut d = (disp_byte - acc).min(run.text.len());
+                while d > 0 && !run.text.is_char_boundary(d) { d -= 1; }
+                return run.src_offset + d;
             }
             acc += run.text.len();
         }
@@ -90,6 +97,9 @@ pub enum SpanKind {
     Strike,
     Highlight,
     Code,
+    Underline,
+    Fg([u8; 3]),
+    Bg([u8; 3]),
 }
 
 /// 全文行内标记配对（1.0.37）：标记可跨行/跨段，如工具栏对
@@ -110,6 +120,9 @@ fn apply_kind(style: &mut Style, kind: SpanKind) {
         SpanKind::Strike => style.strike = true,
         SpanKind::Highlight => style.highlight = true,
         SpanKind::Code => style.code = true,
+        SpanKind::Underline => style.underline = true,
+        SpanKind::Fg(c) => style.fg = Some(c),
+        SpanKind::Bg(c) => style.bg = Some(c),
     }
 }
 
@@ -163,7 +176,14 @@ fn toggle_span(
     mark_start: usize,
     mark_len: usize,
 ) {
-    let idx = kind as usize;
+    let idx = match kind {
+        SpanKind::Bold => 0,
+        SpanKind::Italic => 1,
+        SpanKind::Strike => 2,
+        SpanKind::Highlight => 3,
+        SpanKind::Code => 4,
+        _ => return,
+    };
     if let Some((open_start, content_start)) = pending[idx].take() {
         // 空内容（**** / ====）不算配对，两边都按字面。
         if mark_start > content_start {
@@ -179,6 +199,65 @@ fn toggle_span(
     }
 }
 
+
+/// 1.0.54 颜色/下划线标签解析：`<u>`、`</u>`、
+/// `<span style="color:#RRGGBB">`、`background-color:`、
+/// `</span>`。返回 (标签字节长, 开标签样式, 是否闭标签, 标签名)。
+/// 颜色只认 #RGB/#RRGGBB，认不出按普通 HTML（不配对、不吞字）。
+pub fn parse_style_tag(
+    src: &str,
+    at: usize,
+) -> Option<(usize, Option<SpanKind>, bool, &'static str)> {
+    let rest = src.get(at..)?;
+    let end = rest.find('>')?;
+    if rest[..end].contains('\n') {
+        return None;
+    }
+    let tag = rest[..=end].trim();
+    let lower = tag.to_ascii_lowercase();
+    match lower.as_str() {
+        "<u>" => return Some((end + 1, Some(SpanKind::Underline), false, "u")),
+        "</u>" => return Some((end + 1, None, true, "u")),
+        "</span>" => return Some((end + 1, None, true, "span")),
+        _ => {}
+    }
+    if !lower.starts_with("<span") {
+        return None;
+    }
+    // style 属性里找 color / background-color（后者优先判，
+    // 否则 background-color 里的 color 子串会误判成字体色）。
+    let hex_at = |from: usize| -> Option<[u8; 3]> {
+        let tail = lower.get(from..)?;
+        let hash = tail.find('#')?;
+        let hex: String = tail.get(hash + 1..)?
+            .chars()
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect();
+        match hex.len() {
+            3 => {
+                let v: Vec<u8> = hex
+                    .chars()
+                    .map(|c| u8::from_str_radix(&c.to_string().repeat(2), 16).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                Some([v[0], v[1], v[2]])
+            }
+            6 => Some([
+                u8::from_str_radix(&hex[0..2], 16).ok()?,
+                u8::from_str_radix(&hex[2..4], 16).ok()?,
+                u8::from_str_radix(&hex[4..6], 16).ok()?,
+            ]),
+            _ => None,
+        }
+    };
+    if let Some(pos) = lower.find("background-color") {
+        return hex_at(pos).map(|c| (end + 1, Some(SpanKind::Bg(c)), false, "span"));
+    }
+    if let Some(pos) = lower.find("color") {
+        return hex_at(pos).map(|c| (end + 1, Some(SpanKind::Fg(c)), false, "span"));
+    }
+    None
+}
+
 /// 全文扫描行内标记并顺序配对（同种标记第 1-2、3-4… 个成对，
 /// 可跨行/跨段/跨空行）。未闭合的标记不产生区间（按字面显示，
 /// 且不影响其它种标记配对）；代码围栏内、行内代码内容、链接
@@ -190,6 +269,8 @@ pub fn inline_spans(src: &str) -> Vec<InlineSpan> {
     let excluded = excluded_ranges(src);
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut pending: [Option<(usize, usize)>; 5] = [None; 5];
+    // 1.0.54 <u>/<span> 嵌套栈：(标签名, 样式, 开起, 内容起)
+    let mut tag_stack: Vec<(&'static str, SpanKind, usize, usize)> = Vec::new();
     let mut ex = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -205,6 +286,33 @@ pub fn inline_spans(src: &str) -> Vec<InlineSpan> {
         if c == b']' && src[i..].starts_with("](") {
             if let Some(p) = src[i + 2..].find(')') {
                 i = i + 2 + p + 1;
+                continue;
+            }
+        }
+        // 1.0.54 下划线/颜色标签：开标签入栈、闭标签与栈中
+        // 最近的同名开标签配对（可跨行/跨段、可嵌套 fg+bg）。
+        if c == b'<' {
+            if let Some((len, kind, is_close, name)) = parse_style_tag(src, i) {
+                if is_close {
+                    if let Some(pos) = tag_stack
+                        .iter()
+                        .rposition(|(n, _, _, _)| *n == name)
+                    {
+                        let (_, k, open_start, content_start) =
+                            tag_stack.remove(pos);
+                        if i > content_start {
+                            spans.push(InlineSpan {
+                                open: open_start..content_start,
+                                content: content_start..i,
+                                close: i..i + len,
+                                kind: k,
+                            });
+                        }
+                    }
+                } else if let Some(k) = kind {
+                    tag_stack.push((name, k, i, i + len));
+                }
+                i += len;
                 continue;
             }
         }
@@ -256,7 +364,7 @@ pub fn inline_spans(src: &str) -> Vec<InlineSpan> {
                 .next_back()
                 .map(|ch| ch.is_alphanumeric())
                 .unwrap_or(false);
-            if !(c == b'_' && pending[kind as usize].is_none() && prev_alnum) {
+            if !(c == b'_' && pending[0].is_none() && prev_alnum) {
                 toggle_span(&mut pending, &mut spans, kind, i, 2);
             }
             i += 2;
@@ -278,7 +386,7 @@ pub fn inline_spans(src: &str) -> Vec<InlineSpan> {
                     .next()
                     .map(|ch| ch.is_whitespace())
                     .unwrap_or(true);
-                if pending[SpanKind::Italic as usize].is_some() {
+                if pending[1].is_some() {
                     if !prev_ws {
                         toggle_span(
                             &mut pending,
@@ -303,7 +411,7 @@ pub fn inline_spans(src: &str) -> Vec<InlineSpan> {
                 .next()
                 .map(|ch| ch.is_whitespace())
                 .unwrap_or(true);
-            if pending[SpanKind::Italic as usize].is_some() {
+            if pending[1].is_some() {
                 if !prev.map(|ch| ch.is_whitespace()).unwrap_or(true) {
                     toggle_span(&mut pending, &mut spans, SpanKind::Italic, i, 1);
                 }
@@ -362,7 +470,7 @@ fn parse_runs_ctx(
         // 段外只隐藏开标记，后续文字靠区间样式）；闭标记在本
         // 段（开在段外）只隐藏；未配对标记按字面。
         if let Some(spans) = spans {
-            if matches!(c, b'*' | b'_' | b'~' | b'=' | b'`') {
+            if matches!(c, b'*' | b'_' | b'~' | b'=' | b'`' | b'<') {
                 let gpos = base + i;
                 if let Some(sp) = spans.iter().find(|sp| sp.open.start == gpos) {
                     push_buf(&mut runs, buf_start, i);
@@ -1066,7 +1174,7 @@ pub fn selection_rects(lay: &Layout, lo: usize, hi: usize) -> Vec<(f32, f32, f32
 
 /// 词边界（双击选词）：同类字符（字母数字/汉字连排）一段。
 pub fn word_bounds(src: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(src.len());
+    let offset = snap_boundary(src, offset);
     let class = |c: char| -> u8 {
         if c.is_alphanumeric() || (c as u32) >= 0x4e00 {
             1
@@ -1109,7 +1217,7 @@ pub fn word_bounds(src: &str, offset: usize) -> (usize, usize) {
 
 /// 行边界（三击选行，不含换行）。
 pub fn line_bounds(src: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(src.len());
+    let offset = snap_boundary(src, offset);
     let lo = src[..offset].rfind('\n').map(|p| p + 1).unwrap_or(0);
     let hi = src[offset..]
         .find('\n')
@@ -1125,7 +1233,7 @@ pub fn insert_text(
     anchor: Option<usize>,
     text: &str,
 ) -> (String, usize) {
-    let (lo, hi) = sel_range(cursor, anchor, src.len());
+    let (lo, hi) = sel_range_in(src, cursor, anchor);
     let mut out = String::with_capacity(src.len() + text.len());
     out.push_str(&src[..lo]);
     out.push_str(text);
@@ -1144,13 +1252,40 @@ pub fn sel_range(cursor: usize, anchor: Option<usize>, len: usize) -> (usize, us
     }
 }
 
+/// 偏移吸附到字符边界（向下）。1.0.55 崩溃根治：画布光标/
+/// 选区偏移来自字形命中或旧文本残留，可能落在中文/emoji
+/// 字符中间，直接按偏移切片即 panic（点字体颜色退出）。
+pub fn snap_boundary(src: &str, offset: usize) -> usize {
+    let mut o = offset.min(src.len());
+    while o > 0 && !src.is_char_boundary(o) { o -= 1; }
+    o
+}
+
+/// 同 snap_boundary，向上吸附（选区右端扩到整字）。
+pub fn snap_boundary_up(src: &str, offset: usize) -> usize {
+    let mut o = offset.min(src.len());
+    while o < src.len() && !src.is_char_boundary(o) { o += 1; }
+    o
+}
+
+/// 选区范围并吸附字符边界：左端向下、右端向上，整字入选。
+pub fn sel_range_in(src: &str, cursor: usize, anchor: Option<usize>) -> (usize, usize) {
+    let (lo, hi) = sel_range(cursor, anchor, src.len());
+    if lo == hi {
+        let o = snap_boundary(src, lo);
+        (o, o)
+    } else {
+        (snap_boundary(src, lo), snap_boundary_up(src, hi))
+    }
+}
+
 /// 退格：有选区删选区，否则删光标前一字。
 pub fn delete_back(
     src: &str,
     cursor: usize,
     anchor: Option<usize>,
 ) -> Option<(String, usize)> {
-    let (lo, hi) = sel_range(cursor, anchor, src.len());
+    let (lo, hi) = sel_range_in(src, cursor, anchor);
     if lo < hi {
         return Some((format!("{}{}", &src[..lo], &src[hi..]), lo));
     }
@@ -1167,7 +1302,7 @@ pub fn delete_forward(
     cursor: usize,
     anchor: Option<usize>,
 ) -> Option<(String, usize)> {
-    let (lo, hi) = sel_range(cursor, anchor, src.len());
+    let (lo, hi) = sel_range_in(src, cursor, anchor);
     if lo < hi {
         return Some((format!("{}{}", &src[..lo], &src[hi..]), lo));
     }
@@ -1187,10 +1322,11 @@ pub fn move_horizontal(
     dir: i32,
     extend: bool,
 ) -> (usize, Option<usize>) {
-    let (lo, hi) = sel_range(cursor, anchor, src.len());
+    let (lo, hi) = sel_range_in(src, cursor, anchor);
     if !extend && lo < hi {
         return (if dir < 0 { lo } else { hi }, None);
     }
+    let cursor = snap_boundary(src, cursor);
     let next = if dir < 0 {
         if cursor == 0 {
             0
@@ -1202,7 +1338,7 @@ pub fn move_horizontal(
     } else {
         cursor + src[cursor..].chars().next().unwrap().len_utf8()
     };
-    (next, if extend { Some(anchor.unwrap_or(cursor)) } else { None })
+    (next, if extend { Some(snap_boundary(src, anchor.unwrap_or(cursor))) } else { None })
 }
 
 #[cfg(test)]
@@ -1422,5 +1558,71 @@ mod tests {
         assert!(hit_test(&lay, 0.0, y2) > 0);
         let (cx, cy, _) = cursor_xy(&lay, src.len());
         assert!(cx >= 0.0 && cy > lay.rows[0].y);
+    }
+
+    #[test]
+    fn underline_and_colors_render_nested_multiline() {
+        // 1.0.54：<u> 下划线 + span 字体色/背景色嵌套，标记隐藏
+        let src = "前<u>下划</u> <span style=\"color:#D83931\"><span style=\"background-color:#FFF3C4\">红字黄底</span></span>后";
+        let lines = build_display_lines(src);
+        assert_eq!(lines[0].display_text(), "前下划 红字黄底后");
+        let d = lines[0].display_text();
+        assert!(lines[0].style_at(d.find('下').unwrap()).underline);
+        let st = lines[0].style_at(d.find('红').unwrap());
+        assert_eq!(st.fg, Some([0xD8, 0x39, 0x31]));
+        assert_eq!(st.bg, Some([0xFF, 0xF3, 0xC4]));
+        assert_eq!(lines[0].style_at(d.find('后').unwrap()).fg, None);
+        // 跨行颜色：中间行也带色，标签不露
+        let lines = build_display_lines("<span style=\"color:#245BDB\">甲\n乙</span>丙");
+        assert_eq!(lines[0].display_text(), "甲");
+        assert_eq!(lines[1].display_text(), "乙丙");
+        assert_eq!(lines[1].style_at(0).fg, Some([0x24, 0x5B, 0xDB]));
+        assert_eq!(lines[1].style_at(3).fg, None);
+        // 160~180 这类单 ~ 不误判下划线；未闭合 <u> 按字面
+        let lines = build_display_lines("160~180°C <u>未闭合");
+        assert_eq!(lines[0].display_text(), "160~180°C <u>未闭合");
+        // 围栏内标签不配对
+        let lines = build_display_lines("```\n<u>码</u>\n```");
+        assert_eq!(lines[1].display_text(), "<u>码</u>");
+    }
+
+    #[test]
+    fn color_wrap_every_selection_no_panic() {
+        // 1.0.55 回归：点字体颜色崩溃。对含各种标记的笔记，
+        // 每个字符选区套字体色/背景色后，排版/解析/高亮/清除
+        // 全路径不得 panic（切片必须落在字符边界）。
+        let docs = [
+            "# 欢迎\n\n这是 **粗体** 和 ==高亮== 与 `代码`。\n- 列表 [链接](https://x.y)\n普通一行 160~180°C。",
+            "前<u>下划</u> <span style=\"color:#D83931\">红</span>后\n第二段 *斜* ~~删~~。",
+            "| 甲 | 乙 |\n|---|---|\n| 1 | 2 |\n> 引用文字\n- [ ] 任务文字",
+            "```\ncode <u>x</u>\n```\n尾行 🎉 emoji 与 e\u{301} 组合字。",
+        ];
+        for doc in docs {
+            let bounds: Vec<usize> = doc.char_indices().map(|(i, _)| i)
+                .chain([doc.len()]).collect();
+            for (ai, &lo) in bounds.iter().enumerate() {
+                for &hi in bounds.iter().skip(ai + 1).step_by(7) {
+                    for pre in ["<span style=\"color:#D83931\">",
+                                "<span style=\"background-color:#FFF3C4\">", "<u>"] {
+                        let post = if pre == "<u>" { "</u>" } else { "</span>" };
+                        let out = format!("{}{}{}{}{}",
+                            &doc[..lo], pre, &doc[lo..hi], post, &doc[hi..]);
+                        let lay = layout(&out, TEXT_WIDTH);
+                        for row in &lay.rows {
+                            for g in &row.glyphs {
+                                let _ = &row.display[g.disp_start..g.disp_end];
+                            }
+                        }
+                        let _ = crate::notes::parse_inline(&out);
+                        let _ = crate::notes::md_highlight_ranges_doc(&out);
+                        let _ = crate::notes::clear_style(&out);
+                        let _ = crate::notes::strip_color_tags(&out);
+                        let _ = selection_rects(&lay, lo, hi + pre.len());
+                        let _ = cursor_xy(&lay, hi + pre.len());
+                        let _ = hit_test(&lay, 100.0, 40.0);
+                    }
+                }
+            }
+        }
     }
 }

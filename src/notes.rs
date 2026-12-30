@@ -266,6 +266,9 @@ pub enum Span {
     Code(String),
     Strike(String),
     Highlight(String),
+    Underline(String),
+    Fg(String, [u8; 3]),
+    Bg(String, [u8; 3]),
     Link { text: String, url: String },
 }
 
@@ -325,7 +328,10 @@ pub fn plain_inline(src: &str) -> String {
             | Span::Italic(t)
             | Span::Code(t)
             | Span::Strike(t)
-            | Span::Highlight(t) => t,
+            | Span::Highlight(t)
+            | Span::Underline(t)
+            | Span::Fg(t, _)
+            | Span::Bg(t, _) => t,
             Span::Link { text, .. } => text,
         })
         .collect()
@@ -407,6 +413,40 @@ pub fn parse_inline(src: &str) -> Vec<Span> {
                     spans.push(Span::Italic(chars[i + 1..i + 1 + end].iter().collect()));
                     i += end + 2;
                     continue;
+                }
+            }
+        }
+        // 1.0.54 下划线 <u>…</u> / 颜色 <span style="…">…</span>
+        if c == '<' {
+            let byte_pos: usize = chars[..i].iter().map(|ch| ch.len_utf8()).sum();
+            if let Some((len, kind, is_close, name)) =
+                crate::note_canvas::parse_style_tag(src, byte_pos)
+            {
+                if !is_close {
+                    if let Some(kind) = kind {
+                        let close_tag = if name == "u" { "</u>" } else { "</span>" };
+                        if let Some(rel) = src[byte_pos + len..].find(close_tag) {
+                            let inner = &src[byte_pos + len..byte_pos + len + rel];
+                            if !inner.is_empty() {
+                                flush(&mut buf, &mut spans);
+                                spans.push(match kind {
+                                    crate::note_canvas::SpanKind::Underline => {
+                                        Span::Underline(inner.to_string())
+                                    }
+                                    crate::note_canvas::SpanKind::Fg(c) => {
+                                        Span::Fg(inner.to_string(), c)
+                                    }
+                                    crate::note_canvas::SpanKind::Bg(c) => {
+                                        Span::Bg(inner.to_string(), c)
+                                    }
+                                    _ => Span::Text(inner.to_string()),
+                                });
+                                let consumed = len + rel + close_tag.len();
+                                i += src[byte_pos..byte_pos + consumed].chars().count();
+                                continue;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -591,6 +631,8 @@ pub fn md_highlight_ranges_doc(
                     SpanKind::Italic => 3,
                     SpanKind::Code => 4,
                     SpanKind::Strike => 6,
+                    SpanKind::Underline => 3,
+                    SpanKind::Fg(_) | SpanKind::Bg(_) => 2,
                 };
                 ranges.push((a - line_start..b - line_start, kind));
             }
@@ -612,6 +654,30 @@ pub fn md_highlight_ranges_doc(
             clean.push(item);
         }
         out.push(clean);
+    }
+    out
+}
+
+
+/// 1.0.54「恢复默认」：只剥颜色 span 标签（字体色/背景色），
+/// 其它样式（粗斜/下划线/高亮）保留。未配对的 </span> 同样剥。
+pub fn strip_color_tags(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < src.len() {
+        if src.as_bytes()[i] == b'<' {
+            if let Some((len, _, _, name)) =
+                crate::note_canvas::parse_style_tag(src, i)
+            {
+                if name == "span" {
+                    i += len;
+                    continue;
+                }
+            }
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -727,7 +793,10 @@ fn clear_style_inline(src: &str) -> String {
             Span::Bold(t)
             | Span::Italic(t)
             | Span::Strike(t)
-            | Span::Highlight(t) => clear_style_inline(&t),
+            | Span::Highlight(t)
+            | Span::Underline(t)
+            | Span::Fg(t, _)
+            | Span::Bg(t, _) => clear_style_inline(&t),
             Span::Link { text, .. } => clear_style_inline(&text),
         })
         .collect()
@@ -1003,6 +1072,20 @@ mod tests {
         assert_eq!(clear_style("前==甲\n\n乙==后"), "前甲\n\n乙后");
         // 行内代码内容里的标记原样保留
         assert_eq!(clear_style("`**粗**` 与 ==亮\n续=="), "**粗** 与 亮\n续");
+        // 1.0.54 下划线/颜色：清除样式剥净，恢复默认只剥颜色
+        assert_eq!(
+            clear_style("<u>下</u> <span style=\"color:#D83931\">红</span>"),
+            "下 红"
+        );
+        assert_eq!(
+            clear_style("<span style=\"background-color:#FFF3C4\">甲\n乙</span>"),
+            "甲\n乙"
+        );
+        assert_eq!(
+            strip_color_tags("<u>下</u><span style=\"color:#D83931\">红</span>"),
+            "<u>下</u>红"
+        );
+        assert_eq!(plain_inline("<u>下</u>"), "下");
     }
 
     #[test]
