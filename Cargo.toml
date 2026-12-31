@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "hapcd"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 description = "HapCD：下载、浏览器嗅探、Telegram、终端、SSH/SFTP、笔记与钥匙串一体化的 Rust 桌面工具"
 license = "MIT"
@@ -16,7 +16,7 @@ path = "src/main.rs"
 tokio = { version = "1", features = ["full"] }
 # native-tls（系统根证书）：走系统证书库，公司代理/自签 CA 也能认；
 # rustls + webpki-roots 只认 Mozilla 根证书，在带 MITM 代理的环境会报 UnknownIssuer。
-reqwest = { version = "0.12", features = ["stream", "gzip", "json", "blocking"] }
+reqwest = { version = "0.12", features = ["stream", "gzip", "json", "blocking", "socks"] }
 clap = { version = "4", features = ["derive"] }
 indicatif = "0.17"
 # 终端 SSH（0.10.7 自研层）：密码/口令只在内存里以 Zeroizing 保存，

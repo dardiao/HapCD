@@ -12,6 +12,8 @@ use std::time::Duration;
 pub enum UpdateState {
     Idle,
     Checking,
+    /// 已检查且是最新（手动检查要有明确结果，不能和没查过长一样）。
+    UpToDate { tag: String },
     Available { tag: String },
     Downloading { tag: String, done: u64, total: u64, route: String },
     Ready { tag: String, file: PathBuf },
@@ -211,50 +213,118 @@ fn updates_dir() -> PathBuf {
     home.join(".hapcd").join("updates")
 }
 
-fn fetch_release() -> Option<Release> {
+/// 查最新 Release。路由顺序：统一代理（设置·下载）→ 环境代理 →
+/// 直连 → HapFQ 本地 SOCKS（探活后）。1.1.1 前只试直连+SOCKS，
+/// 且 reqwest 未开 socks feature 时 SOCKS 客户端根本建不起来；
+/// 状态栏那套检查读环境代理能检到、弹窗这套检不到，就是这么来的。
+/// 失败返回每条路由的原因，手动检查时直接显示，不再静默。
+fn fetch_release() -> Result<Release, String> {
     let url = "https://api.github.com/repos/dardiao/HapCD/releases/latest";
-    for proxy in [None, Some("socks5://127.0.0.1:19490")] {
-        let Ok(c) = client(proxy, Duration::from_secs(10)) else { continue };
-        if let Ok(resp) = c.get(url).send() {
-            if resp.status().is_success() {
-                if let Ok(v) = resp.json::<serde_json::Value>() {
-                    return parse_release(&v);
-                }
-            }
+    let mut attempts: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(p) = crate::engine::current_proxy_url() {
+        attempts.push(("统一代理".into(), Some(p)));
+    }
+    let env_proxy = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+    if let Some(p) = env_proxy {
+        if !attempts.iter().any(|(_, q)| q.as_deref() == Some(p.trim())) {
+            attempts.push(("环境代理".into(), Some(p.trim().to_string())));
         }
     }
-    None
+    attempts.push(("直连".into(), None));
+    if std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:19490".parse().unwrap(),
+        Duration::from_millis(300),
+    ).is_ok() {
+        attempts.push(("HapFQ 代理".into(), Some("socks5://127.0.0.1:19490".into())));
+    }
+    let mut errs = Vec::new();
+    for (label, proxy) in attempts {
+        match fetch_release_via(url, proxy.as_deref()) {
+            Ok(rel) => return Ok(rel),
+            Err(e) => errs.push(format!("{label}：{e}")),
+        }
+    }
+    Err(errs.join("；"))
 }
 
-/// 后台检查：只更新状态到 Available，绝不下载。
-pub fn spawn_check(state: Shared, newer: fn(&str) -> bool) {
+fn fetch_release_via(url: &str, proxy: Option<&str>) -> Result<Release, String> {
+    let c = client(proxy, Duration::from_secs(10))?;
+    let resp = c.get(url).send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    let v = resp.json::<serde_json::Value>().map_err(|e| e.to_string())?;
+    parse_release(&v).ok_or_else(|| "Release 里没有本平台更新包".to_string())
+}
+
+/// 后台/手动检查共用一条：结果同时写状态机和状态栏 tag 槽，
+/// 两处永远一致。已在检查/已检到/下载中/就绪时不重复发起，
+/// 免得并发线程互相覆盖（失败线程把成功结果打回 Idle）。
+/// manual=true（用户点「检查更新」）失败必须可见；后台失败静默回 Idle。
+pub fn spawn_check(
+    state: Shared,
+    latest: Arc<Mutex<Option<String>>>,
+    newer: fn(&str) -> bool,
+    manual: bool,
+) {
     if cfg!(test) || std::env::var_os("HAPCD_NO_UPDATE_CHECK").is_some() { return; }
+    {
+        let mut s = state.lock().unwrap();
+        match *s {
+            UpdateState::Checking
+            | UpdateState::Available { .. }
+            | UpdateState::Downloading { .. }
+            | UpdateState::Ready { .. } => return,
+            _ => *s = UpdateState::Checking,
+        }
+    }
     std::thread::spawn(move || {
-        {
-            let mut s = state.lock().unwrap();
-            if matches!(*s, UpdateState::Idle) { *s = UpdateState::Checking; }
-        }
-        match fetch_release() {
-            Some(rel) if newer(&rel.tag) => {
-                let mut s = state.lock().unwrap();
-                if matches!(*s, UpdateState::Idle | UpdateState::Checking | UpdateState::Failed(_)) {
-                    *s = UpdateState::Available { tag: rel.tag };
-                }
-            }
-            _ => {
-                let mut s = state.lock().unwrap();
-                if matches!(*s, UpdateState::Checking) { *s = UpdateState::Idle; }
-            }
-        }
+        let result = fetch_release();
+        apply_check_result(&state, &latest, result, newer, manual);
     });
+}
+
+/// 检查结果落状态：只有仍在 Checking 时才写，下载/就绪等
+/// 后续状态不被迟到的检查结果覆盖；tag 槽与状态机同写。
+fn apply_check_result(
+    state: &Shared,
+    latest: &Arc<Mutex<Option<String>>>,
+    result: Result<Release, String>,
+    newer: fn(&str) -> bool,
+    manual: bool,
+) {
+    let mut s = state.lock().unwrap();
+    if !matches!(*s, UpdateState::Checking) { return; }
+    match result {
+        Ok(rel) => {
+            *latest.lock().unwrap() = Some(rel.tag.clone());
+            *s = if newer(&rel.tag) {
+                UpdateState::Available { tag: rel.tag }
+            } else {
+                UpdateState::UpToDate { tag: rel.tag }
+            };
+        }
+        Err(e) => {
+            *s = if manual {
+                UpdateState::Failed(format!("检查更新失败：{e}"))
+            } else {
+                UpdateState::Idle
+            };
+        }
+    }
 }
 
 /// 用户明确点「下载更新」后才跑：竞速→续传下载→校验→Ready 停住。
 pub fn spawn_download(state: Shared) {
     std::thread::spawn(move || {
-        let Some(rel) = fetch_release() else {
-            *state.lock().unwrap() = UpdateState::Failed("查不到最新 Release（仓库私有或网络不通）".into());
-            return;
+        let rel = match fetch_release() {
+            Ok(rel) => rel,
+            Err(e) => {
+                *state.lock().unwrap() = UpdateState::Failed(format!("查不到最新 Release：{e}"));
+                return;
+            }
         };
         let dir = updates_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -428,5 +498,42 @@ mod tests {
         let rs = routes("https://github.com/dardiao/HapCD/releases/download/v1/x.zip");
         assert_eq!(rs[0].label, "官方");
         assert!(rs.iter().any(|r| r.url.starts_with("https://ghfast.top/https://github.com/")));
+    }
+    fn rel(tag: &str) -> Release {
+        Release {
+            tag: tag.into(),
+            asset: Asset { name: "x".into(), url: "https://x".into(), size: 1, sha256: None },
+            sums_url: None,
+        }
+    }
+
+    #[test]
+    fn check_result_manual_failure_visible_background_silent() {
+        let latest = Arc::new(Mutex::new(None));
+        let st = Arc::new(Mutex::new(UpdateState::Checking));
+        apply_check_result(&st, &latest, Err("直连：timeout".into()), |_| true, true);
+        assert!(matches!(&*st.lock().unwrap(), UpdateState::Failed(e) if e.contains("timeout")));
+        *st.lock().unwrap() = UpdateState::Checking;
+        apply_check_result(&st, &latest, Err("x".into()), |_| true, false);
+        assert_eq!(*st.lock().unwrap(), UpdateState::Idle);
+    }
+
+    #[test]
+    fn check_result_writes_tag_slot_and_never_overwrites_download() {
+        let latest = Arc::new(Mutex::new(None));
+        let st = Arc::new(Mutex::new(UpdateState::Checking));
+        apply_check_result(&st, &latest, Ok(rel("v9.9.9")), |_| true, false);
+        assert_eq!(*st.lock().unwrap(), UpdateState::Available { tag: "v9.9.9".into() });
+        assert_eq!(latest.lock().unwrap().as_deref(), Some("v9.9.9"));
+        // 下载中迟到的检查失败不覆盖
+        *st.lock().unwrap() = UpdateState::Downloading {
+            tag: "v9.9.9".into(), done: 1, total: 2, route: "官方".into(),
+        };
+        apply_check_result(&st, &latest, Err("x".into()), |_| true, true);
+        assert!(matches!(&*st.lock().unwrap(), UpdateState::Downloading { .. }));
+        // 不新于当前 -> UpToDate
+        *st.lock().unwrap() = UpdateState::Checking;
+        apply_check_result(&st, &latest, Ok(rel("v1.1.1")), |_| false, true);
+        assert_eq!(*st.lock().unwrap(), UpdateState::UpToDate { tag: "v1.1.1".into() });
     }
 }

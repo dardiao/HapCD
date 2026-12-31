@@ -3148,7 +3148,6 @@ enum Message {
     TgCode(String),
     TgPassword(String),
     TgRemember(bool),
-    TgApplyProxy,
     TgSendCode,
     TgSignIn,
     TgLogout,
@@ -3452,10 +3451,12 @@ impl App {
             show_update: false,
             update_confirm_install: false,
         };
-        spawn_release_check(app.latest_release.clone());
-        crate::update::spawn_check(app.update_state.clone(), |tag| {
-            version_newer(tag, env!("CARGO_PKG_VERSION"))
-        });
+        crate::update::spawn_check(
+            app.update_state.clone(),
+            app.latest_release.clone(),
+            |tag| version_newer(tag, env!("CARGO_PKG_VERSION")),
+            false,
+        );
         app
     }
 
@@ -3895,9 +3896,12 @@ impl App {
             Message::OpenReleases => {
                 self.show_update = true;
                 self.update_confirm_install = false;
-                crate::update::spawn_check(self.update_state.clone(), |tag| {
-                    version_newer(tag, env!("CARGO_PKG_VERSION"))
-                });
+                crate::update::spawn_check(
+                    self.update_state.clone(),
+                    self.latest_release.clone(),
+                    |tag| version_newer(tag, env!("CARGO_PKG_VERSION")),
+                    true,
+                );
                 Task::none()
             }
             Message::UpdateClose => {
@@ -5652,8 +5656,8 @@ impl App {
                 self.apply_settings();
                 Task::none()
             }
-            // 1.0.58 统一代理：改完即时生效（引擎全局 + TG 字段同步，
-            // TG 重连仍点它页面的「应用代理」）
+            // 1.0.58 统一代理：改完即时生效（引擎全局 + TG 字段同步；
+            // TG 页无代理卡，登录/刷新群列表时同步给桥重连）
             Message::SetProxyType(t) => {
                 self.settings_draft.proxy_type = t;
                 self.tg.proxy_url = self.settings_draft.tg_proxy_url();
@@ -5910,35 +5914,8 @@ impl App {
                 }));
                 Task::none()
             }
-            Message::TgApplyProxy => {
-                // 已登录状态下改代理：存配置（代理变了桥会断开旧客户端）+
-                // 立刻刷新群列表，用新代理重连验证
-                let api_id = self.tg.api_id.trim().to_string();
-                let api_hash = self.tg.api_hash.trim().to_string();
-                let phone = self.tg.phone.trim().to_string();
-                let save_dir = self.tg.save_dir.clone();
-                let remember = self.tg.remember_session;
-                let proxy_url = self.tg.proxy_url.trim().to_string();
-                // 0.10.5：未登录时只落盘、登录时生效，不发 list_dialogs
-                // （没登录刷新群列表只会报错）；已登录才重连验证。
-                let logged_in = self.tg.authorized == Some(true);
-                self.tg.status_line = if logged_in {
-                    "代理已保存，正在用新代理重新连接…".to_string()
-                } else {
-                    "代理已保存，登录时生效。".to_string()
-                };
-                self.tg_send(serde_json::json!({
-                    "cmd": "save_config",
-                    "api_id": api_id, "api_hash": api_hash, "phone": phone,
-                    "save_dir": save_dir, "remember_session": remember,
-                    "proxy_url": proxy_url,
-                }));
-                if logged_in {
-                    self.tg_send(serde_json::json!({"cmd": "list_dialogs"}));
-                }
-                Task::none()
-            }
             Message::TgSendCode => {
+                self.tg.proxy_url = self.settings_draft.tg_proxy_url();
                 // 照 egui 版：先存配置（api_id/api_hash 变了才清登录态），再发验证码
                 let api_id = self.tg.api_id.trim().to_string();
                 let api_hash = self.tg.api_hash.trim().to_string();
@@ -5957,6 +5934,7 @@ impl App {
                 Task::none()
             }
             Message::TgSignIn => {
+                self.tg.proxy_url = self.settings_draft.tg_proxy_url();
                 let api_id = self.tg.api_id.trim().to_string();
                 let api_hash = self.tg.api_hash.trim().to_string();
                 let phone = self.tg.phone.trim().to_string();
@@ -5989,6 +5967,7 @@ impl App {
                 Task::none()
             }
             Message::TgRefreshDialogs => {
+                self.tg_sync_proxy();
                 self.tg_send(serde_json::json!({"cmd": "list_dialogs"}));
                 Task::none()
             }
@@ -10546,12 +10525,28 @@ impl App {
     fn update_dialog(&self) -> Element<'_, Message> {
         use crate::update::UpdateState as U;
         let state = self.update_state.lock().unwrap().clone();
+        // 状态栏已检到的新版就是事实：弹窗直接给版本号+下载按钮，
+        // 不再让用户点「检查更新」重走一遍（1.1.1 前两套检查不一致，
+        // 状态栏绿了弹窗还说没检到）。
+        let known_newer = self.latest_release.lock().unwrap().clone()
+            .filter(|t| version_newer(t, env!("CARGO_PKG_VERSION")));
         let (status, mut actions): (String, Vec<Element<'_, Message>>) = match &state {
+            U::Idle | U::Checking | U::Failed(_) if known_newer.is_some() => {
+                let tag = known_newer.unwrap();
+                (
+                    format!("有新版 {tag}（当前 v{}）。下载在后台进行，装不装你说了算。", env!("CARGO_PKG_VERSION")),
+                    vec![button(text("下载更新").size(12)).padding([4, 12]).on_press(Message::UpdateDownload).into()],
+                )
+            }
             U::Idle => (
                 format!("当前 v{}。点「检查更新」或打开 Releases 页。", env!("CARGO_PKG_VERSION")),
                 vec![button(text("检查更新").size(12)).padding([4, 12]).on_press(Message::OpenReleases).into()],
             ),
             U::Checking => ("正在检查…".into(), vec![]),
+            U::UpToDate { tag } => (
+                format!("已是最新版（当前 v{}，最新 {tag}）。", env!("CARGO_PKG_VERSION")),
+                vec![button(text("重新检查").size(12)).padding([4, 12]).on_press(Message::OpenReleases).into()],
+            ),
             U::Available { tag } => (
                 format!("有新版 {tag}（当前 v{}）。下载在后台进行，装不装你说了算。", env!("CARGO_PKG_VERSION")),
                 vec![button(text("下载更新").size(12)).padding([4, 12]).on_press(Message::UpdateDownload).into()],
@@ -10575,7 +10570,10 @@ impl App {
             }
             U::Failed(e) => (
                 format!("更新失败：{e}"),
-                vec![button(text("重试下载").size(12)).padding([4, 12]).on_press(Message::UpdateDownload).into()],
+                vec![
+                    button(text("检查更新").size(12)).padding([4, 12]).on_press(Message::OpenReleases).into(),
+                    button(text("重试下载").size(12)).padding([4, 12]).on_press(Message::UpdateDownload).into(),
+                ],
             ),
         };
         actions.push(
@@ -11131,6 +11129,25 @@ impl App {
         if let Some(b) = self.tg.bridge.as_mut() {
             b.send(cmd);
         }
+    }
+
+    /// 1.1.1：TG 页不再有代理卡，代理只认设置·下载·通用统一代理。
+    /// 登录/刷新前把统一代理同步给桥（save_config，代理变了桥会
+    /// 断开旧客户端用新代理重连），免得改了设置 TG 还走旧代理。
+    fn tg_sync_proxy(&mut self) {
+        self.tg.proxy_url = self.settings_draft.tg_proxy_url();
+        let api_id = self.tg.api_id.trim().to_string();
+        let api_hash = self.tg.api_hash.trim().to_string();
+        let phone = self.tg.phone.trim().to_string();
+        let save_dir = self.tg.save_dir.clone();
+        let remember = self.tg.remember_session;
+        let proxy_url = self.tg.proxy_url.trim().to_string();
+        self.tg_send(serde_json::json!({
+            "cmd": "save_config",
+            "api_id": api_id, "api_hash": api_hash, "phone": phone,
+            "save_dir": save_dir, "remember_session": remember,
+            "proxy_url": proxy_url,
+        }));
     }
 
     /// 把桥发来的事件全取出来，更新 Telegram 界面状态（每 300ms Tick 里调一次）。
@@ -14403,20 +14420,6 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(iced::alignment::Vertical::Center),
-                row![
-                    // 已登录也要能改代理（0.9.2）：改完点「应用代理」保存并重连
-                    text("TG 代理").size(11.5),
-                    text(if self.tg.proxy_url.is_empty() {
-                        "直连（在设置 · 下载 · 通用里填统一代理，socks5 时 TG 共用）".to_string()
-                    } else {
-                        format!("{}（设置 · 下载 · 通用）", self.tg.proxy_url)
-                    })
-                    .size(11.5)
-                    .width(Fill),
-                    button(text("应用代理").size(12).wrapping(iced::widget::text::Wrapping::None)).padding([6, 12]).style(ghost_style).on_press(Message::TgApplyProxy),
-                ]
-                .spacing(8)
-                .align_y(iced::alignment::Vertical::Center),
             ]
             .spacing(6),
         )
@@ -14542,46 +14545,13 @@ impl App {
         ]
         .spacing(8)
         .align_y(iced::alignment::Vertical::Top);
-        // 第三行：TG 代理（0.9.2）。grammers 直连不走系统代理，直连被重置时
-        // 在这里填 HapFQ 的 SOCKS 地址；留空直连。
-        // 0.10.5：未登录也要有「应用代理」（用户标注按键没了——此前只有
-        // 已登录账号条里有，未登录登录带只有输入框、改了无处应用）。
-        let row3 = row![
-            field(
-                "TG 代理（SOCKS5）",
-                "在设置 · 下载 · 通用填统一代理",
-                text(if self.tg.proxy_url.is_empty() {
-                    "直连".to_string()
-                } else {
-                    self.tg.proxy_url.clone()
-                })
-                .size(12)
-                .width(Length::Fixed(230.0))
-                .into(),
-            ),
-            column![
-                text("").size(10.5),
-                button(text("应用代理").size(12))
-                    .padding([6, 12])
-                    .style(ghost_style)
-                    .on_press(Message::TgApplyProxy),
-                text("").size(10),
-            ]
-            .spacing(2),
-        ]
-        .spacing(8)
-        .align_y(iced::alignment::Vertical::Top);
         let mut col = column![
             row1,
             row2,
-            row3,
             text("会话只存本机 ~/.hapcd，首次登录后免重复登录；桌面版配置会自动搬入，不用重填。")
                 .size(11),
         ]
         .spacing(8);
-        if self.tg.status_line.starts_with("代理已保存") {
-            col = col.push(text(self.tg.status_line.clone()).size(11));
-        }
         if busy {
             col = col.push(text("正在联系 Telegram…").size(12));
         }
@@ -19593,25 +19563,6 @@ fn version_newer(tag: &str, current: &str) -> bool {
 
 /// 1.0.20 后台查 GitHub 最新 Release（只查不下载不安装；失败静默）。
 /// 私有仓库未带 token 时 API 返回 404，状态栏保持原样；仓库公开后自动生效。
-fn spawn_release_check(slot: Arc<std::sync::Mutex<Option<String>>>) {
-    if cfg!(test) || std::env::var_os("HAPCD_NO_UPDATE_CHECK").is_some() {
-        return;
-    }
-    std::thread::spawn(move || {
-        let client = match reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .user_agent(concat!("HapCD/", env!("CARGO_PKG_VERSION")))
-            .build() { Ok(c) => c, Err(_) => return };
-        if let Ok(resp) = client.get("https://api.github.com/repos/dardiao/HapCD/releases/latest").send() {
-            if let Ok(v) = resp.json::<serde_json::Value>() {
-                if let Some(tag) = v.get("tag_name").and_then(|t| t.as_str()) {
-                    *slot.lock().unwrap() = Some(tag.to_string());
-                }
-            }
-        }
-    });
-}
-
 fn open_url(url: &str) {
     #[cfg(target_os = "macos")]
     { let _ = std::process::Command::new("open").arg(url).spawn(); }
